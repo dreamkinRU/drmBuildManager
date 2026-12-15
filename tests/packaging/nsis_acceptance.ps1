@@ -99,8 +99,15 @@ function Invoke-Checked([string]$File, [string[]]$Arguments, [string]$Stage) {
     $stderrTask = $process.StandardError.ReadToEndAsync()
     $timedOut = !$process.WaitForExit(120000)
     if ($timedOut) {
-        try { $process.Kill($true) } catch { }
-        $process.WaitForExit()
+        try {
+            $process.Kill($true)
+            if (!$process.WaitForExit(10000)) {
+                throw 'Process tree did not terminate within the 10-second confirmation window.'
+            }
+        } catch {
+            $process.Dispose()
+            throw "Timeout occurred and process-tree termination could not be confirmed: $($_.Exception.Message)"
+        }
     }
     $stdout = $stdoutTask.GetAwaiter().GetResult()
     $stderr = $stderrTask.GetAwaiter().GetResult()
