@@ -70,7 +70,8 @@ jobs:
             $maker = $candidate
           } else { $maker = $maker.Source }
           & $maker /VERSION
-          & $maker /V3 'tools/packaging/drmbuildmanager.nsi'
+          $repositoryRoot = (Resolve-Path '.').Path
+          & $maker "/DROOT_DIR=$repositoryRoot" /V3 'tools/packaging/drmbuildmanager.nsi'
           if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath 'dist/drmBuildManager-setup.exe')) {
             throw 'NSIS compilation failed or installer not found.'
           }

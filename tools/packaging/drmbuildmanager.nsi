@@ -1,7 +1,10 @@
 !include "MUI2.nsh"
+!ifndef ROOT_DIR
+    !error "Pass /DROOT_DIR=<absolute repository checkout path> to makensis"
+!endif
 Unicode True
 Name "drmBuildManager"
-OutFile "dist\drmBuildManager-setup.exe"
+OutFile "${ROOT_DIR}\dist\drmBuildManager-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\drmBuildManager"
 RequestExecutionLevel user
 ShowInstDetails show
@@ -9,11 +12,11 @@ ShowUninstDetails show
 
 Section "drmBuildManager"
     SetOutPath "$INSTDIR"
-    File "dist\DrmBuildManager.exe"
-    File "dist\BUILD.md"
+    File "${ROOT_DIR}\dist\DrmBuildManager.exe"
+    File "${ROOT_DIR}\dist\BUILD.md"
     SetOutPath "$INSTDIR\profiles\drmllmstudio"
-    File "dist\profiles\drmllmstudio\profile.json"
-    File "dist\profiles\drmllmstudio\profile.schema.json"
+    File "${ROOT_DIR}\dist\profiles\drmllmstudio\profile.json"
+    File "${ROOT_DIR}\dist\profiles\drmllmstudio\profile.schema.json"
     SetOutPath "$INSTDIR"
     WriteUninstaller "$INSTDIR\uninstall.exe"
 SectionEnd
