@@ -15,6 +15,13 @@ Main remains unchanged. PR #1 remains Draft/open.
 
 Worker PRs #6 and #7 remain Draft/open as source-of-work records. Their commits are parents of the integration commit; no worker branch was force-pushed. Static profile JSON parsing PASS; JSON Schema validation NOT RUN. The profile recipe is tied to drmLLMstudio source SHA `54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1`.
 
+## Current execution — MASTER DBM-005A
+- Implemented `src/drmbuildmanager` read-only .NET 10 CLI commands: `doctor --json`, `projects --json`, and `plan --project drmllmstudio --ref <sha> --mode installer|portable --json`.
+- Profile parsing is fail-closed for unknown keys, unsupported operations, invalid execution states, and stale source SHA. Portable plans are BLOCKED because no portable output is defined.
+- Added Windows CI workflow `.github/workflows/cli-ci.yml` and five PowerShell contract scenarios in `tests/cli/contract-tests.ps1`.
+- CI runs #49478211557 and #49478211017 were queued at first observation; run #49478286864 (HEAD `7590d2f`) was in progress at last observation. No CI PASS is claimed until completed logs are read.
+- No local .NET compile or CLI execution was performed in this environment. Runtime behavior remains unverified pending CI.
+
 ## Current ownership
 - MASTER: review and harden the NSIS harness; implement CLI engine; own CI and product acceptance.
 - WORKER-01: available for the next bounded follow-up after the CLI contract is approved.
