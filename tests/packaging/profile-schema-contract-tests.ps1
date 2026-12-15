@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
-$profile = Get-Content (Join-Path $repoRoot 'profiles/drmllmstudio/profile.json') -Raw | ConvertFrom-Json
+$profile = Get-Content (Join-Path $repoRoot 'profiles/drmllmstudio/profile.json') -Raw | ConvertFrom-Json -AsHashtable
 $schema = Get-Content (Join-Path $repoRoot 'profiles/drmllmstudio/profile.schema.json') -Raw | ConvertFrom-Json -AsHashtable
 
 function Assert-Keys($Value, [string[]]$Allowed, [string[]]$Required, [string]$Label) {
