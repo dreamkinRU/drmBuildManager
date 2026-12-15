@@ -165,7 +165,16 @@ try {
         }
     }
 
-    if (Test-Path -LiteralPath $target) { throw 'Install target remains after uninstallation.' }
+    # NSIS uninstallers may re-execute a temporary child and return before that child exits.
+    $uninstallWait = [Diagnostics.Stopwatch]::StartNew()
+    while ((Test-Path -LiteralPath $target) -and $uninstallWait.ElapsedMilliseconds -lt 15000) {
+        Start-Sleep -Milliseconds 250
+    }
+    if (Test-Path -LiteralPath $target) {
+        $remaining = @(Get-ChildItem -LiteralPath $target -Recurse -Force -ErrorAction Stop |
+            Select-Object -First 12 -ExpandProperty FullName)
+        throw ("Install target remains after uninstallation; residual paths: " + ($remaining -join '; '))
+    }
     if ((Snapshot $UserData) -cne $before) { throw 'User data snapshot changed.' }
     Write-Result 'PASS' 'Installer, smoke, uninstall, and user-data snapshot assertions passed.' $runRoot $digest 0
     exit 0
