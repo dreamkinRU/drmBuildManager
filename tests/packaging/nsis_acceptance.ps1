@@ -80,11 +80,11 @@ function ChildPath([string]$Root, [string]$Relative) {
     return $candidate
 }
 
-function Invoke-Checked([string]$File, [string[]]$Arguments, [string]$Stage) {
+function Invoke-Checked([string]$File, [string[]]$Arguments, [string]$Stage, [string]$WorkingDirectory = '') {
     if (!(Test-Path -LiteralPath $File -PathType Leaf)) { throw "$Stage executable is missing." }
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = [IO.Path]::GetFullPath($File)
-    $start.WorkingDirectory = Split-Path -Parent $start.FileName
+    $start.WorkingDirectory = if ($WorkingDirectory) { $WorkingDirectory } else { Split-Path -Parent $start.FileName }
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
@@ -159,7 +159,7 @@ try {
         Invoke-Checked $smoke @('--smoke-test') 'smoke'
     } finally {
         if (Test-Path -LiteralPath $remove -PathType Leaf) {
-            Invoke-Checked $remove @('/S') 'uninstall'
+            Invoke-Checked $remove @('/S') 'uninstall' -WorkingDirectory $runRoot
         } elseif (Test-Path -LiteralPath $target) {
             throw 'Uninstaller missing after an install attempt; install target retained for inspection.'
         }
