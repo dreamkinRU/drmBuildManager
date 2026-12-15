@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 
 namespace DrmBuildManager;
 
-internal static class Program
+internal static partial class Program
 {
     private const int InvalidInput = 2;
     private const int Blocked = 3;
@@ -31,6 +31,7 @@ internal static class Program
                 "doctor" => await DoctorAsync(),
                 "projects" => Projects(parsed.Values),
                 "plan" => Plan(parsed.Values),
+                "update" => await UpdateSource(parsed.Values),
                 _ => EmitError("DBM003", $"Unknown command '{command}'.", InvalidInput)
             };
         }
@@ -189,6 +190,7 @@ internal static class Program
     {
         EnsureOnly(options, "--root", "--project", "--ref", "--mode");
         var project = Required(options, "--project");
+        if (project != "drmllmstudio") throw new ProfileException("DBM206", "Unregistered project.", InvalidInput);
         var requestedRef = Required(options, "--ref");
         var mode = Required(options, "--mode");
         if (mode is not ("portable" or "installer"))
