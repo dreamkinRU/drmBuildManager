@@ -29,9 +29,6 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: Build CLI
-        run: dotnet build src/drmbuildmanager/DrmBuildManager.csproj --configuration Release --no-restore
-        continue-on-error: true
       - name: Restore and build CLI
         run: dotnet build src/drmbuildmanager/DrmBuildManager.csproj --configuration Release
       - name: Run read-only CLI contract tests
