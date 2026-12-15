@@ -32,3 +32,4 @@ $r = Invoke-Cli @('plan', '--project', 'drmllmstudio', '--ref', $validSha, '--mo
 if ($r.ExitCode -ne 2 -or $r.Json.status -ne 'FAIL') { throw "unknown option was not rejected: $($r.Text)" }
 
 Write-Output 'CLI contract tests: PASS (5 scenarios)'
+exit 0
