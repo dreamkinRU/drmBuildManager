@@ -65,7 +65,6 @@ internal static class Program
             ("git", new[] { "--version" }),
             ("dotnet", new[] { "--list-sdks" }),
             ("cargo", new[] { "--version" }),
-            ("npm", new[] { "--version" }),
             ("node", new[] { "--version" }),
             ("python", new[] { "--version" }),
             ("makensis", new[] { "/VERSION" })
@@ -325,7 +324,7 @@ internal static class Program
     {
         var start = requested is null ? Directory.GetCurrentDirectory() : Path.GetFullPath(requested);
         if (!Directory.Exists(start)) throw new ProfileException("DBM128", "Root directory does not exist.", Blocked);
-        var current = new DirectoryInfo(start);
+        DirectoryInfo? current = new DirectoryInfo(start);
         while (current is not null)
         {
             if (Directory.Exists(Path.Combine(current.FullName, "profiles"))) return current.FullName;
