@@ -1,0 +1,31 @@
+name: Experimental A-B UI Capture
+on:
+  pull_request:
+    paths:
+      - 'experiments/visual-ui/**'
+      - '.github/workflows/experimental-visual-ab.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Chromium renderer
+        run: |
+          python -m pip install playwright==1.56.0
+          python -m playwright install --with-deps chromium
+      - name: Capture actual HTML prototype renders, check responsiveness and demo mode toggle
+        run: python experiments/visual-ui/capture_ab.py
+      - name: Upload viewport PNG and evidence JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: drmBuildManager-visual-ui-ab-prototypes
+          path: experiments/visual-ui/evidence/*
+          retention-days: 7
+          if-no-files-found: error
