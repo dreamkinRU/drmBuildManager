@@ -5,6 +5,7 @@ on:
     paths:
       - 'src/drmbuildmanager/**'
       - 'tests/cli/**'
+      - 'tests/packaging/**'
       - '.github/workflows/cli-ci.yml'
       - 'profiles/drmllmstudio/**'
       - 'docs/WORK_PACKAGES.md'
@@ -35,3 +36,6 @@ jobs:
       - name: Run read-only CLI contract tests
         shell: pwsh
         run: ./tests/cli/contract-tests.ps1
+      - name: Run NSIS harness contract tests (dry-run only)
+        shell: pwsh
+        run: ./tests/packaging/harness-contract-tests.ps1
