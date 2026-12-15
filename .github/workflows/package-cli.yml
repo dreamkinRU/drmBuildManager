@@ -1,0 +1,107 @@
+name: Windows Builder Candidate
+
+on:
+  pull_request:
+    paths:
+      - 'src/drmbuildmanager/**'
+      - 'profiles/drmllmstudio/**'
+      - 'tools/packaging/**'
+      - 'tests/packaging/**'
+      - '.github/workflows/package-cli.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable-and-nsis:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish Windows x64 self-contained CLI
+        shell: pwsh
+        run: dotnet publish src/drmbuildmanager/DrmBuildManager.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:PublishTrimmed=false --output dist
+      - name: Stage profile, verify portable executable and SHA256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'dist/profiles/drmllmstudio' | Out-Null
+          Copy-Item 'profiles/drmllmstudio/profile.json' 'dist/profiles/drmllmstudio/profile.json'
+          Copy-Item 'profiles/drmllmstudio/profile.schema.json' 'dist/profiles/drmllmstudio/profile.schema.json'
+          Copy-Item 'tools/packaging/BUILD.md' 'dist/BUILD.md'
+          Push-Location 'dist'
+          try {
+            $result = & .\DrmBuildManager.exe --smoke-test
+            $exit = $LASTEXITCODE
+            $json = ($result | Out-String).Trim() | ConvertFrom-Json
+            if ($exit -ne 0 -or $json.status -ne 'PASS' -or $json.profiles.Count -lt 1) {
+              throw "Portable executable smoke failed; exit=$exit; result=$($result | Out-String)"
+            }
+            $hash = (Get-FileHash -LiteralPath 'DrmBuildManager.exe' -Algorithm SHA256).Hash
+            Set-Content -LiteralPath 'PORTABLE-SHA256.txt' -Value "$hash  DrmBuildManager.exe"
+            Write-Output "PASS portable.exe sha256=$hash"
+          } finally { Pop-Location }
+      - name: Upload standalone portable candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: drmBuildManager-portable-win-x64
+          path: |
+            dist/DrmBuildManager.exe
+            dist/BUILD.md
+            dist/PORTABLE-SHA256.txt
+            dist/profiles/drmllmstudio/profile.json
+            dist/profiles/drmllmstudio/profile.schema.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: Ensure NSIS toolchain and compile installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $maker = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if (-not $maker) {
+            choco install nsis --version=3.10 --yes --no-progress --limit-output
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS 3.10 provisioning failed.' }
+            $candidate = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
+            if (!(Test-Path -LiteralPath $candidate)) { throw 'NSIS executable missing after provisioning.' }
+            $maker = $candidate
+          } else { $maker = $maker.Source }
+          & $maker /VERSION
+          & $maker /V3 'tools/packaging/drmbuildmanager.nsi'
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath 'dist/drmBuildManager-setup.exe')) {
+            throw 'NSIS compilation failed or installer not found.'
+          }
+          $hash = (Get-FileHash -LiteralPath 'dist/drmBuildManager-setup.exe' -Algorithm SHA256).Hash
+          Set-Content -LiteralPath 'dist/INSTALLER-SHA256.txt' -Value "$hash  drmBuildManager-setup.exe"
+          Write-Output "PASS nsis.sha256=$hash"
+      - name: Validate installed CLI and uninstall on disposable hosted VM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:RUNNER_TEMP 'dbm-acceptance-user-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          Set-Content -LiteralPath (Join-Path $data 'preserve.txt') -Value 'do-not-delete'
+          $installer = (Resolve-Path 'dist/drmBuildManager-setup.exe').Path
+          $sha = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+          $out = & './tests/packaging/nsis_acceptance.ps1' -Installer $installer -ExpectedSha256 $sha -SmokeExecutable 'DrmBuildManager.exe' -Uninstaller 'uninstall.exe' -UserData $data -Execute -DisposableVmConfirmed
+          $code = $LASTEXITCODE
+          $result = ($out | Out-String).Trim() | ConvertFrom-Json
+          if ($code -ne 0 -or $result.status -ne 'PASS') {
+            throw "NSIS hosted-VM acceptance failed: code=$code result=$($out | Out-String)"
+          }
+          if ((Get-Content -LiteralPath (Join-Path $data 'preserve.txt') -Raw).Trim() -ne 'do-not-delete') {
+            throw 'Sentinel user data changed.'
+          }
+          Write-Output "PASS hosted_VM_installer=1 uninstall=1 user_data_sentinel=1"
+      - name: Upload NSIS installer candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: drmBuildManager-nsis-win-x64
+          path: |
+            dist/drmBuildManager-setup.exe
+            dist/INSTALLER-SHA256.txt
+          retention-days: 7
+          if-no-files-found: error

@@ -19,6 +19,9 @@ internal static partial class Program
     {
         try
         {
+            // Installer smoke checks project/profile discovery, not model generation.
+            if (args.Length == 1 && args[0] == "--smoke-test")
+                return Projects(new Dictionary<string, string?>(StringComparer.Ordinal));
             if (args.Length == 0 || !args.Contains("--json", StringComparer.Ordinal))
                 return EmitError("DBM001", "A command and --json are required.", InvalidInput);
 
