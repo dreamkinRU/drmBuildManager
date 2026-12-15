@@ -1,0 +1,5 @@
+# NSIS acceptance harness
+
+Dry-run is default. Supply an actual installer, independently obtained SHA-256, relative smoke executable and uninstaller paths, and an absolute user-data directory. Execute only in a disposable Windows VM with no host shares or production credentials; NSIS /D is a convention, not a sandbox. Review installer behavior first. Example parameter names: -Installer, -ExpectedSha256, -SmokeExecutable, -Uninstaller, -UserData. Add -Execute -DisposableVmConfirmed only for real acceptance. The smoke executable must implement --smoke-test and exit zero on success; this contract is not verified for drmLLMstudio.
+
+The harness retains its marked temporary directory and logs, never recursively deletes anything, compares directory structure and file content hashes, checks uninstall exit and removal of the smoke executable. It does not certify registry, ACL, timestamps, external side effects or complete uninstall. Timeout handling is best effort. Dry-run exit zero means hash and plan validation only, not installation PASS. Windows execution and PowerShell runtime tests: NOT RUN.
