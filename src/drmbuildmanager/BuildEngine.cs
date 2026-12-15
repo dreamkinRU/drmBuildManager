@@ -23,6 +23,9 @@ internal static partial class Program
         ValidateProfile(profile.RootElement);
         if(sha!=profile.RootElement.GetProperty("sourceSha").GetString())
             throw new ProfileException("DBM404","Source SHA does not match profile pin.",Blocked);
+        if((File.GetAttributes(Path.Combine(workspace,".git")) & FileAttributes.ReparsePoint)!=0)
+            throw new ProfileException("DBM424","Git directory is a reparse point.",Blocked);
+        using var lease = new FileStream(Path.Combine(workspace,".git","drmbuildmanager.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
         var origin=await Git(workspace,"remote","get-url","origin");
         if(origin!="https://github.com/dreamkinRU/drmLLMstudio.git")
             throw new ProfileException("DBM405","Unexpected Git origin.",Blocked);
@@ -66,12 +69,19 @@ internal static partial class Program
                         break;
                     case "process":
                         var requested=step.GetProperty("executable").GetString()!;
-                        var exe=ResolveTrustedExecutable(requested);
-                        var args=step.GetProperty("args").EnumerateArray().Select(x=>x.GetString()!).ToArray();
-                        var env=step.TryGetProperty("env",out var envEntry) ? envEntry : default;
-                        if(env.ValueKind==JsonValueKind.Object)
-                            throw new ProfileException("DBM412","Per-step environment is not yet supported safely.",Blocked);
-                        result=await WindowsSupervisor.RunAsync(exe,args,cwd,stdout,stderr,TimeSpan.FromMinutes(45));
+                        var originalArgs=step.GetProperty("args").EnumerateArray().Select(x=>x.GetString()!).ToArray();
+                        var (exe,args)=ResolveTrustedCommand(requested,originalArgs);
+                        var env=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+                        if(step.TryGetProperty("env",out var envEntry) && envEntry.ValueKind==JsonValueKind.Object) {
+                            var allowed=new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                                {"LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL"};
+                            foreach(var property in envEntry.EnumerateObject()) {
+                                if(!allowed.Contains(property.Name) || property.Value.ValueKind!=JsonValueKind.String)
+                                    throw new ProfileException("DBM412","Unapproved build environment variable.",Blocked);
+                                env[property.Name]=property.Value.GetString()!;
+                            }
+                        }
+                        result=await WindowsSupervisor.RunAsync(exe,args,cwd,stdout,stderr,TimeSpan.FromMinutes(45),overrides:env);
                         if(result.TimedOut || result.Cancelled || result.ExitCode!=0)
                             throw new ProfileException("DBM413",$"Step {id} failed; exit {result.ExitCode}, timeout {result.TimedOut}.",Failed);
                         break;
@@ -113,14 +123,27 @@ internal static partial class Program
         return full;
     }
 
+    private static (string Executable,string[] Args) ResolveTrustedCommand(string name,string[] args)
+    {
+        if(name=="npm") {
+            var node=ResolveTrustedExecutable("node");
+            var npmScript=Path.GetFullPath(Path.Combine(Path.GetDirectoryName(node)!,"node_modules","npm","bin","npm-cli.js"));
+            if(!File.Exists(npmScript) || (File.GetAttributes(npmScript) & FileAttributes.ReparsePoint)!=0)
+                throw new ProfileException("DBM425","npm-cli.js not found beside approved node.exe.",Blocked);
+            return (node,new[]{npmScript}.Concat(args).ToArray());
+        }
+        return (ResolveTrustedExecutable(name),args);
+    }
+
     private static string ResolveTrustedExecutable(string name)
     {
-        if(!new[]{"cargo","node","python","npm"}.Contains(name,StringComparer.Ordinal))
+        if(!new[]{"git","cargo","node","python"}.Contains(name,StringComparer.Ordinal))
             throw new ProfileException("DBM422","Executable is not on reviewed allowlist.",Blocked);
         var path=Environment.GetEnvironmentVariable("PATH") ?? "";
         foreach(var dir in path.Split(Path.PathSeparator,StringSplitOptions.RemoveEmptyEntries)) {
             var candidate=Path.Combine(dir,name+".exe");
-            if(File.Exists(candidate)) return Path.GetFullPath(candidate);
+            if(File.Exists(candidate) && (File.GetAttributes(candidate) & FileAttributes.ReparsePoint)==0)
+                return Path.GetFullPath(candidate);
         }
         throw new ProfileException("DBM423","Trusted executable not found: "+name,Blocked);
     }

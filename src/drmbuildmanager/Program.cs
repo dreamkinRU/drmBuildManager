@@ -33,6 +33,8 @@ internal static partial class Program
                 "plan" => Plan(parsed.Values),
                 "update" => await UpdateSource(parsed.Values),
                 "build" => await BuildAsync(parsed.Values),
+                "fixture" => await FixtureAsync(parsed.Values),
+                "supervisor-selftest" => await SupervisorSelftestAsync(parsed.Values),
                 _ => EmitError("DBM003", $"Unknown command '{command}'.", InvalidInput)
             };
         }

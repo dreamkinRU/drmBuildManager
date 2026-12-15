@@ -11,6 +11,7 @@ internal static class WindowsSupervisor
 {
     private const uint CreateSuspended = 0x00000004;
     private const uint CreateNoWindow = 0x08000000;
+    private const uint CreateUnicodeEnvironment = 0x00000400;
     private const uint JobKillOnClose = 0x00002000;
     private const int JobExtendedLimitInformation = 9;
     private const uint WaitObject0 = 0, WaitTimeout = 258;
@@ -71,6 +72,9 @@ internal static class WindowsSupervisor
     [DllImport("kernel32.dll", SetLastError=true)] private static extern uint GetLastError();
 
     private const uint StartupUseStdHandles = 0x00000100;
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    private static extern nint CreateFileW(string filename, uint access, uint share, ref SecurityAttributes attrs,
+        uint creation, uint flags, nint template);
     private sealed class OwnedHandle(nint handle) : IDisposable
     {
         public nint Value { get; private set; } = handle;
@@ -95,7 +99,7 @@ internal static class WindowsSupervisor
     }
 
     internal static async Task<RunResult> RunAsync(string executable, IReadOnlyList<string> args, string cwd,
-        string stdoutPath, string stderrPath, TimeSpan timeout, CancellationToken cancellation = default)
+        string stdoutPath, string stderrPath, TimeSpan timeout, CancellationToken cancellation = default, IReadOnlyDictionary<string,string>? overrides = null)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows Job Object required.");
         if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable))
@@ -123,17 +127,39 @@ internal static class WindowsSupervisor
             ref limits, (uint)Marshal.SizeOf<JobExtendedLimit>()))
             throw new Win32Exception(Marshal.GetLastWin32Error());
 
+        using var stdin = new OwnedHandle(CreateFileW("NUL", 0x80000000, 0x00000003, ref security, 3, 0x80, 0));
+        if(stdin.Value == -1 || stdin.Value == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
         var command = new System.Text.StringBuilder(QuoteArg(executable));
         foreach (var a in args) command.Append(' ').Append(QuoteArg(a));
         var startup = new StartupInfo {
             Size = (uint)Marshal.SizeOf<StartupInfo>(),
-            Flags = StartupUseStdHandles, StdInput = 0,
+            Flags = StartupUseStdHandles, StdInput = stdin.Value,
             StdOutput = outWrite.Value, StdError = errWrite.Value
         };
         var clock = Stopwatch.StartNew();
-        if (!CreateProcessW(executable, command, 0, 0, true,
-            CreateSuspended | CreateNoWindow, 0, cwd, ref startup, out var pi))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+        nint environment = 0;
+        ProcessInformation pi;
+        try {
+            if (overrides is not null && overrides.Count > 0) {
+                var entries = new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+                foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables())
+                    if (e.Key is string key && !key.StartsWith('=') && e.Value is string value)
+                        entries[key] = value;
+                foreach (var e in overrides) {
+                    if (e.Key.Contains('=') || e.Key.IndexOf(char.MinValue) >= 0 || e.Value.IndexOf(char.MinValue) >= 0)
+                        throw new ArgumentException("Invalid environment entry.");
+                    entries[e.Key] = e.Value;
+                }
+                var block = string.Join(char.MinValue.ToString(), entries.Select(e => e.Key + "=" + e.Value)) + new string(char.MinValue, 2);
+                environment = Marshal.StringToHGlobalUni(block);
+            }
+            if (!CreateProcessW(executable, command, 0, 0, true,
+                CreateSuspended | CreateNoWindow | (environment == 0 ? 0u : CreateUnicodeEnvironment),
+                environment, cwd, ref startup, out pi))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        } finally {
+            if (environment != 0) Marshal.FreeHGlobal(environment);
+        }
         using var child = new OwnedHandle(pi.Process);
         using var thread = new OwnedHandle(pi.Thread);
         if (!AssignProcessToJobObject(job.Value, child.Value))
@@ -141,6 +167,7 @@ internal static class WindowsSupervisor
         if (ResumeThread(thread.Value) == uint.MaxValue)
             throw new Win32Exception(Marshal.GetLastWin32Error());
         thread.Dispose();
+        stdin.Dispose();
         outWrite.Dispose();
         errWrite.Dispose();
 
@@ -156,8 +183,10 @@ internal static class WindowsSupervisor
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         linked.CancelAfter(timeout);
         try {
-            while (WaitForSingleObject(child.Value, 100) == WaitTimeout)
+            uint state;
+            while ((state = WaitForSingleObject(child.Value, 100)) == WaitTimeout)
                 await Task.Delay(20, linked.Token);
+            if (state != WaitObject0) throw new Win32Exception(Marshal.GetLastWin32Error());
         }
         catch (OperationCanceledException) {
             cancelled = cancellation.IsCancellationRequested;

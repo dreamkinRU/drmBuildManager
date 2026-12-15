@@ -5,30 +5,25 @@ namespace DrmBuildManager;
 
 internal static partial class Program
 {
-    // Initial bounded Git supervisor. Build execution remains disabled until
-    // Windows Job Object ownership and executable resolution are implemented.
+    // Git is supervised by the same Job Object as build commands.
+    // Logs stay inside .git and are not an untracked working-tree change.
     private static async Task<string> Git(string cwd, params string[] args)
     {
-        using var process = new Process();
-        process.StartInfo = new ProcessStartInfo {
-            FileName = "git", WorkingDirectory = cwd, UseShellExecute = false,
-            RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
-        };
-        foreach (var arg in args) process.StartInfo.ArgumentList.Add(arg);
-        process.StartInfo.Environment["GIT_TERMINAL_PROMPT"] = "0";
-        if (!process.Start()) throw new ProfileException("DBM301", "Git failed to start.", Blocked);
-        var stdout = ReadBoundedAsync(process.StandardOutput, 65536);
-        var stderr = ReadBoundedAsync(process.StandardError, 65536);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
-        try {
-            await process.WaitForExitAsync(timeout.Token);
-            await Task.WhenAll(stdout, stderr).WaitAsync(timeout.Token);
-        } catch (OperationCanceledException) {
-            try { if (!process.HasExited) process.Kill(true); } catch (InvalidOperationException) { }
-            throw new ProfileException("DBM302", "Git timeout; process-tree termination not certified.", Failed);
-        }
-        if (process.ExitCode != 0) throw new ProfileException("DBM303", "Git command failed, exit " + process.ExitCode, Failed);
-        return (await stdout).Trim();
+        if (!OperatingSystem.IsWindows())
+            throw new ProfileException("DBM301","Windows Job Object is required for Git.",Blocked);
+        var git = ResolveTrustedExecutable("git");
+        var logs = Path.Combine(cwd,".git","dbm-git-logs");
+        Directory.CreateDirectory(logs);
+        var name = Guid.NewGuid().ToString("N");
+        var stdout = Path.Combine(logs,name+".out");
+        var stderr = Path.Combine(logs,name+".err");
+        var result = await WindowsSupervisor.RunAsync(git,args,cwd,stdout,stderr,TimeSpan.FromMinutes(5),
+            overrides:new Dictionary<string,string> { ["GIT_TERMINAL_PROMPT"]="0" });
+        if (result.TimedOut || result.Cancelled || result.ExitCode != 0)
+            throw new ProfileException("DBM303","Git failed; exit="+result.ExitCode+"; stderr log="+stderr,Failed);
+        if(new FileInfo(stdout).Length>65536)
+            throw new ProfileException("DBM314","Git stdout limit exceeded; log="+stdout,Blocked);
+        return (await File.ReadAllTextAsync(stdout)).Trim();
     }
 
     private static async Task<int> UpdateSource(Dictionary<string,string?> options)
