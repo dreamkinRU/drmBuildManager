@@ -1,0 +1,39 @@
+name: CLI CI
+
+on:
+  pull_request:
+    paths:
+      - 'src/drmbuildmanager/**'
+      - 'tests/cli/**'
+      - '.github/workflows/cli-ci.yml'
+      - 'profiles/drmllmstudio/**'
+  push:
+    branches:
+      - main
+      - 'feat/mvp-foundation-*'
+    paths:
+      - 'src/drmbuildmanager/**'
+      - 'tests/cli/**'
+      - '.github/workflows/cli-ci.yml'
+      - 'profiles/drmllmstudio/**'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cli:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build CLI
+        run: dotnet build src/drmbuildmanager/DrmBuildManager.csproj --configuration Release --no-restore
+        continue-on-error: true
+      - name: Restore and build CLI
+        run: dotnet build src/drmbuildmanager/DrmBuildManager.csproj --configuration Release
+      - name: Run read-only CLI contract tests
+        shell: pwsh
+        run: ./tests/cli/contract-tests.ps1
