@@ -1,38 +1,40 @@
-# Initial Work Packages
+# Work Packages — live execution register
 
-All tasks are intentionally short. Each is a separate issue/branch and must be split again if it exceeds 20 minutes.
+## Authority and current integration point
+MASTER owns integration and acceptance. Current integration branch: `feat/mvp-foundation-20261215`.
+Initial PR #1 HEAD before worker integration: `96bb534e8f4beaa93db31274b8a3ba9d2a86e9d0`.
+Current PR #1 HEAD: `1ed2468a9f3e62beaf8e40a5960aa52bcac13cf2` (after profile recipe commit).
+Main remains unchanged. PR #1 remains Draft/open.
 
-## DBM-001 — Engine contract (MASTER)
-Allowed paths: docs/ENGINE_CONTRACT.md
-Deliverable: CLI command contract, JSON result schema, process execution/cancellation semantics. No engine implementation overlap.
+## Completed worker packages — integrated into PR #1
+| Package | Owner | Source PR/commit | Integrated paths | Status |
+|---|---|---|---|---|
+| DBM-004 CLI/toolchain contract | WORKER-01 | commit `8337b981cf3d6f0735cda369fae90126db42c1b3` | `docs/ENGINE_CONTRACT.md`, `docs/TOOLCHAIN_DISCOVERY.md` | Integrated; runtime tests NOT RUN |
+| DBM-002 drmLLMstudio profile | WORKER-02 | PR #7, commit `917a10379fd8b50e554f6b14fe5208f4eeeb6c18` | `profiles/drmllmstudio/README.md`, `profile.schema.json`, `profile.json` | Integrated; source commands verified; execution NOT RUN |
+| DBM-003 NSIS harness | WORKER-03 | PR #6, commit `a0d78ee0fd7e0f677d23e3df913058e9a76d7e34` | `tests/packaging/README.md`, `nsis_acceptance.ps1` | Integrated; PowerShell/Windows execution NOT RUN |
 
-## DBM-002 — Process supervisor (WORKER-01)
-Allowed paths: src/engine/process.rs, tests/process_supervisor.rs
-Deliverable: safe executable+args process runner, stdout/stderr streaming, exit code/duration, cancellation/process-tree kill. Rust implementation only if repository language/toolchain decision is approved in issue.
+Worker PRs #6 and #7 remain Draft/open as source-of-work records. Their commits are parents of the integration commit; no worker branch was force-pushed. Static profile JSON parsing PASS; JSON Schema validation NOT RUN. The profile recipe is tied to drmLLMstudio source SHA `54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1`.
 
-## DBM-003 — drmLLMstudio profile audit (WORKER-02)
-Allowed paths: profiles/drmllmstudio/profile.schema.json, profiles/drmllmstudio/README.md
-Deliverable: profile schema and verified command inventory from drmLLMstudio scripts; every unverified command marked NOT VERIFIED. No source changes in drmLLMstudio.
+## Current ownership
+- MASTER: review and harden the NSIS harness; implement CLI engine; own CI and product acceptance.
+- WORKER-01: available for the next bounded follow-up after the CLI contract is approved.
+- WORKER-02: available for profile instance/schema validation and Windows build evidence.
+- WORKER-03: available for NSIS harness fixes and Windows isolated-install evidence.
 
-## DBM-004 — NSIS validation harness (WORKER-03)
-Allowed paths: tests/packaging/nsis_acceptance.ps1, tests/packaging/README.md
-Deliverable: Windows script to verify installer existence/hash, install to isolated temp path, launch/smoke-test hook, uninstall, and assert user-data preservation. No installer creation claims without Windows execution.
+## Next execution gates
+1. **DBM-005A — runtime approval and doctor/projects/plan CLI**: create .NET LTS CLI skeleton, parse profile schema/instance, tool discovery, stable JSON output. Do not execute project build steps.
+2. **DBM-005B — safe process supervisor**: argument-array execution, concurrent stdout/stderr, timeout and Windows Job Object process-tree cancellation; fail closed if ownership cannot be established.
+3. **DBM-005C — Git source manager**: clean-worktree checks, immutable SHA resolution, fetch/checkout, no force and no destructive cleanup.
+4. **DBM-005D — build orchestration**: only VERIFIED profile steps; immutable plan and run manifest; retain logs and artifact hashes.
+5. **DBM-005E — portable packaging**: blocked until portable layout/runtime completeness is source-verified and accepted on Windows.
+6. **DBM-005F — NSIS package/install acceptance**: create installer only from verified build; isolated disposable Windows VM; prove uninstall and user-data preservation.
+7. **DBM-005G — release gate**: Windows 10 and 11 evidence, no false PASS, Draft PR until explicit acceptance.
 
-## DBM-005 — CLI orchestration skeleton (MASTER)
-Allowed paths: src/main.rs, src/cli.rs, Cargo.toml
-Deliverable: doctor/projects/plan command skeleton and structured output; must not invoke unverified project build commands.
-
-## DBM-006 — Evidence manifest (WORKER-01, after DBM-002)
-Allowed paths: src/evidence/manifest.rs, tests/evidence_manifest.rs
-Deliverable: deterministic manifest and SHA-256 artifact hashing.
-
-## DBM-007 — Portable staging (WORKER-02, after DBM-003)
-Allowed paths: src/adapters/drmllmstudio.rs, tests/portable_layout.rs
-Deliverable: staging plan and output validation from verified profile; no destructive cleanup.
-
-## DBM-008 — UI prototype (WORKER-03, after DBM-004)
-Allowed paths: ui/README.md, ui/mockups/*
-Deliverable: compact wireframe and interaction contract only; actual UI waits until CLI stable.
-
-## Assignment rule
-MASTER creates worker issues only after worker identities and actual GitHub execution path are verified. No placeholder assignments or invented worker activity.
+## Non-negotiable status rules
+- Source VERIFIED does not mean command EXECUTED.
+- CI success does not prove a local Windows installation.
+- Build success does not prove portable or installer success.
+- Portable packaging is currently NOT VERIFIED.
+- Vulkan desktop/GPU acceptance is NOT VERIFIED.
+- No cache until clean/warm invalidation tests pass.
+- No main changes, merge, or Draft conversion without explicit user approval.
