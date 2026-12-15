@@ -60,7 +60,7 @@ function Snapshot([string]$Path) {
                 $pending.Enqueue($item.FullName)
             } else {
                 $digest = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
-                $rows.Add("F:$relative:$digest")
+                $rows.Add("F:${relative}:$digest")
             }
         }
     }
