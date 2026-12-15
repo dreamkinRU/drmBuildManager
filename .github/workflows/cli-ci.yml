@@ -7,6 +7,7 @@ on:
       - 'tests/cli/**'
       - '.github/workflows/cli-ci.yml'
       - 'profiles/drmllmstudio/**'
+      - 'docs/WORK_PACKAGES.md'
   push:
     branches:
       - main
