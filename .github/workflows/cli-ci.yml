@@ -42,6 +42,9 @@ jobs:
       - name: Verify Git source safety against local fixture
         shell: pwsh
         run: ./tests/cli/source-contract-tests.ps1
+      - name: Compile and run an actual fixture through Windows Job Object
+        shell: pwsh
+        run: ./tests/cli/engine-compile-tests.ps1
       - name: Run NSIS harness contract tests (dry-run only)
         shell: pwsh
         run: ./tests/packaging/harness-contract-tests.ps1

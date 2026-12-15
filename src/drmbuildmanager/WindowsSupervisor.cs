@@ -64,6 +64,8 @@ internal static class WindowsSupervisor
     [DllImport("kernel32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TerminateJobObject(nint job, uint exitCode);
     [DllImport("kernel32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(nint process, uint exitCode);
+    [DllImport("kernel32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(nint handle);
     [DllImport("kernel32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreatePipe(out nint read, out nint write, ref SecurityAttributes attributes, uint size);
@@ -162,10 +164,18 @@ internal static class WindowsSupervisor
         }
         using var child = new OwnedHandle(pi.Process);
         using var thread = new OwnedHandle(pi.Thread);
-        if (!AssignProcessToJobObject(job.Value, child.Value))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        if (ResumeThread(thread.Value) == uint.MaxValue)
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (!AssignProcessToJobObject(job.Value, child.Value)) {
+            var error=Marshal.GetLastWin32Error();
+            if (!TerminateProcess(child.Value, 1) || WaitForSingleObject(child.Value, 10000)!=WaitObject0)
+                throw new IOException("Job assignment failed and suspended process termination is unconfirmed.");
+            throw new Win32Exception(error);
+        }
+        if (ResumeThread(thread.Value) == uint.MaxValue) {
+            var error=Marshal.GetLastWin32Error();
+            if (!TerminateJobObject(job.Value, 1) || WaitForSingleObject(child.Value, 10000)!=WaitObject0)
+                throw new IOException("Resume failed and process termination is unconfirmed.");
+            throw new Win32Exception(error);
+        }
         thread.Dispose();
         stdin.Dispose();
         outWrite.Dispose();
@@ -195,9 +205,13 @@ internal static class WindowsSupervisor
             if (WaitForSingleObject(child.Value, 10000) != WaitObject0)
                 throw new IOException("Child termination not confirmed.");
         }
-        await Task.WhenAll(outTask, errTask).WaitAsync(TimeSpan.FromSeconds(15));
         if (!GetExitCodeProcess(child.Value, out var rawExit))
             throw new Win32Exception(Marshal.GetLastWin32Error());
+        // A compiler may have spawned background grandchildren that inherited pipes.
+        // Once the supervised parent exits, terminate the job before draining streams.
+        if (!timedOut && !cancelled && !TerminateJobObject(job.Value, rawExit))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        await Task.WhenAll(outTask, errTask).WaitAsync(TimeSpan.FromSeconds(15));
         clock.Stop();
         return new RunResult(unchecked((int)rawExit), clock.ElapsedMilliseconds, timedOut, cancelled, stdoutPath, stderrPath);
     }

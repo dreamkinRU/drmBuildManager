@@ -43,6 +43,9 @@ internal static partial class Program
         var status="PASS";
         var index=0;
         var manifest=Path.Combine(logRoot,"run.json");
+        using var cancellation=new CancellationTokenSource();
+        ConsoleCancelEventHandler cancelHandler=(_,e)=>{e.Cancel=true;cancellation.Cancel();};
+        Console.CancelKeyPress+=cancelHandler;
         try {
             foreach(var step in profile.RootElement.GetProperty("steps").EnumerateArray()) {
                 index++;
@@ -58,7 +61,7 @@ internal static partial class Program
                 WindowsSupervisor.RunResult? result=null;
                 switch(operation) {
                     case "mkdir":
-                        Directory.CreateDirectory(ResolveInside(workspace,step.GetProperty("to").GetString()!));
+                        Directory.CreateDirectory(ResolveInside(cwd,step.GetProperty("to").GetString()!));
                         break;
                     case "copy":
                         var from=ResolveInside(workspace,step.GetProperty("from").GetString()!);
@@ -81,8 +84,10 @@ internal static partial class Program
                                 env[property.Name]=property.Value.GetString()!;
                             }
                         }
-                        result=await WindowsSupervisor.RunAsync(exe,args,cwd,stdout,stderr,TimeSpan.FromMinutes(45),overrides:env);
-                        if(result.TimedOut || result.Cancelled || result.ExitCode!=0)
+                        result=await WindowsSupervisor.RunAsync(exe,args,cwd,stdout,stderr,TimeSpan.FromMinutes(45),cancellation.Token,env);
+                        if(result.Cancelled)
+                            throw new ProfileException("DBM430",$"Step {id} cancelled.",5);
+                        if(result.TimedOut || result.ExitCode!=0)
                             throw new ProfileException("DBM413",$"Step {id} failed; exit {result.ExitCode}, timeout {result.TimedOut}.",Failed);
                         break;
                     default:
@@ -92,21 +97,32 @@ internal static partial class Program
                 await File.WriteAllTextAsync(manifest,JsonSerializer.Serialize(new{run_id=runId,source_sha=sha,profile_sha=Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(),status="IN PROGRESS",steps},JsonOptions));
             }
         } catch(Exception ex) {
-            status="FAIL";
+            status=ex is ProfileException e && e.ExitCode==5 ? "CANCELLED" : "FAIL";
             await File.WriteAllTextAsync(manifest,JsonSerializer.Serialize(new{run_id=runId,source_sha=sha,status,failed_step=index,error=ex.Message,steps},JsonOptions));
-            throw new ProfileException("DBM415","Build failed at step "+index+"; logs: "+logRoot+"; "+ex.Message,Failed);
+            throw new ProfileException("DBM415","Build "+status+" at step "+index+"; logs: "+logRoot+"; "+ex.Message,status=="CANCELLED" ? 5 : Failed);
+        } finally {
+            Console.CancelKeyPress-=cancelHandler;
         }
         var artifacts=new List<object>();
+        try {
         foreach(var output in profile.RootElement.GetProperty("outputs").EnumerateArray()) {
             var path=output.GetProperty("path").GetString()!;
             var candidates=path.Contains('*') ? Directory.GetFiles(ResolveInside(workspace,Path.GetDirectoryName(path)!),Path.GetFileName(path)) : new[]{ResolveInside(workspace,path)};
+            if(output.GetProperty("kind").GetString()=="nsis" && candidates.Length!=1)
+                throw new ProfileException("DBM431","Expected exactly one NSIS installer.",Failed);
             foreach(var candidate in candidates.Where(File.Exists)) {
+                if(new FileInfo(candidate).Length<=0)
+                    throw new ProfileException("DBM432","Zero-length build output: "+candidate,Failed);
                 using var stream=File.OpenRead(candidate);
                 var hash=Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
                 artifacts.Add(new{path=candidate,bytes=stream.Length,sha256=hash,kind=output.GetProperty("kind").GetString()});
             }
             if(candidates.Length==0 || candidates.All(x=>!File.Exists(x)))
                 throw new ProfileException("DBM416","Required output missing: "+path,Failed);
+        }
+        } catch(Exception ex) {
+            await File.WriteAllTextAsync(manifest,JsonSerializer.Serialize(new{run_id=runId,source_sha=sha,status="FAIL",stage="VERIFY",error=ex.Message,steps,artifacts},JsonOptions));
+            throw new ProfileException("DBM433","Artifact verification failed; manifest: "+manifest+"; "+ex.Message,Failed);
         }
         await File.WriteAllTextAsync(manifest,JsonSerializer.Serialize(new{run_id=runId,source_sha=sha,profile_sha=Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(),status,steps,artifacts},JsonOptions));
         WriteJson(new{schema_version=1,command="build",status,state="SUCCESS",run_id=runId,manifest,artifacts,acceptance=new{build="PASS",installer="NOT RUN",portable="NOT RUN",launch="NOT RUN",product="NOT RUN"}});
@@ -120,6 +136,16 @@ internal static partial class Program
         var prefix=Path.TrimEndingDirectorySeparator(Path.GetFullPath(root))+Path.DirectorySeparatorChar;
         if(!full.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) && full!=Path.TrimEndingDirectorySeparator(root))
             throw new ProfileException("DBM421","Profile path escapes workspace.",Blocked);
+        var cursor=full;
+        var normalizedRoot=Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        while(cursor.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) ||
+              string.Equals(cursor,normalizedRoot,StringComparison.OrdinalIgnoreCase)) {
+            if((File.Exists(cursor) || Directory.Exists(cursor)) &&
+               (File.GetAttributes(cursor) & FileAttributes.ReparsePoint)!=0)
+                throw new ProfileException("DBM434","Reparse segment in profile path.",Blocked);
+            if(string.Equals(cursor,normalizedRoot,StringComparison.OrdinalIgnoreCase)) break;
+            cursor=Path.GetDirectoryName(cursor) ?? "";
+        }
         return full;
     }
 
@@ -137,7 +163,7 @@ internal static partial class Program
 
     private static string ResolveTrustedExecutable(string name)
     {
-        if(!new[]{"git","cargo","node","python"}.Contains(name,StringComparer.Ordinal))
+        if(!new[]{"git","cargo","node","python","dotnet"}.Contains(name,StringComparer.Ordinal))
             throw new ProfileException("DBM422","Executable is not on reviewed allowlist.",Blocked);
         var path=Environment.GetEnvironmentVariable("PATH") ?? "";
         foreach(var dir in path.Split(Path.PathSeparator,StringSplitOptions.RemoveEmptyEntries)) {

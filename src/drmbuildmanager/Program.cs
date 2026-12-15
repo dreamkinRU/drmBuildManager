@@ -38,6 +38,7 @@ internal static partial class Program
                 "build" => await BuildAsync(parsed.Values),
                 "fixture" => await FixtureAsync(parsed.Values),
                 "supervisor-selftest" => await SupervisorSelftestAsync(parsed.Values),
+                "engine-selftest" => await EngineSelftestAsync(parsed.Values),
                 _ => EmitError("DBM003", $"Unknown command '{command}'.", InvalidInput)
             };
         }
@@ -345,7 +346,7 @@ internal static partial class Program
 
     private static int EmitError(string code, string message, int exitCode)
     {
-        WriteJson(new { schema_version = 1, command = Environment.GetCommandLineArgs().ElementAtOrDefault(1), status = exitCode == Blocked ? "BLOCKED" : "FAIL", state = exitCode == Blocked ? "BLOCKED" : "FAILED", errors = new[] { new { code, message, stage = "VALIDATE", remediation = "Correct the input or satisfy the stated prerequisite." } } });
+        WriteJson(new { schema_version = 1, command = Environment.GetCommandLineArgs().ElementAtOrDefault(1), status = exitCode == Blocked ? "BLOCKED" : "FAIL", state = exitCode == Blocked ? "BLOCKED" : exitCode == 5 ? "CANCELLED" : "FAILED", errors = new[] { new { code, message, stage = "VALIDATE", remediation = "Correct the input or satisfy the stated prerequisite." } } });
         return exitCode;
     }
 
