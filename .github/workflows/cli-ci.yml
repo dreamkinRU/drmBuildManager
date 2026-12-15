@@ -39,3 +39,6 @@ jobs:
       - name: Run NSIS harness contract tests (dry-run only)
         shell: pwsh
         run: ./tests/packaging/harness-contract-tests.ps1
+      - name: Validate drmLLMstudio profile schema contract
+        shell: pwsh
+        run: ./tests/packaging/profile-schema-contract-tests.ps1
