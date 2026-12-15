@@ -11,7 +11,7 @@ internal static partial class Program
         if (!OperatingSystem.IsWindows())
             throw new ProfileException("DBM501","Windows is required for supervisor acceptance.",Blocked);
         var host=Environment.ProcessPath ?? throw new InvalidOperationException("No process path");
-        var dll=typeof(Program).Assembly.Location;
+        var dll=Path.Combine(AppContext.BaseDirectory,"DrmBuildManager.dll");
         var prefix=Path.GetFileNameWithoutExtension(host).Equals("dotnet",StringComparison.OrdinalIgnoreCase)
             ? new [] {dll} : Array.Empty<string>();
         var root=Path.Combine(Path.GetTempPath(),"drmbuildmanager-supervisor-"+Guid.NewGuid().ToString("N"));
