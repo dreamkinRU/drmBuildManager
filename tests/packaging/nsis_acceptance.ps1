@@ -14,24 +14,30 @@ $script:logs = $null
 $script:journal = $null
 
 function Write-Result([string]$Status, [string]$Message, [string]$RunRoot, [string]$Digest, [int]$ExitCode) {
-    [ordered]@{
+    $state = 'FAILED'
+    if ($Status -eq 'PASS') { $state = 'SUCCESS' }
+    elseif ($Status -eq 'NOT RUN') { $state = 'BLOCKED' }
+    $stageStatus = 'NOT RUN'
+    if ($Status -eq 'PASS') { $stageStatus = 'PASS' }
+    $result = [ordered]@{
         schema_version = 1
         command = 'nsis-acceptance'
         status = $Status
-        state = if ($Status -eq 'PASS') { 'SUCCESS' } elseif ($Status -eq 'NOT RUN') { 'BLOCKED' } else { 'FAILED' }
+        state = $state
         installer_sha256 = $Digest
         run_root = $RunRoot
         message = $Message
         acceptance = @{
-            installer = if ($Status -eq 'PASS') { 'PASS' } else { 'NOT RUN' }
-            smoke = if ($Status -eq 'PASS') { 'PASS' } else { 'NOT RUN' }
-            uninstall = if ($Status -eq 'PASS') { 'PASS' } else { 'NOT RUN' }
-            user_data_preservation = if ($Status -eq 'PASS') { 'PASS' } else { 'NOT RUN' }
+            installer = $stageStatus
+            smoke = $stageStatus
+            uninstall = $stageStatus
+            user_data_preservation = $stageStatus
             product = 'NOT RUN'
         }
         warnings = @('DisposableVmConfirmed is operator attestation, not technical VM or host-share detection.')
         exit_code = $ExitCode
-    } | ConvertTo-Json -Depth 8 -Compress | Write-Output
+    }
+    $result | ConvertTo-Json -Depth 8 -Compress | Write-Output
 }
 
 function Snapshot([string]$Path) {
@@ -139,16 +145,16 @@ try {
         throw 'Staged installer hash mismatch.'
     }
 
-    $installed = $false
     try {
         Invoke-Checked $stagedInstaller @('/S', "/D=$target") 'install'
-        $installed = $true
         if (!(Test-Path -LiteralPath $smoke -PathType Leaf)) { throw 'Installed smoke executable is missing.' }
         if (!(Test-Path -LiteralPath $remove -PathType Leaf)) { throw 'Installed uninstaller is missing.' }
         Invoke-Checked $smoke @('--smoke-test') 'smoke'
     } finally {
-        if ($installed -and (Test-Path -LiteralPath $remove -PathType Leaf)) {
+        if (Test-Path -LiteralPath $remove -PathType Leaf) {
             Invoke-Checked $remove @('/S') 'uninstall'
+        } elseif (Test-Path -LiteralPath $target) {
+            throw 'Uninstaller missing after an install attempt; install target retained for inspection.'
         }
     }
 
