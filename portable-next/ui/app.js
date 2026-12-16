@@ -194,6 +194,7 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
    proof.overviewEvents.includes('Сборка завершена успешно')&&
    proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2));
   if(!proof.pass)proof.error='GUI evidence assertions failed';
+  if(versionCase){navigate('projects');$('versionCards').scrollIntoView({block:'start'});proof.captureView='projects';}
  }catch(error){proof.error=String(error)}
  try{await invoke('ci_gui_evidence',{evidence:JSON.stringify(proof,null,2)});}
  catch(error){console.error('CI GUI evidence write failed',error,proof);}

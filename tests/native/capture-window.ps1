@@ -1,7 +1,8 @@
 param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Evidence)
 $ErrorActionPreference='Stop'
-$png=Join-Path (Resolve-Path $Evidence).Path 'native-window.png'
-$meta=Join-Path $Evidence 'native-window-evidence.json'
+$stem=if ($env:DBM_CI_VERSION_CASE -eq 'true') {'version-manager-native'} else {'native-window'}
+$png=Join-Path (Resolve-Path $Evidence).Path "$stem.png"
+$meta=Join-Path $Evidence "$stem-evidence.json"
 $old=$env:DBM_CI_CAPTURE
 $p=$null
 try {

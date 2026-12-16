@@ -68,8 +68,6 @@ jobs:
         shell: pwsh
         run: |
           ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
-          Move-Item portable-dist/native-window.png portable-dist/version-manager-native.png
-          Move-Item portable-dist/native-window-evidence.json portable-dist/version-manager-image-evidence.json
       - name: Capture layout preview (static browser render)
         continue-on-error: true
         shell: pwsh

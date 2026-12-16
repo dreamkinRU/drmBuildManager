@@ -6,7 +6,7 @@ $workspace=Join-Path $root 'version-workspace'
 $source=Join-Path $root 'version-source'
 $profiles=Join-Path $root 'profiles/version-fixture'
 New-Item -ItemType Directory -Force $source,$profiles | Out-Null
-& git init --bare $origin
+& git init --bare --initial-branch=main $origin
 if($LASTEXITCODE) {throw 'origin init failed'}
 & git init -b main $source
 if($LASTEXITCODE) {throw 'source init failed'}
@@ -20,7 +20,7 @@ $old=(& git -C $source rev-parse HEAD).Trim()
 & git -C $source remote add origin $origin
 & git -C $source push -u origin main
 if($LASTEXITCODE) {throw 'initial push failed'}
-& git clone $origin $workspace
+& git clone --branch main $origin $workspace
 if($LASTEXITCODE) {throw 'clone failed'}
 [IO.File]::WriteAllText((Join-Path $source 'main.rs'),@'
 fn main(){
@@ -41,6 +41,10 @@ $profile=@{
 }|ConvertTo-Json -Depth 8
 [IO.File]::WriteAllText((Join-Path $profiles 'profile.json'),$profile,[Text.UTF8Encoding]::new($false))
 if((& git -C $workspace rev-parse HEAD).Trim() -ne $old) {throw 'initial workspace SHA mismatch'}
+# Isolate this scenario from the earlier fixture and persisted UI state.
+Remove-Item (Join-Path $root 'profiles/gui-fixture') -Recurse -Force
+Remove-Item (Join-Path $root 'profiles/drmllmstudio') -Recurse -Force
+Remove-Item (Join-Path $root 'projects.json') -Force -ErrorAction SilentlyContinue
 $proof=Join-Path $root 'version-gui-acceptance.json'
 "DBM_CI_GUI_WORKSPACE=$workspace" >> $env:GITHUB_ENV
 "DBM_CI_GUI_EVIDENCE=$proof" >> $env:GITHUB_ENV
