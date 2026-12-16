@@ -243,9 +243,19 @@ async fn open_output(path:String)->Result<(),String>{
     #[cfg(windows)] {Command::new("explorer.exe").arg(p).spawn().map_err(|e|e.to_string())?;}
     Ok(())
 }
+#[tauri::command]
+fn window_action(window:tauri::Window,action:String)->Result<(),String>{
+    let result=match action.as_str(){
+        "drag"=>window.start_dragging(),
+        "minimize"=>window.minimize(),
+        "toggle_maximize"=>if window.is_maximized().map_err(|e|e.to_string())?{window.unmaximize()}else{window.maximize()},
+        "close"=>window.close(),
+        _=>return Err("Unknown window action".into())
+    };result.map_err(|e|e.to_string())
+}
 fn main(){
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output])
+        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }

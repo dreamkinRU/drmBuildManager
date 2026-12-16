@@ -78,3 +78,7 @@ async function init(){
  }catch(e){log(String(e));}finally{lock(false);}
 }
 init();
+
+// Native window chrome: drag only empty layout surfaces, never interactive controls or text.
+for(const [id,action] of [['winMin','minimize'],['winMax','toggle_maximize'],['winClose','close']]) $(id).onclick=()=>invoke('window_action',{action}).catch(e=>log(String(e)));
+document.addEventListener('mousedown',e=>{if(e.button!==0||e.target.closest('button,input,select,textarea,a,label,pre,code,[role=log]'))return;if(!e.target.matches('body,main,.sidebar,.topbar,.content,.view,.page-heading,.brand,.top-actions,.window-controls'))return;invoke('window_action',{action:e.detail===2?'toggle_maximize':'drag'}).catch(e=>log(String(e)));});
