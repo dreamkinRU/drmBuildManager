@@ -3,66 +3,72 @@ $ErrorActionPreference='Stop'
 New-Item -ItemType Directory -Force $Evidence | Out-Null
 $meta=Join-Path $Evidence 'native-window-evidence.json'
 $p=$null
+$old=$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+$socket=$null
 try {
-  Add-Type -AssemblyName System.Drawing
-  Add-Type -AssemblyName System.Windows.Forms
-  Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class NativeWindowBounds {
- [StructLayout(LayoutKind.Sequential)] public struct RECT {public int Left, Top, Right, Bottom;}
- [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
- [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int command);
- [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
- [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int width, int height, uint flags);
-}
-'@
+  $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+  $listener.Start()
+  $port=$listener.LocalEndpoint.Port
+  $listener.Stop()
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=$port --remote-debugging-address=127.0.0.1"
   $resolved=(Resolve-Path $Exe).Path
   $p=Start-Process -FilePath $resolved -WorkingDirectory (Split-Path $resolved) -PassThru
-  $deadline=(Get-Date).AddSeconds(30)
+  $deadline=(Get-Date).AddSeconds(60)
+  $target=$null
   do {
-    Start-Sleep -Milliseconds 500
-    $p.Refresh()
-    if($p.HasExited){throw "Native GUI exited with code $($p.ExitCode)"}
-  } until ($p.MainWindowHandle -ne 0 -or (Get-Date) -ge $deadline)
-  if($p.MainWindowHandle -eq 0){throw 'Native GUI window not detected on CI runner'}
-  [void][NativeWindowBounds]::ShowWindow($p.MainWindowHandle,9)
-  $work=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-  $windowW=[Math]::Min(1200,[int]$work.Width)
-  $windowH=[Math]::Min(780,[int]$work.Height)
-  if($windowW -lt 850 -or $windowH -lt 600){throw "CI desktop too small: $windowW x $windowH"}
-  [void][NativeWindowBounds]::SetWindowPos($p.MainWindowHandle,[IntPtr]::Zero,[int]$work.Left,[int]$work.Top,$windowW,$windowH,0x0040)
-  [void][NativeWindowBounds]::SetForegroundWindow($p.MainWindowHandle)
-  Start-Sleep -Seconds 4
-  $rect=New-Object NativeWindowBounds+RECT
-  if(![NativeWindowBounds]::GetWindowRect($p.MainWindowHandle,[ref]$rect)){throw 'GetWindowRect failed'}
-  $w=$rect.Right-$rect.Left; $h=$rect.Bottom-$rect.Top
-  if($w -lt 200 -or $h -lt 200){throw "Invalid window bounds: $w x $h"}
-  $bmp=New-Object System.Drawing.Bitmap($w,$h)
-  $g=[System.Drawing.Graphics]::FromImage($bmp)
+    if($p.HasExited){throw "Native process exited: $($p.ExitCode)"}
+    try {
+      $pages=Invoke-RestMethod "http://127.0.0.1:$port/json/list" -TimeoutSec 2
+      $target=$pages | Where-Object {$_.type -eq 'page' -and $_.url -match 'tauri\.localhost|tauri://'} | Select-Object -First 1
+    } catch {}
+    if(!$target){Start-Sleep -Milliseconds 500}
+  } until ($target -or (Get-Date) -ge $deadline)
+  if(!$target){throw 'Tauri WebView2 target not found'}
+  $socket=[Net.WebSockets.ClientWebSocket]::new()
+  $cts=[Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(60))
+  $socket.ConnectAsync([Uri]$target.webSocketDebuggerUrl,$cts.Token).GetAwaiter().GetResult()
+  $script:seq=0
+  function Invoke-CDP($method,$parameters){
+    $script:seq++
+    $id=$script:seq
+    $data=[Text.Encoding]::UTF8.GetBytes((@{id=$id;method=$method;params=$parameters}|ConvertTo-Json -Compress -Depth 10))
+    $socket.SendAsync([ArraySegment[byte]]::new($data),[Net.WebSockets.WebSocketMessageType]::Text,$true,$cts.Token).GetAwaiter().GetResult()
+    do {
+      $stream=[IO.MemoryStream]::new()
+      try {
+        do {
+          $buf=[byte[]]::new(65536)
+          $r=$socket.ReceiveAsync([ArraySegment[byte]]::new($buf),$cts.Token).GetAwaiter().GetResult()
+          if($r.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close){throw 'CDP socket closed'}
+          $stream.Write($buf,0,$r.Count)
+        } until($r.EndOfMessage)
+        $reply=[Text.Encoding]::UTF8.GetString($stream.ToArray())|ConvertFrom-Json
+      } finally {$stream.Dispose()}
+    } until($reply.id -eq $id)
+    if($reply.error){throw ($reply.error|ConvertTo-Json -Compress)}
+    return $reply.result
+  }
+  $probe=Invoke-CDP 'Runtime.evaluate' @{expression="(async()=>{await document.fonts.ready; const b=document.querySelector('#heroBrowse'); const t=window.__TAURI__; return {title:document.title,ready:document.readyState,button:!!b&&b.getBoundingClientRect().width>0,bridge:!!t,runtime:t?await t.core.invoke('runtime_info'):null,width:innerWidth,height:innerHeight}})()";awaitPromise=$true;returnByValue=$true}
+  $v=$probe.result.value
+  if(!$v -or !$v.button -or !$v.bridge -or !$v.runtime){throw 'Native DOM or IPC readiness failed'}
+  $shot=Invoke-CDP 'Page.captureScreenshot' @{format='png';fromSurface=$true;captureBeyondViewport=$false}
+  $png=Join-Path $Evidence 'native-window.png'
+  [IO.File]::WriteAllBytes($png,[Convert]::FromBase64String($shot.data))
+  Add-Type -AssemblyName System.Drawing
+  $bmp=[Drawing.Bitmap]::new((Resolve-Path $png).Path)
   try {
-    $g.CopyFromScreen($rect.Left,$rect.Top,0,0,$bmp.Size)
-    # Ignore taskbar/borders and require actual rendered UI in the window center.
-    # A black window with a colorful taskbar must NEVER be accepted.
-    $colors=New-Object 'System.Collections.Generic.HashSet[int]'
-    $bright=0
-    $samples=0
-    for($y=[int]($h*.12);$y -lt [int]($h*.78);$y+=8){
-      for($x=[int]($w*.12);$x -lt [int]($w*.88);$x+=8){
-        $pixel=$bmp.GetPixel($x,$y)
-        [void]$colors.Add($pixel.ToArgb())
-        if([Math]::Max($pixel.R,[Math]::Max($pixel.G,$pixel.B)) -ge 110){$bright++}
-        $samples++
-      }
-    }
-    if($colors.Count -lt 12 -or $bright -lt 12){
-      throw "Native window content is blank: colors=$($colors.Count) bright_samples=$bright/$samples"
-    }
-    $bmp.Save((Join-Path $Evidence 'native-window.png'),[System.Drawing.Imaging.ImageFormat]::Png)
-    @{status='captured';width=$w;height=$h;unique_sample_colors=$colors.Count;source='running Tauri window'} | ConvertTo-Json | Set-Content $meta
-    Write-Host 'Native Tauri window screenshot captured'
-  } finally {$g.Dispose();$bmp.Dispose()}
+    $colors=[Collections.Generic.HashSet[int]]::new()
+    for($y=8;$y -lt $bmp.Height-8;$y+=8){for($x=8;$x -lt $bmp.Width-8;$x+=8){[void]$colors.Add($bmp.GetPixel($x,$y).ToArgb())}}
+    if($colors.Count -lt 12){throw 'Native WebView image blank'}
+    @{status='captured';source='running Tauri WebView2 surface';width=$bmp.Width;height=$bmp.Height;colors=$colors.Count;probe=$v}|ConvertTo-Json -Depth 10|Set-Content $meta
+  } finally {$bmp.Dispose()}
+  Write-Host 'Native WebView2 screenshot and IPC probe PASS'
 } catch {
-  @{status='unavailable';reason=$_.Exception.Message;source='running Tauri window'} | ConvertTo-Json | Set-Content $meta
-  Write-Warning "Native screenshot unavailable: $_"
-} finally {if($p -and !$p.HasExited){Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue}}
+  Remove-Item (Join-Path $Evidence 'native-window.png') -ErrorAction SilentlyContinue
+  @{status='unavailable';reason=$_.Exception.Message}|ConvertTo-Json|Set-Content $meta
+  throw
+} finally {
+  if($socket){$socket.Dispose()}
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=$old
+  if($p -and !$p.HasExited){Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue}
+}
