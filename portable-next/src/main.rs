@@ -3,6 +3,56 @@ use serde::{Serialize,Deserialize};
 use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader},time::Duration,collections::HashMap};
 use tauri::{Emitter,Manager};
 
+
+#[cfg(windows)]
+mod process_tree {
+    use std::{ffi::c_void,os::windows::io::AsRawHandle,process::Child,ptr::null_mut};
+    type Handle=*mut c_void;
+    #[repr(C)] struct BasicLimits {
+        process_user_time:i64,job_user_time:i64,flags:u32,
+        min_working_set:usize,max_working_set:usize,active_limit:u32,
+        affinity:usize,priority:u32,scheduling:u32
+    }
+    #[repr(C)] struct IoCounters {read_ops:u64,write_ops:u64,other_ops:u64,read_bytes:u64,write_bytes:u64,other_bytes:u64}
+    #[repr(C)] struct ExtendedLimits {
+        basic:BasicLimits,io:IoCounters,process_memory:usize,
+        job_memory:usize,peak_process_memory:usize,peak_job_memory:usize
+    }
+    #[link(name="kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes:Handle,name:*const u16)->Handle;
+        fn SetInformationJobObject(job:Handle,class:i32,info:*const c_void,len:u32)->i32;
+        fn AssignProcessToJobObject(job:Handle,process:Handle)->i32;
+        fn TerminateJobObject(job:Handle,code:u32)->i32;
+        fn CloseHandle(handle:Handle)->i32;
+    }
+    pub struct Job(Handle);
+    impl Job {
+        pub fn attach(child:&Child)->Result<Self,String>{
+            unsafe {
+                let handle=CreateJobObjectW(null_mut(),std::ptr::null());
+                if handle.is_null(){return Err(format!("CreateJobObjectW: {}",std::io::Error::last_os_error()))}
+                let job=Self(handle);
+                let mut limits:ExtendedLimits=std::mem::zeroed();
+                limits.basic.flags=0x2000;
+                if SetInformationJobObject(handle,9,&limits as *const _ as *const c_void,std::mem::size_of::<ExtendedLimits>() as u32)==0 {
+                    return Err(format!("SetInformationJobObject: {}",std::io::Error::last_os_error()))
+                }
+                if AssignProcessToJobObject(handle,child.as_raw_handle() as Handle)==0 {
+                    return Err(format!("AssignProcessToJobObject: {}",std::io::Error::last_os_error()))
+                }
+                Ok(job)
+            }
+        }
+        pub fn terminate(&self)->Result<(),String>{
+            if unsafe{TerminateJobObject(self.0,1)}==0 {
+                Err(format!("TerminateJobObject: {}",std::io::Error::last_os_error()))
+            } else {Ok(())}
+        }
+    }
+    impl Drop for Job {fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
+}
+
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool }
@@ -148,6 +198,14 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
                 #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
                 let mut child=cmd.spawn().map_err(|e|format!("{}: {}",step.executable,e))?;
+                #[cfg(windows)]
+                let job=match process_tree::Job::attach(&child){
+                    Ok(job)=>job,
+                    Err(error)=>{
+                        let _=child.kill();let _=child.wait();
+                        return Err(format!("Windows Job Object: {error}"))
+                    }
+                };
                 let stderr=child.stderr.take().ok_or("Нет stderr")?;
                 let stdout=child.stdout.take().ok_or("Нет stdout")?;
                 let a=app.clone();let number=i+1;
@@ -160,10 +218,9 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
                 });
                 let status=loop{
                     if state.lock().map_err(|e|e.to_string())?.cancel{
-                        #[cfg(windows)]{
-                            use std::os::windows::process::CommandExt;
-                            let _=Command::new("taskkill").creation_flags(0x08000000).args(["/T","/F","/PID",&child.id().to_string()]).status();
-                        }
+                        #[cfg(windows)]
+                        job.terminate()?;
+                        #[cfg(not(windows))]
                         let _=child.kill();
                         let _=child.wait();
                         let _=out_thread.join();let _=err_thread.join();
@@ -174,6 +231,8 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
                         None=>std::thread::sleep(Duration::from_millis(120))
                     }
                 };
+                #[cfg(windows)]
+                drop(job);
                 let _=out_thread.join();let _=err_thread.join();
                 if !status.success(){return Err(format!("Шаг {} завершился с кодом {:?}",i+1,status.code()))}
             }
