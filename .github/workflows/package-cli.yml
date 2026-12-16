@@ -49,6 +49,15 @@ jobs:
             Set-Content -LiteralPath 'PORTABLE-SHA256.txt' -Value "$hash  DrmBuildManager.exe"
             Write-Output "PASS portable.exe sha256=$hash"
           } finally { Pop-Location }
+      - name: Exercise actual portable GUI
+        shell: pwsh
+        run: ./tests/packaging/gui-acceptance.ps1 -Root dist -Evidence gui-evidence
+      - name: Upload actual GUI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drmBuildManager-gui-evidence
+          path: gui-evidence/
       - name: Upload standalone portable candidate
         uses: actions/upload-artifact@v4
         with:
