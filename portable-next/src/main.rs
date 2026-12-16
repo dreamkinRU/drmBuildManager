@@ -203,6 +203,25 @@ fn verify_outputs(root:&Path, outputs:&[BuildOutput])->Result<Vec<(PathBuf,u64)>
 mod native_tests {
     use super::*;
     #[test]
+    fn builds_fixture_through_engine(){
+        let root=std::env::temp_dir().join(format!("dbm-engine-test-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        std::fs::write(root.join("main.rs"),"fn main(){println!(\"fixture\");}").unwrap();
+        let profile:BuildProfile=serde_json::from_value(serde_json::json!({
+            "sourceSha":"fixture",
+            "steps":[{"operation":"process","cwd":".","executable":"rustc","args":["main.rs","-o","fixture.exe"]}],
+            "outputs":[{"kind":"desktop","path":"fixture.exe"}]
+        })).unwrap();
+        let log=Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink=log.clone();
+        execute_profile(&root,&profile,Arc::new(Mutex::new(JobState::default())),false,Arc::new(move|_,message,_|sink.lock().unwrap().push(message))).unwrap();
+        assert!(Command::new(root.join("fixture.exe")).output().unwrap().status.success());
+        assert!(log.lock().unwrap().iter().any(|line|line.contains("fixture.exe")));
+        println!("{}",log.lock().unwrap().join("\n"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn verifies_real_outputs(){
         let root=std::env::temp_dir().join(format!("dbm-output-test-{}",std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -260,12 +279,16 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
     let bytes=std::fs::read_to_string(&profile).map_err(|_|format!("Не найден профиль сборки: {}. Установите profile.json рядом с приложением.",profile.display()))?;
     let build:BuildProfile=serde_json::from_str(&bytes).map_err(|e|e.to_string())?;
     if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",build.source_sha,project.sha))}
+    execute_profile(&root,&build,state,launch,Arc::new(move|kind,message,step|emit(&app,kind,message,step)))
+}
+type Reporter=Arc<dyn Fn(&str,String,usize)+Send+Sync>;
+fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,launch:bool,report:Reporter)->Result<(),String>{
     let total=build.steps.len();
-    emit(&app,"info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
+    report("info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
     for (i,step) in build.steps.iter().enumerate(){
         if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Остановлено пользователем".into())}
         let cwd=safe_relative(&root,&step.cwd)?;
-        emit(&app,"step",format!("{}/{} · {} {}",i+1,total,step.operation,step.executable),i+1);
+        report("step",format!("{}/{} · {} {}",i+1,total,step.operation,step.executable),i+1);
         match step.operation.as_str(){
             "process"=>{
                 let allowed=["cargo","npm","python","dotnet","rustc"];
@@ -287,13 +310,13 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
                 };
                 let stderr=child.stderr.take().ok_or("Нет stderr")?;
                 let stdout=child.stdout.take().ok_or("Нет stdout")?;
-                let a=app.clone();let number=i+1;
+                let a=report.clone();let number=i+1;
                 let err_thread=std::thread::spawn(move||{
-                    for line in BufReader::new(stderr).lines().flatten(){emit(&a,"log",line,number);}
+                    for line in BufReader::new(stderr).lines().flatten(){a("log",line,number);}
                 });
-                let a=app.clone();
+                let a=report.clone();
                 let out_thread=std::thread::spawn(move||{
-                    for line in BufReader::new(stdout).lines().flatten(){emit(&a,"log",line,number);}
+                    for line in BufReader::new(stdout).lines().flatten(){a("log",line,number);}
                 });
                 let status=loop{
                     if state.lock().map_err(|e|e.to_string())?.cancel{
@@ -326,14 +349,14 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
         }
     }
     for (path,bytes) in verify_outputs(&root,&build.outputs)? {
-        emit(&app,"info",format!("Результат: {} · {} bytes",path.display(),bytes),total);
+        report("info",format!("Результат: {} · {} bytes",path.display(),bytes),total);
     }
     if launch {
         let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("В профиле не указан исполняемый файл desktop")?;
         let executable=safe_relative(&root,&output.path)?;
         if !executable.is_file()||executable.extension().and_then(|v|v.to_str()).map(|v|!v.eq_ignore_ascii_case("exe")).unwrap_or(true){return Err("Собранный EXE не обнаружен, запуск невозможен".into())}
         Command::new(&executable).current_dir(executable.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|format!("Ошибка запуска: {e}"))?;
-        emit(&app,"info",format!("Запущен {}",executable.display()),total);
+        report("info",format!("Запущен {}",executable.display()),total);
     }
     Ok(())
 }
