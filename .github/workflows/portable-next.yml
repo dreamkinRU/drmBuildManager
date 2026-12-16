@@ -3,7 +3,15 @@ on:
   pull_request:
     paths:
       - 'portable-next/**'
+      - 'profiles/**'
+      - '.github/workflows/**'
       - '.github/workflows/portable-next.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'portable-next/**'
+      - 'profiles/**'
+      - '.github/workflows/**'
   workflow_dispatch:
 jobs:
   portable:
