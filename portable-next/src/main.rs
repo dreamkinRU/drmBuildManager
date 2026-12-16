@@ -316,16 +316,14 @@ mod native_tests {
     #[test]
     #[cfg(windows)]
     fn suspended_spawn_resumes_and_runs(){
-        let root=std::env::temp_dir().join(format!("dbm-suspend-test-{}",std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let marker=root.join("completed.txt");
         let mut command=Command::new("cmd.exe");
-        command.args(["/C",&format!("echo complete > \"{}\"",marker.display())]);
-        let (mut child,job)=process_tree::Job::spawn(&mut command).unwrap();
-        assert!(child.wait().unwrap().success());
-        assert!(marker.exists(),"Suspended process was not resumed");
+        command.args(["/C","echo complete"]).stdout(Stdio::piped());
+        let (child,job)=process_tree::Job::spawn(&mut command).unwrap();
+        let output=child.wait_with_output().unwrap();
+        assert!(output.status.success(),"Resumed child failed: {:?}",output.status);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("complete"),
+                "No stdout from suspended/resumed process");
         drop(job);
-        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     #[cfg(windows)]
