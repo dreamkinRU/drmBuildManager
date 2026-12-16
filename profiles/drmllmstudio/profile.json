@@ -1,5 +1,5 @@
 {
-  "sourceSha": "54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1",
+  "sourceSha": "ebc5c12791ef6d0352fb7776a4a15c0a955ea9fc",
   "target": "x86_64-pc-windows-msvc",
   "steps": [
     {
@@ -14,7 +14,7 @@
         "1",
         "--no-deps"
       ],
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L75",
       "execution": "NOT RUN"
     },
@@ -26,7 +26,7 @@
         "ci",
         "--prefer-offline"
       ],
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L81",
       "execution": "NOT RUN"
     },
@@ -38,7 +38,7 @@
         "run",
         "build"
       ],
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L82",
       "execution": "NOT RUN"
     },
@@ -49,7 +49,7 @@
       "args": [
         "scripts/make_icon.py"
       ],
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L83",
       "execution": "NOT RUN"
     },
@@ -64,7 +64,7 @@
         "--target",
         "x86_64-pc-windows-msvc"
       ],
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L99",
       "execution": "NOT RUN"
     },
@@ -81,7 +81,7 @@
         "--target",
         "x86_64-pc-windows-msvc"
       ],
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L125",
       "execution": "NOT RUN"
     },
@@ -98,7 +98,7 @@
         "--locked",
         "--offline",
         "--features",
-        "local-worker",
+        "local-worker,vulkan",
         "--bin",
         "drm-stdio-local-worker"
       ],
@@ -106,9 +106,12 @@
         "LLAMA_BUILD_SHARED_LIBS": "0",
         "GGML_CCACHE": "OFF",
         "GGML_NATIVE": "OFF",
-        "CMAKE_BUILD_PARALLEL_LEVEL": "4"
+        "CMAKE_BUILD_PARALLEL_LEVEL": "1",
+        "CMAKE_GENERATOR": "Ninja",
+        "CARGO_TARGET_DIR": ".dbm-vk",
+        "LIBCLANG_PATH": "C:\\Program Files\\LLVM\\bin"
       },
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L126",
       "execution": "NOT RUN"
     },
@@ -116,16 +119,16 @@
       "cwd": "apps/desktop/src-tauri",
       "operation": "mkdir",
       "to": "binaries",
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L127-L128",
       "execution": "NOT RUN"
     },
     {
       "cwd": ".",
       "operation": "copy",
-      "from": "tools/llama-native/target/release/drm-stdio-local-worker.exe",
+      "from": ".dbm-vk/release/drm-stdio-local-worker.exe",
       "to": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L127-L128",
       "execution": "NOT RUN"
     },
@@ -139,7 +142,7 @@
         "--release",
         "--locked"
       ],
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L131",
       "execution": "NOT RUN"
     },
@@ -153,7 +156,7 @@
         "--release",
         "--locked"
       ],
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L134",
       "execution": "NOT RUN"
     },
@@ -171,7 +174,7 @@
         "--bundles",
         "nsis"
       ],
-      "verification": "VERIFIED",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "desktop-candidate.yml:L143",
       "execution": "NOT RUN"
     }
@@ -195,5 +198,12 @@
       "verification": "VERIFIED",
       "execution": "NOT RUN"
     }
-  ]
+  ],
+  "prerequisites": {
+    "rust": "1.100.1",
+    "vulkanSdk": "1.4.363.1",
+    "cmakeGenerator": "Ninja",
+    "nodeVersionFile": ".github/ci/node-version",
+    "sdkSha256": "c02932bd9a968b22d404536108adaacac908c081cd6b0113f5bfefc523dd0a6a"
+  }
 }

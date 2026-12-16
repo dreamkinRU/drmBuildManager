@@ -414,7 +414,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 let executable=if step.executable=="npm"{"npm.cmd"}else{step.executable.as_str()};
                 let mut cmd=Command::new(executable);
                 cmd.args(&step.args).current_dir(&cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
-                let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL"];
+                let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
                 #[cfg(windows)]
                 let (mut child,job)=process_tree::Job::spawn(&mut cmd)
