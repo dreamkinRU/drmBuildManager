@@ -203,6 +203,30 @@ async fn choose_workspace(app:tauri::AppHandle)->Result<Option<String>,String>{
 }
 #[tauri::command]
 async fn choose_output(app:tauri::AppHandle)->Result<Option<String>,String>{choose_workspace(app).await}
+#[derive(Clone,Serialize)]
+#[serde(rename_all="camelCase")]
+struct ProfileChoice { id:String,name:String,source_sha:String,steps:usize,compatible:bool }
+fn profile_folder()->Result<PathBuf,String>{config_file("profiles")}
+fn profile_file(id:&str)->Result<PathBuf,String>{
+ if id.is_empty() || id.len()>100 || !id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_'){return Err("Недопустимый ID профиля".into())}
+ let file=profile_folder()?.join(id).join("profile.json");
+ if !file.is_file(){return Err(format!("Профиль не найден: {id}"))}Ok(file)
+}
+fn read_profile(id:&str)->Result<BuildProfile,String>{serde_json::from_str(&std::fs::read_to_string(profile_file(id)?).map_err(|e|e.to_string())?).map_err(|e|e.to_string())}
+#[tauri::command]
+async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String>{
+ tauri::async_runtime::spawn_blocking(move||{
+ let project=inspect(workspace)?;let mut found=Vec::new();let folder=profile_folder()?;
+ if !folder.exists(){return Ok(found)}
+ for entry in std::fs::read_dir(folder).map_err(|e|e.to_string())?{
+ let entry=entry.map_err(|e|e.to_string())?;
+ if !entry.file_type().map_err(|e|e.to_string())?.is_dir(){continue}
+ let id=entry.file_name().to_string_lossy().to_string();
+ if let Ok(build)=read_profile(&id){found.push(ProfileChoice{id:id.clone(),name:id,source_sha:build.source_sha.clone(),steps:build.steps.len(),compatible:build.source_sha.eq_ignore_ascii_case(&project.sha)})}
+ }
+ found.sort_by(|a,b|b.compatible.cmp(&a.compatible).then(a.name.cmp(&b.name)));Ok(found)
+ }).await.map_err(|e|e.to_string())?
+}
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct BuildProfile { source_sha:String, steps:Vec<BuildStep>, outputs:Vec<BuildOutput> }
@@ -341,13 +365,10 @@ mod native_tests {
     }
 }
 
-fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
+fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
     let project=inspect(workspace)?;
     let root=PathBuf::from(&project.workspace);
-    let profile=std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Не найдена папка EXE")?.join("profiles").join("drmllmstudio").join("profile.json");
-    // Run only explicitly supplied local profiles adjacent to the portable executable.
-    let bytes=std::fs::read_to_string(&profile).map_err(|_|format!("Не найден профиль сборки: {}. Установите profile.json рядом с приложением.",profile.display()))?;
-    let build:BuildProfile=serde_json::from_str(&bytes).map_err(|e|e.to_string())?;
+    let build=read_profile(&profile_id)?;
     if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",build.source_sha,project.sha))}
     let log_dir=config_file("logs")?;
     std::fs::create_dir_all(&log_dir).map_err(|e|format!("Создание папки журналов: {e}"))?;
@@ -367,7 +388,7 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
         if let Err(error)=write_result{if let Ok(mut slot)=failure.lock(){*slot=Some(error.to_string())}}
         emit(&app,kind,message,step);
     });
-    reporter("info",format!("Журнал сборки: {}",log_path.display()),0);
+    reporter("info",format!("Профиль {} · Журнал сборки: {}",profile_id,log_path.display()),0);
     let result=execute_profile(&root,&build,state,launch,reporter.clone());
     reporter(if result.is_ok(){"info"}else{"error"},match &result{
         Ok(())=>"Build finished successfully".to_string(),
@@ -453,7 +474,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
     Ok(())
 }
 #[tauri::command]
-async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,launch:bool)->Result<(),String>{
+async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool)->Result<(),String>{
     {
         let mut job=state.0.lock().map_err(|e|e.to_string())?;
         if job.running{return Err("Сборка уже выполняется".into())}
@@ -462,7 +483,7 @@ async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,worksp
     let current=state.0.clone();
     tauri::async_runtime::spawn(async move{
         let clone=current.clone();let handle=app.clone();
-        let result=tauri::async_runtime::spawn_blocking(move||run_profile(handle,workspace,clone,launch)).await;
+        let result=tauri::async_runtime::spawn_blocking(move||run_profile(handle,workspace,profile_id,clone,launch)).await;
         let message=match result{
             Ok(Ok(()))=>("done","Сборка завершена успешно".to_string()),
             Ok(Err(e))=>("error",e),
@@ -484,10 +505,10 @@ fn build_state(state:tauri::State<'_,AppState>)->Result<bool,String>{
     Ok(state.0.lock().map_err(|e|e.to_string())?.running)
 }
 #[tauri::command]
-fn output_location(workspace:String)->Result<String,String>{
+fn output_location(workspace:String,profile_id:String)->Result<String,String>{
     let project=inspect(workspace)?;
-    let profile=std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Нет папки EXE")?.join("profiles/drmllmstudio/profile.json");
-    let build:BuildProfile=serde_json::from_str(&std::fs::read_to_string(profile).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    let build=read_profile(&profile_id)?;
+    if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
     let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Не указан выходной EXE")?;
     let path=safe_relative(Path::new(&project.workspace),&output.path)?;
     Ok(path.parent().ok_or("Нет каталога результата")?.to_string_lossy().to_string())
@@ -511,9 +532,9 @@ fn window_action(window:tauri::Window,action:String)->Result<(),String>{
 }
 #[tauri::command]
 fn folder_exists(workspace:String)->bool{Path::new(&workspace).is_dir()}
-fn existing_output(workspace:String)->Result<(PathBuf,BuildProfile),String>{
+fn existing_output(workspace:String,profile_id:String)->Result<(PathBuf,BuildProfile),String>{
  let project=inspect(workspace)?;
- let build:BuildProfile=serde_json::from_str(&std::fs::read_to_string(config_file("profiles/drmllmstudio/profile.json")?).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+ let build=read_profile(&profile_id)?;
  if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
  let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
  let exe=safe_relative(Path::new(&project.workspace),&output.path)?;
@@ -522,19 +543,19 @@ fn existing_output(workspace:String)->Result<(PathBuf,BuildProfile),String>{
 #[derive(Serialize)]
 struct OutputInfo{bytes:Option<u64>,mode:Option<String>}
 #[tauri::command]
-async fn output_info(workspace:String)->Result<OutputInfo,String>{
+async fn output_info(workspace:String,profile_id:String)->Result<OutputInfo,String>{
  tauri::async_runtime::spawn_blocking(move||{
- let (exe,build)=existing_output(workspace)?;
+ let (exe,build)=existing_output(workspace,profile_id)?;
  let bytes=std::fs::metadata(&exe).ok().filter(|m|m.is_file()).map(|m|m.len());
  let mode=if build.steps.iter().any(|s|s.executable=="cargo"&&s.args.iter().any(|a|a=="--release")){Some("Release".into())}else{None};
  Ok(OutputInfo{bytes,mode})
  }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-async fn launch_existing(workspace:String,state:tauri::State<'_,AppState>)->Result<(),String>{
+async fn launch_existing(workspace:String,profile_id:String,state:tauri::State<'_,AppState>)->Result<(),String>{
  if state.0.lock().map_err(|e|e.to_string())?.running{return Err("Сборка выполняется".into())}
  tauri::async_runtime::spawn_blocking(move||{
- let (exe,_)=existing_output(workspace)?;
+ let (exe,_)=existing_output(workspace,profile_id)?;
  if !exe.is_file()||!exe.extension().and_then(|v|v.to_str()).map(|v|v.eq_ignore_ascii_case("exe")).unwrap_or(false){return Err("EXE не найден".into())}
  Command::new(&exe).current_dir(exe.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|e.to_string())?;Ok(())
  }).await.map_err(|e|e.to_string())?
@@ -583,6 +604,6 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing])
+        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
