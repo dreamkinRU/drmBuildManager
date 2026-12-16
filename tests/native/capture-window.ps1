@@ -5,6 +5,8 @@ $meta=Join-Path $Evidence 'native-window-evidence.json'
 $p=$null
 $old=$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $socket=$null
+$oldFolder=$env:WEBVIEW2_USER_DATA_FOLDER
+$env:WEBVIEW2_USER_DATA_FOLDER=Join-Path $env:RUNNER_TEMP ('dbm-webview-'+[Guid]::NewGuid().ToString())
 try {
   $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
   $listener.Start()
@@ -15,15 +17,17 @@ try {
   $p=Start-Process -FilePath $resolved -WorkingDirectory (Split-Path $resolved) -PassThru
   $deadline=(Get-Date).AddSeconds(60)
   $target=$null
+  $lastError='No endpoint response'
+  $pages=@()
   do {
     if($p.HasExited){throw "Native process exited: $($p.ExitCode)"}
     try {
       $pages=Invoke-RestMethod "http://127.0.0.1:$port/json/list" -TimeoutSec 2
-      $target=$pages | Where-Object {$_.type -eq 'page' -and $_.url -match 'tauri\.localhost|tauri://'} | Select-Object -First 1
-    } catch {}
+      $target=$pages | Where-Object {$_.type -eq 'page' -and $_.url -match 'tauri\.localhost|tauri://|localhost'} | Select-Object -First 1
+    } catch {$lastError=$_.Exception.Message}
     if(!$target){Start-Sleep -Milliseconds 500}
   } until ($target -or (Get-Date) -ge $deadline)
-  if(!$target){throw 'Tauri WebView2 target not found'}
+  if(!$target){throw "Tauri WebView2 target not found: $lastError; targets=$($pages|ConvertTo-Json -Compress -Depth 4)"}
   $socket=[Net.WebSockets.ClientWebSocket]::new()
   $cts=[Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(60))
   $socket.ConnectAsync([Uri]$target.webSocketDebuggerUrl,$cts.Token).GetAwaiter().GetResult()
@@ -70,5 +74,6 @@ try {
 } finally {
   if($socket){$socket.Dispose()}
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=$old
+  $env:WEBVIEW2_USER_DATA_FOLDER=$oldFolder
   if($p -and !$p.HasExited){Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue}
 }
