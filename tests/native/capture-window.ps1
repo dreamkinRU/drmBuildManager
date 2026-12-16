@@ -5,6 +5,7 @@ $meta=Join-Path $Evidence 'native-window-evidence.json'
 $p=$null
 try {
   Add-Type -AssemblyName System.Drawing
+  Add-Type -AssemblyName System.Windows.Forms
   Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -26,7 +27,11 @@ public static class NativeWindowBounds {
   } until ($p.MainWindowHandle -ne 0 -or (Get-Date) -ge $deadline)
   if($p.MainWindowHandle -eq 0){throw 'Native GUI window not detected on CI runner'}
   [void][NativeWindowBounds]::ShowWindow($p.MainWindowHandle,9)
-  [void][NativeWindowBounds]::SetWindowPos($p.MainWindowHandle,[IntPtr]::Zero,80,80,1040,780,0x0040)
+  $work=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+  $windowW=[Math]::Min(1200,[int]$work.Width)
+  $windowH=[Math]::Min(780,[int]$work.Height)
+  if($windowW -lt 850 -or $windowH -lt 600){throw "CI desktop too small: $windowW x $windowH"}
+  [void][NativeWindowBounds]::SetWindowPos($p.MainWindowHandle,[IntPtr]::Zero,[int]$work.Left,[int]$work.Top,$windowW,$windowH,0x0040)
   [void][NativeWindowBounds]::SetForegroundWindow($p.MainWindowHandle)
   Start-Sleep -Seconds 4
   $rect=New-Object NativeWindowBounds+RECT
