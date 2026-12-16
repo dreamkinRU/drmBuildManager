@@ -19,7 +19,10 @@ Compiler steps can generate build outputs within the checkout; read-only here me
 
 ## Acceptance gaps
 
-- Native Windows Job Object process supervision from the legacy builder has **not** yet been ported; current Stop uses process-tree termination through `taskkill /T /F`. An interrupted build must still be tested with real subprocess trees.
+- Native Windows Job Object supervision starts child processes suspended, assigns them to a kill-on-close Job Object, and resumes the primary thread after successful assignment. Windows CI exercises direct and descendant termination.
+- The native Build Engine saves each build's streamed output and final outcome to `logs/build-*.log` beside the Portable executable. Log write failures prevent false PASS.
+- CI attempts to capture a screenshot from the running Tauri process. If its desktop session cannot be captured, `native-window-evidence.json` explicitly records `unavailable`; a static browser preview does not qualify as native evidence.
+- Superseded .NET GUI files and its old GUI acceptance harness have been deleted. The .NET CLI remains pending full replacement of its source-management functions.
 - The profile is currently packaged for **drmLLMstudio only**. More projects require profile selection and verification.
 - User Windows 10 acceptance, actual drmLLMstudio NSIS build, runtime Vulkan/GGUF acceptance and reliable cross-process cleanup have **not** passed.
 - A browser-rendered screenshot, if produced by CI, is a static layout preview, not evidence that the actual Tauri window ran.
