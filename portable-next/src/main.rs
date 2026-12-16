@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde::{Serialize,Deserialize};
-use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Write},time::Duration};
+use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader},time::Duration,collections::HashMap};
 use tauri::{Emitter,Manager};
 
 #[derive(Clone,Serialize,Deserialize)]
@@ -41,9 +41,7 @@ fn config_file(file:&str)->Result<PathBuf,String>{
 }
 fn write_json<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
     let bytes=serde_json::to_vec_pretty(value).map_err(|e|e.to_string())?;
-    let temp=path.with_extension("tmp");
-    std::fs::write(&temp,bytes).map_err(|e|e.to_string())?;
-    std::fs::rename(&temp,path).map_err(|e|e.to_string())
+    std::fs::write(path,bytes).map_err(|e|e.to_string())
 }
 #[tauri::command]
 fn runtime_info()->String { format!("{} / {}",std::env::consts::OS,std::env::consts::ARCH) }
@@ -98,12 +96,16 @@ async fn choose_workspace(app:tauri::AppHandle)->Result<Option<String>,String>{
 #[tauri::command]
 async fn choose_output(app:tauri::AppHandle)->Result<Option<String>,String>{choose_workspace(app).await}
 #[derive(Deserialize)]
-struct BuildProfile { steps:Vec<BuildStep> }
+#[serde(rename_all="camelCase")]
+struct BuildProfile { source_sha:String, steps:Vec<BuildStep>, outputs:Vec<BuildOutput> }
+#[derive(Deserialize)]
+struct BuildOutput {kind:String,path:String}
 #[derive(Deserialize)]
 struct BuildStep {
     operation:String,cwd:String,
     #[serde(default)] executable:String,
     #[serde(default)] args:Vec<String>,
+    #[serde(default)] env:HashMap<String,String>,
     #[serde(default)] to:String,
     #[serde(default)] from:String,
 }
@@ -121,13 +123,14 @@ fn safe_relative(root:&Path,rel:&str)->Result<PathBuf,String>{
     }
     Ok(full)
 }
-fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>)->Result<(),String>{
+fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
     let project=inspect(workspace)?;
     let root=PathBuf::from(&project.workspace);
     let profile=std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Не найдена папка EXE")?.join("profiles").join("drmllmstudio").join("profile.json");
     // Run only explicitly supplied local profiles adjacent to the portable executable.
     let bytes=std::fs::read_to_string(&profile).map_err(|_|format!("Не найден профиль сборки: {}. Установите profile.json рядом с приложением.",profile.display()))?;
     let build:BuildProfile=serde_json::from_str(&bytes).map_err(|e|e.to_string())?;
+    if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",build.source_sha,project.sha))}
     let total=build.steps.len();
     emit(&app,"info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
     for (i,step) in build.steps.iter().enumerate(){
@@ -141,6 +144,8 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>)
                 let executable=if step.executable=="npm"{"npm.cmd"}else{step.executable.as_str()};
                 let mut cmd=Command::new(executable);
                 cmd.args(&step.args).current_dir(&cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
+                let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL"];
+                for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
                 #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
                 let mut child=cmd.spawn().map_err(|e|format!("{}: {}",step.executable,e))?;
                 let stderr=child.stderr.take().ok_or("Нет stderr")?;
@@ -182,10 +187,17 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>)
             _=>return Err(format!("Операция профиля не поддерживается: {}",step.operation))
         }
     }
+    if launch {
+        let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("В профиле не указан исполняемый файл desktop")?;
+        let executable=safe_relative(&root,&output.path)?;
+        if !executable.is_file()||executable.extension().and_then(|v|v.to_str()).map(|v|!v.eq_ignore_ascii_case("exe")).unwrap_or(true){return Err("Собранный EXE не обнаружен, запуск невозможен".into())}
+        Command::new(&executable).current_dir(executable.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|format!("Ошибка запуска: {e}"))?;
+        emit(&app,"info",format!("Запущен {}",executable.display()),total);
+    }
     Ok(())
 }
 #[tauri::command]
-async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String)->Result<(),String>{
+async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,launch:bool)->Result<(),String>{
     {
         let mut job=state.0.lock().map_err(|e|e.to_string())?;
         if job.running{return Err("Сборка уже выполняется".into())}
@@ -194,7 +206,7 @@ async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,worksp
     let current=state.0.clone();
     tauri::async_runtime::spawn(async move{
         let clone=current.clone();let handle=app.clone();
-        let result=tauri::async_runtime::spawn_blocking(move||run_profile(handle,workspace,clone)).await;
+        let result=tauri::async_runtime::spawn_blocking(move||run_profile(handle,workspace,clone,launch)).await;
         let message=match result{
             Ok(Ok(()))=>("done","Сборка завершена успешно".to_string()),
             Ok(Err(e))=>("error",e),
@@ -216,6 +228,15 @@ fn build_state(state:tauri::State<'_,AppState>)->Result<bool,String>{
     Ok(state.0.lock().map_err(|e|e.to_string())?.running)
 }
 #[tauri::command]
+fn output_location(workspace:String)->Result<String,String>{
+    let project=inspect(workspace)?;
+    let profile=std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Нет папки EXE")?.join("profiles/drmllmstudio/profile.json");
+    let build:BuildProfile=serde_json::from_str(&std::fs::read_to_string(profile).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Не указан выходной EXE")?;
+    let path=safe_relative(Path::new(&project.workspace),&output.path)?;
+    Ok(path.parent().ok_or("Нет каталога результата")?.to_string_lossy().to_string())
+}
+#[tauri::command]
 async fn open_output(path:String)->Result<(),String>{
     let p=PathBuf::from(&path).canonicalize().map_err(|e|e.to_string())?;
     if !p.is_dir(){return Err("Выберите существующую папку".into())}
@@ -225,6 +246,6 @@ async fn open_output(path:String)->Result<(),String>{
 fn main(){
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,open_output])
+        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }

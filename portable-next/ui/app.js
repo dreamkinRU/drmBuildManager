@@ -40,7 +40,7 @@ async function inspect(save=false){const workspace=$('workspace').value.trim();i
 async function loadProject(workspace){$('workspace').value=workspace;await inspect(false);navigate('projects');}
 async function browse(){if(busy||building)return;try{const workspace=await invoke('choose_workspace');if(workspace){$('workspace').value=workspace;navigate('projects');await inspect(false);}}catch(e){log('Ошибка диалога: '+String(e));}}
 async function chooseOutput(){try{const output=await invoke('choose_output');if(output)$('output').value=output;}catch(e){$('settingsHint').textContent=String(e);}}
-async function runBuild(){if(!active||building)return;try{await invoke('start_build',{workspace:active.workspace});building=true;lastStep=0;$('stepLabel').textContent='Начало';$('progressBar').style.width='4%';navigate('build');log('Запущена сборка: '+active.workspace);render();}catch(e){log('Запуск не удался: '+String(e));$('buildStatus').textContent='Ошибка запуска';navigate('journal');}}
+async function runBuild(){if(!active||building)return;try{await invoke('start_build',{workspace:active.workspace,launch:true});building=true;lastStep=0;$('stepLabel').textContent='Начало';$('progressBar').style.width='4%';navigate('build');log('Запущена сборка: '+active.workspace);render();}catch(e){log('Запуск не удался: '+String(e));$('buildStatus').textContent='Ошибка запуска';navigate('journal');}}
 async function stopBuild(){try{await invoke('stop_build');log('Отправлена команда Stop');$('buildStatus').textContent='Остановка…';}catch(e){log(String(e));}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
 async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
@@ -53,7 +53,7 @@ $('quickBuild').onclick=()=>{navigate('build');runBuild();};
 $('projectBuild').onclick=()=>navigate('build');
 $('removeProject').onclick=async()=>{if(!active||building)return;try{profiles=await invoke('remove_project',{workspace:active.workspace});log('Удалён из списка: '+active.workspace);active=null;for(const id of ['title','branch','sha','origin'])$(id).textContent='—';status('Не выбран');render();}catch(e){log(String(e));}};
 $('runBuild').onclick=runBuild;$('stopBuild').onclick=stopBuild;$('showLogs').onclick=()=>navigate('journal');
-$('openResult').onclick=async()=>{const path=settings.outputDirectory||active?.workspace;if(!path)return;try{await invoke('open_output',{path});}catch(e){log(String(e));navigate('journal');}};
+$('openResult').onclick=async()=>{if(!active&&!settings.outputDirectory)return;try{const path=settings.outputDirectory||await invoke('output_location',{workspace:active.workspace});await invoke('open_output',{path});}catch(e){log(String(e));navigate('journal');}};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('details').textContent);}catch(e){log('Ошибка копирования: '+e);}};
 $('clear').onclick=()=>{$('details').textContent='';};
 $('browseOutput').onclick=chooseOutput;$('saveSettings').onclick=saveSettings;

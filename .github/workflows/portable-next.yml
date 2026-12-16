@@ -14,18 +14,37 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: portable-next
+      - name: Validate frontend syntax
+        shell: pwsh
+        run: node --check portable-next/ui/app.js
       - name: Compile native desktop
         run: cargo build --release --manifest-path portable-next/Cargo.toml
-      - name: Stage and measure executable
+      - name: Stage portable EXE, profile, ZIP and size evidence
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force portable-dist | Out-Null
+          New-Item -ItemType Directory -Force portable-dist/profiles/drmllmstudio | Out-Null
           Copy-Item portable-next/target/release/drmbuildmanager.exe portable-dist/
+          Copy-Item profiles/drmllmstudio/profile.json portable-dist/profiles/drmllmstudio/profile.json
           $exe=Get-Item portable-dist/drmbuildmanager.exe
+          $profile=Get-Item portable-dist/profiles/drmllmstudio/profile.json
+          $payloadBytes=$exe.Length+$profile.Length
+          if ($payloadBytes -gt 20000000) { throw "Portable payload exceeds 20 MB: $payloadBytes" }
+          Compress-Archive -Path portable-dist/drmbuildmanager.exe,portable-dist/profiles -DestinationPath portable-dist/drmBuildManager-Portable-win-x64.zip
           $hash=(Get-FileHash $exe.FullName).Hash
-          @{bytes=$exe.Length;sha256=$hash;engine='NOT RUN';size_target_met=($exe.Length -le 20000000)} | ConvertTo-Json | Set-Content portable-dist/evidence.json
+          @{bytes=$exe.Length;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILE INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
           Get-Content portable-dist/evidence.json
+      - name: Capture layout preview (static browser render)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $edge='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+          if (Test-Path $edge) {
+            $page=[Uri](Resolve-Path portable-next/ui/index.html).Path
+            & $edge --headless=new --disable-gpu --no-first-run --hide-scrollbars --window-size=1440,1000 "--screenshot=$((Resolve-Path portable-dist).Path)\workspace-preview.png" $page.AbsoluteUri
+            if (Test-Path portable-dist/workspace-preview.png) { Write-Host 'Static workspace screenshot captured' }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: native-portable-preview
           path: portable-dist/
+          if-no-files-found: error
