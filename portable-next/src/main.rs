@@ -1,12 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde::{Serialize,Deserialize};
-use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader},time::Duration,collections::HashMap};
+use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Write},time::Duration,collections::HashMap};
 use tauri::{Emitter,Manager};
 
 
 #[cfg(windows)]
 mod process_tree {
-    use std::{ffi::c_void,os::windows::io::AsRawHandle,process::Child,ptr::null_mut};
+    use std::{ffi::c_void,os::windows::io::AsRawHandle,process::{Child,Command},ptr::null_mut};
     type Handle=*mut c_void;
     #[repr(C)] struct BasicLimits {
         process_user_time:i64,job_user_time:i64,flags:u32,
@@ -18,8 +18,18 @@ mod process_tree {
         basic:BasicLimits,io:IoCounters,process_memory:usize,
         job_memory:usize,peak_process_memory:usize,peak_job_memory:usize
     }
+    const CREATE_SUSPENDED:u32=0x00000004;
+    const CREATE_NO_WINDOW:u32=0x08000000;
+    const TH32CS_SNAPTHREAD:u32=0x00000004;
+    const THREAD_SUSPEND_RESUME:u32=0x0002;
+    #[repr(C)] struct ThreadEntry {size:u32,usage:u32,id:u32,owner:u32,base_priority:i32,delta_priority:i32,flags:u32}
     #[link(name="kernel32")]
     extern "system" {
+        fn CreateToolhelp32Snapshot(flags:u32,process_id:u32)->Handle;
+        fn Thread32First(snapshot:Handle,entry:*mut ThreadEntry)->i32;
+        fn Thread32Next(snapshot:Handle,entry:*mut ThreadEntry)->i32;
+        fn OpenThread(access:u32,inherit:i32,id:u32)->Handle;
+        fn ResumeThread(thread:Handle)->u32;
         fn CreateJobObjectW(attributes:Handle,name:*const u16)->Handle;
         fn SetInformationJobObject(job:Handle,class:i32,info:*const c_void,len:u32)->i32;
         fn AssignProcessToJobObject(job:Handle,process:Handle)->i32;
@@ -28,7 +38,22 @@ mod process_tree {
     }
     pub struct Job(Handle);
     impl Job {
-        pub fn attach(child:&Child)->Result<Self,String>{
+        pub fn spawn(cmd:&mut Command)->Result<(Child,Self),String>{
+            use std::os::windows::process::CommandExt;
+            // Keep the process suspended until it joins the Job Object.
+            cmd.creation_flags(CREATE_SUSPENDED|CREATE_NO_WINDOW);
+            let mut child=cmd.spawn().map_err(|e|format!("CreateProcess suspended: {e}"))?;
+            let job=match Self::attach(&child){
+                Ok(job)=>job,
+                Err(error)=>{let _=child.kill();let _=child.wait();return Err(error)}
+            };
+            if let Err(error)=resume_process_thread(child.id()){
+                let _=job.terminate();let _=child.kill();let _=child.wait();
+                return Err(error)
+            }
+            Ok((child,job))
+        }
+        fn attach(child:&Child)->Result<Self,String>{
             unsafe {
                 let handle=CreateJobObjectW(null_mut(),std::ptr::null());
                 if handle.is_null(){return Err(format!("CreateJobObjectW: {}",std::io::Error::last_os_error()))}
@@ -48,6 +73,39 @@ mod process_tree {
             if unsafe{TerminateJobObject(self.0,1)}==0 {
                 Err(format!("TerminateJobObject: {}",std::io::Error::last_os_error()))
             } else {Ok(())}
+        }
+    }
+    // std::process::Child does not expose the initial thread handle.
+    // The thread snapshot is taken before the suspended child can execute.
+    fn resume_process_thread(pid:u32)->Result<(),String>{
+        unsafe {
+            let snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+            if snapshot as isize == -1{return Err(format!("Thread snapshot: {}",std::io::Error::last_os_error()))}
+            let mut entry:ThreadEntry=std::mem::zeroed();
+            entry.size=std::mem::size_of::<ThreadEntry>() as u32;
+            let mut found=false;
+            let mut error=None;
+            if Thread32First(snapshot,&mut entry)!=0{
+                loop{
+                    if entry.owner==pid{
+                        found=true;
+                        let thread=OpenThread(THREAD_SUSPEND_RESUME,0,entry.id);
+                        if thread.is_null(){error=Some(format!("OpenThread: {}",std::io::Error::last_os_error()))}
+                        else{
+                            let previous=ResumeThread(thread);
+                            if previous==u32::MAX{error=Some(format!("ResumeThread: {}",std::io::Error::last_os_error()))}
+                            else if previous!=1{error=Some(format!("Unexpected suspend count: {previous}"))}
+                            CloseHandle(thread);
+                        }
+                        break
+                    }
+                    if Thread32Next(snapshot,&mut entry)==0{break}
+                }
+            }
+            CloseHandle(snapshot);
+            if let Some(error)=error{return Err(error)}
+            if !found{return Err(format!("Suspended main thread not found for PID {pid}"))}
+            Ok(())
         }
     }
     impl Drop for Job {fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
@@ -237,9 +295,9 @@ mod native_tests {
     #[test]
     #[cfg(windows)]
     fn job_terminates_descendant(){
-        use std::os::windows::process::CommandExt;
-        let mut parent=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","Start-Sleep -Seconds 2; $p=Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; Write-Output $p.Id; Wait-Process -Id $p.Id"]).creation_flags(0x08000000).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-        let job=match process_tree::Job::attach(&parent){Ok(j)=>j,Err(e)=>{let _=parent.kill();let _=parent.wait();panic!("{e}")}};
+        let mut command=Command::new("powershell.exe");
+        command.args(["-NoProfile","-NonInteractive","-Command","Start-Sleep -Seconds 2; $p=Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; Write-Output $p.Id; Wait-Process -Id $p.Id"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (mut parent,job)=process_tree::Job::spawn(&mut command).unwrap();
         let mut reader=BufReader::new(parent.stdout.take().unwrap());
         let (tx,rx)=std::sync::mpsc::channel();
         std::thread::spawn(move||{let mut line=String::new();let _=reader.read_line(&mut line);let _=tx.send(line);});
@@ -257,10 +315,24 @@ mod native_tests {
     }
     #[test]
     #[cfg(windows)]
+    fn suspended_spawn_resumes_and_runs(){
+        let root=std::env::temp_dir().join(format!("dbm-suspend-test-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker=root.join("completed.txt");
+        let mut command=Command::new("cmd.exe");
+        command.args(["/C",&format!("echo complete > \"{}\"",marker.display())]);
+        let (mut child,job)=process_tree::Job::spawn(&mut command).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(marker.exists(),"Suspended process was not resumed");
+        drop(job);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[cfg(windows)]
     fn job_terminates_process(){
-        use std::os::windows::process::CommandExt;
-        let mut child=Command::new("ping.exe").args(["-n","60","127.0.0.1"]).creation_flags(0x08000000).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let job=match process_tree::Job::attach(&child){Ok(j)=>j,Err(e)=>{let _=child.kill();let _=child.wait();panic!("{e}")}};
+        let mut command=Command::new("ping.exe");
+        command.args(["-n","60","127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null());
+        let (mut child,job)=process_tree::Job::spawn(&mut command).unwrap();
         job.terminate().unwrap();
         let start=std::time::Instant::now();
         loop{
@@ -298,16 +370,11 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 cmd.args(&step.args).current_dir(&cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
                 let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
-                #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
-                let mut child=cmd.spawn().map_err(|e|format!("{}: {}",step.executable,e))?;
                 #[cfg(windows)]
-                let job=match process_tree::Job::attach(&child){
-                    Ok(job)=>job,
-                    Err(error)=>{
-                        let _=child.kill();let _=child.wait();
-                        return Err(format!("Windows Job Object: {error}"))
-                    }
-                };
+                let (mut child,job)=process_tree::Job::spawn(&mut cmd)
+                    .map_err(|e|format!("Windows Job Object / {}: {e}",step.executable))?;
+                #[cfg(not(windows))]
+                let mut child=cmd.spawn().map_err(|e|format!("{}: {}",step.executable,e))?;
                 let stderr=child.stderr.take().ok_or("Нет stderr")?;
                 let stdout=child.stdout.take().ok_or("Нет stdout")?;
                 let a=report.clone();let number=i+1;
