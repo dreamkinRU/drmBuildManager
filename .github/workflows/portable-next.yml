@@ -54,7 +54,10 @@ jobs:
           @{bytes=$exe.Length;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILE INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
           Copy-Item native-fixture/build.log portable-dist/fixture-build.log
           Get-Content portable-dist/evidence.json
-      - name: Capture running native Tauri window (explicit evidence)
+      - name: Prepare source-pinned Git fixture and GUI profile
+        shell: pwsh
+        run: ./tests/native/prepare-gui-fixture.ps1 -Evidence portable-dist
+      - name: Capture real GUI build, launch, event log and filled native window
         shell: pwsh
         run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Capture layout preview (static browser render)

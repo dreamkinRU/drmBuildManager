@@ -96,6 +96,50 @@ function updateFooter(){ $('displayPath').textContent=displayPath(active?.worksp
 $('projectSearch').oninput=render;$('importProject').onclick=browse;$('changeFolder').onclick=browse;$('openFolder').onclick=()=>active&&invoke('open_output',{path:active.workspace}).catch(e=>log(String(e)));$('buildOnly').onclick=()=>runBuild(false);
 async function refreshOutput(){const workspace=active?.workspace;if(!workspace)return;try{const info=await invoke('output_info',{workspace,profileId:selectedProfile});if(active?.workspace===workspace)outputInfo=info;}catch{if(active?.workspace===workspace)outputInfo=null;}render();}
 $('launchOnly').onclick=async()=>{if(!active||busy||building)return;lock(true);try{await invoke('launch_existing',{workspace:active.workspace,profileId:selectedProfile});log('Приложение запущено');lastResult='Запущено';}catch(e){log(String(e));lastResult='Ошибка запуска';navigate('journal');}finally{lock(false);}};
+
+/* CI-only desktop automation: use the actual UI handlers and rendered event log.
+ * Activated by Rust only when CI=true and a local Git fixture is supplied. */
+window.__DBM_CI_AUTORUN=async({workspace})=>{
+ const proof={pass:false,scenario:'native-webview-git-profile-build-launch-events',workspace};
+ const until=async(predicate,label,timeout=90000)=>{
+  const deadline=Date.now()+timeout;
+  while(Date.now()<deadline){
+   if(predicate())return;
+   await new Promise(resolve=>setTimeout(resolve,150));
+  }
+  throw new Error('GUI timeout: '+label);
+ };
+ try{
+  await until(()=>!busy,'initial app readiness',20000);
+  $('workspace').value=workspace;
+  $('save').click(); // Real Save-project UI handler, no direct project-state injection.
+  await until(()=>!busy&&active?.workspace&&selectedProfile,'Git connection and pinned profile');
+  const choice=availableProfiles.find(p=>p.id===selectedProfile);
+  if(!choice?.compatible)throw new Error('Pinned build profile was not selected');
+  proof.project={name:name(active.workspace),branch:active.branch,sha:active.sha,origin:active.origin,dirty:active.dirty};
+  proof.profile={id:selectedProfile,sha:choice.sourceSha,steps:choice.steps,compatible:choice.compatible};
+  proof.projectCount=$('projectCount').textContent;
+  $('overviewBuild').click(); // The visible operator-panel Build & Launch button.
+  await until(()=>building||lastResult==='Ошибка запуска','GUI build start');
+  await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',120000);
+  const eventLog=$('details').textContent;
+  proof.status=lastResult;proof.progress=$('overviewProgress').style.width;
+  proof.events=eventLog.split('\n').slice(-80);
+  proof.overviewEvents=$('overviewEvents').textContent;
+  proof.profileShown=$('profileSummary').textContent;
+  proof.projectShown=$('currentName').textContent;
+  proof.eventStepCount=(eventLog.match(/ · process rustc/g)||[]).length;
+  proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&
+   eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
+   eventLog.includes('Результат:')&&proof.eventStepCount>=1&&
+   proof.overviewEvents.includes('Сборка завершена успешно')&&
+   proof.projectCount!=='0'&&proof.projectShown===proof.project.name;
+  if(!proof.pass)proof.error='GUI evidence assertions failed';
+ }catch(error){proof.error=String(error)}
+ try{await invoke('ci_gui_evidence',{evidence:JSON.stringify(proof,null,2)});}
+ catch(error){console.error('CI GUI evidence write failed',error,proof);}
+};
+
 init();
 
 // Native window chrome: drag only empty layout surfaces, never interactive controls or text.

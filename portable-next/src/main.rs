@@ -560,6 +560,16 @@ async fn launch_existing(workspace:String,profile_id:String,state:tauri::State<'
  Command::new(&exe).current_dir(exe.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|e.to_string())?;Ok(())
  }).await.map_err(|e|e.to_string())?
 }
+// The evidence sink is usable only inside a dedicated Windows CI fixture run.
+// Production launches cannot write to this endpoint.
+#[tauri::command]
+fn ci_gui_evidence(evidence:String)->Result<(),String>{
+    if std::env::var("CI").as_deref()!=Ok("true") || std::env::var_os("DBM_CI_GUI_WORKSPACE").is_none(){
+        return Err("GUI evidence is restricted to CI".into())
+    }
+    let file=std::env::var_os("DBM_CI_GUI_EVIDENCE").ok_or("GUI evidence path missing")?;
+    std::fs::write(PathBuf::from(file),evidence).map_err(|e|e.to_string())
+}
 fn main(){
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
@@ -570,7 +580,19 @@ fn main(){
                     let window=app.get_webview_window("main").ok_or("Missing main webview")?;
                     let output=PathBuf::from(output);
                     std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_secs(8));
+                        if let Some(evidence)=std::env::var_os("DBM_CI_GUI_EVIDENCE"){
+                            let start=std::time::Instant::now();
+                            while !Path::new(&evidence).is_file() && start.elapsed()<Duration::from_secs(110){
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                            if !Path::new(&evidence).is_file(){
+                                let _=std::fs::write(output.with_extension("error.txt"),"GUI acceptance evidence timed out");
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1200));
+                        }else{
+                            std::thread::sleep(Duration::from_secs(8));
+                        }
                         let _=window.with_webview(move |webview| {
                             // Use the existing WebView2 controller, not a remote debugging port.
                             unsafe {
@@ -602,8 +624,27 @@ fn main(){
                     });
                 }
             }
+            #[cfg(windows)]
+            if std::env::var("CI").as_deref()==Ok("true"){
+                if let Some(workspace)=std::env::var_os("DBM_CI_GUI_WORKSPACE"){
+                    if let Some(window)=app.get_webview_window("main"){
+                        let workspace=workspace.to_string_lossy().to_string();
+                        std::thread::spawn(move||{
+                            std::thread::sleep(Duration::from_secs(5));
+                            let script=format!("window.__DBM_CI_AUTORUN?.({{workspace:{}}});",
+                                serde_json::to_string(&workspace).unwrap_or_else(|_|"null".to_string()));
+                            if let Err(error)=window.eval(&script){
+                                if let Some(path)=std::env::var_os("DBM_CI_GUI_EVIDENCE"){
+                                    let _=std::fs::write(path,format!("{{\"pass\":false,\"error\":{}}}",
+                                        serde_json::to_string(&error.to_string()).unwrap_or_default()));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles])
+        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }

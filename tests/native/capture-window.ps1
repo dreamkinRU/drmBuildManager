@@ -8,7 +8,7 @@ try {
   $env:DBM_CI_CAPTURE=$png
   $resolved=(Resolve-Path $Exe).Path
   $p=Start-Process -FilePath $resolved -WorkingDirectory (Split-Path $resolved) -PassThru
-  $deadline=(Get-Date).AddSeconds(60)
+  $deadline=(Get-Date).AddSeconds(135)
   do {
     if($p.HasExited){throw "Native process exited: $($p.ExitCode)"}
     $err=[IO.Path]::ChangeExtension($png,'error.txt')
@@ -16,6 +16,17 @@ try {
     Start-Sleep -Milliseconds 500
   } until ((Test-Path $png) -or (Get-Date) -ge $deadline)
   if(!(Test-Path $png)){throw 'Internal CapturePreview timed out'}
+  if ($env:DBM_CI_GUI_EVIDENCE) {
+    if (!(Test-Path $env:DBM_CI_GUI_EVIDENCE)) { throw 'GUI evidence was not generated' }
+    $gui=Get-Content $env:DBM_CI_GUI_EVIDENCE -Raw | ConvertFrom-Json
+    if (!$gui.pass) { throw "GUI acceptance failed: $($gui.error); log=$($gui.events -join '; ')" }
+    $marker=Join-Path $env:DBM_CI_GUI_WORKSPACE 'gui-fixture-launched.txt'
+    $launchDeadline=(Get-Date).AddSeconds(15)
+    while (!(Test-Path $marker) -and (Get-Date) -lt $launchDeadline) { Start-Sleep -Milliseconds 150 }
+    if (!(Test-Path $marker)) { throw 'Compiled GUI fixture EXE did not run' }
+    if ((Get-Content $marker -Raw).Trim() -ne 'launched') { throw 'Fixture launch marker differs' }
+    Write-Host "GUI acceptance PASS: $($gui.project.name) / profile $($gui.profile.id) / $($gui.progress)"
+  }
   Add-Type -AssemblyName System.Drawing
   $bmp=[Drawing.Bitmap]::new($png)
   try {
