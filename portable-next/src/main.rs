@@ -212,8 +212,8 @@ async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,worksp
             Ok(Err(e))=>("error",e),
             Err(e)=>("error",e.to_string())
         };
-        emit(&app,message.0,message.1,0);
         if let Ok(mut job)=current.lock(){job.running=false;job.cancel=false;}
+        emit(&app,message.0,message.1,0);
     });
     Ok(())
 }
@@ -255,9 +255,37 @@ fn window_action(window:tauri::Window,action:String)->Result<(),String>{
 }
 #[tauri::command]
 fn folder_exists(workspace:String)->bool{Path::new(&workspace).is_dir()}
+fn existing_output(workspace:String)->Result<(PathBuf,BuildProfile),String>{
+ let project=inspect(workspace)?;
+ let build:BuildProfile=serde_json::from_str(&std::fs::read_to_string(config_file("profiles/drmllmstudio/profile.json")?).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+ if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
+ let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
+ let exe=safe_relative(Path::new(&project.workspace),&output.path)?;
+ Ok((exe,build))
+}
+#[derive(Serialize)]
+struct OutputInfo{bytes:Option<u64>,mode:Option<String>}
+#[tauri::command]
+async fn output_info(workspace:String)->Result<OutputInfo,String>{
+ tauri::async_runtime::spawn_blocking(move||{
+ let (exe,build)=existing_output(workspace)?;
+ let bytes=std::fs::metadata(&exe).ok().filter(|m|m.is_file()).map(|m|m.len());
+ let mode=if build.steps.iter().any(|s|s.executable=="cargo"&&s.args.iter().any(|a|a=="--release")){Some("Release".into())}else{None};
+ Ok(OutputInfo{bytes,mode})
+ }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn launch_existing(workspace:String,state:tauri::State<'_,AppState>)->Result<(),String>{
+ if state.0.lock().map_err(|e|e.to_string())?.running{return Err("Сборка выполняется".into())}
+ tauri::async_runtime::spawn_blocking(move||{
+ let (exe,_)=existing_output(workspace)?;
+ if !exe.is_file()||!exe.extension().and_then(|v|v.to_str()).map(|v|v.eq_ignore_ascii_case("exe")).unwrap_or(false){return Err("EXE не найден".into())}
+ Command::new(&exe).current_dir(exe.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|e.to_string())?;Ok(())
+ }).await.map_err(|e|e.to_string())?
+}
 fn main(){
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists])
+        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
