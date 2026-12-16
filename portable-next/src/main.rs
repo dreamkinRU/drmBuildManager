@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde::{Serialize,Deserialize};
 use std::{path::PathBuf,process::Command};
-#[derive(Serialize,Deserialize)]
+#[derive(Clone,Serialize,Deserialize)]
 struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool }
 fn git(path:&std::path::Path,args:&[&str])->Result<String,String>{
     use std::os::windows::process::CommandExt;
@@ -20,6 +20,30 @@ async fn inspect_project(workspace:String)->Result<Project,String>{
 }
 #[tauri::command]
 fn runtime_info()->String{format!("{} / {}",std::env::consts::OS,std::env::consts::ARCH)}
+fn profile_path()->Result<PathBuf,String>{
+    let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+    Ok(exe.parent().ok_or("Executable directory unavailable")?.join("projects.json"))
+}
+#[tauri::command]
+fn list_projects()->Result<Vec<Project>,String>{
+    let path=profile_path()?;
+    match std::fs::read_to_string(path){
+        Ok(s)=>serde_json::from_str(&s).map_err(|e|e.to_string()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Vec::new()),
+        Err(e)=>Err(e.to_string())
+    }
+}
+#[tauri::command]
+async fn save_project(workspace:String)->Result<Vec<Project>,String>{
+    let project=inspect_project(workspace).await?;
+    let mut projects=list_projects()?;
+    projects.retain(|p|!p.workspace.eq_ignore_ascii_case(&project.workspace));
+    projects.push(project);
+    let path=profile_path()?;
+    let data=serde_json::to_vec_pretty(&projects).map_err(|e|e.to_string())?;
+    std::fs::write(path,data).map_err(|e|e.to_string())?;
+    Ok(projects)
+}
 fn main(){
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![runtime_info,inspect_project]).run(tauri::generate_context!()).expect("desktop runtime failed");
+    tauri::Builder::default().invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project]).run(tauri::generate_context!()).expect("desktop runtime failed");
 }
