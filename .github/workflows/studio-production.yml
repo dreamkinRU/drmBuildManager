@@ -1,0 +1,90 @@
+name: Studio production acceptance
+on:
+  workflow_dispatch:
+    inputs:
+      parallelism:
+        description: 'Native CMake jobs (1 baseline, 4 experimental)'
+        type: choice
+        options: ['1', '4']
+        default: '1'
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portable-next
+      - name: Validate frontend syntax
+        shell: pwsh
+        run: node --check portable-next/ui/app.js
+      - name: Compile native desktop
+        run: cargo build --release --manifest-path portable-next/Cargo.toml
+      - name: Stage portable EXE, profile, ZIP and size evidence
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force portable-dist/profiles/drmllmstudio | Out-Null
+          Copy-Item portable-next/target/release/drmbuildmanager.exe portable-dist/
+          Copy-Item profiles/drmllmstudio/profile.json portable-dist/profiles/drmllmstudio/profile.json
+          $exe=Get-Item portable-dist/drmbuildmanager.exe
+          $profile=Get-Item portable-dist/profiles/drmllmstudio/profile.json
+          $payloadBytes=$exe.Length+$profile.Length
+          if ($payloadBytes -gt 20000000) { throw "Portable payload exceeds 20 MB: $payloadBytes" }
+          Compress-Archive -Path portable-dist/drmbuildmanager.exe,portable-dist/profiles -DestinationPath portable-dist/drmBuildManager-Portable-win-x64.zip
+          $hash=(Get-FileHash $exe.FullName).Hash
+          @{bytes=$exe.Length;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILE INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
+          Get-Content portable-dist/evidence.json
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup/toolchains/1.100.1-x86_64-pc-windows-msvc
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.npm
+            ${{ runner.temp }}/vulkan-sdk.exe
+          key: studio-tools-${{ runner.os }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
+      - name: Prepare pinned Studio and compiler tools
+        shell: pwsh
+        run: ./tests/native/prepare-studio.ps1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/studio/.dbm-vk
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
+          key: studio-compiled-v1-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ inputs.parallelism }}
+      - name: Select benchmark parallelism
+        shell: pwsh
+        run: |
+          $path='portable-dist/profiles/drmllmstudio/profile.json'
+          $profile=Get-Content $path -Raw | ConvertFrom-Json
+          foreach($step in $profile.steps) {
+            if ($step.env -and $step.env.CMAKE_BUILD_PARALLEL_LEVEL) { $step.env.CMAKE_BUILD_PARALLEL_LEVEL='${{ inputs.parallelism }}' }
+          }
+          [IO.File]::WriteAllText((Resolve-Path $path).Path,($profile | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+      - name: Build and launch actual Studio through GUI
+        shell: pwsh
+        run: |
+          $timer=[Diagnostics.Stopwatch]::StartNew()
+          try { ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist }
+          finally {
+            $timer.Stop()
+            @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ inputs.parallelism }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
+          }
+      - name: Capture layout preview (static browser render)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $edge='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+          if (Test-Path $edge) {
+            $page=[Uri](Resolve-Path portable-next/ui/index.html).Path
+            & $edge --headless=new --disable-gpu --no-first-run --hide-scrollbars --window-size=1440,1000 "--screenshot=$((Resolve-Path portable-dist).Path)\workspace-preview.png" $page.AbsoluteUri
+            if (Test-Path portable-dist/workspace-preview.png) { Write-Host 'Static workspace screenshot captured' }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: studio-production-evidence
+          path: portable-dist/
+          if-no-files-found: error

@@ -12,7 +12,7 @@ $version='1.4.363.1'
 $sdk="C:\VulkanSDK\$version"
 if (!(Test-Path "$sdk\Bin\glslc.exe")) {
   $installer=Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
-  Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer -TimeoutSec 300
+  if (!(Test-Path $installer)) { Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer -TimeoutSec 300 }
   if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'c02932bd9a968b22d404536108adaacac908c081cd6b0113f5bfefc523dd0a6a') { throw 'SDK hash mismatch' }
   $p=Start-Process $installer -ArgumentList @('--accept-licenses','--default-answer','--confirm-command','install') -Wait -PassThru
   if ($p.ExitCode) { throw 'SDK install failed' }
