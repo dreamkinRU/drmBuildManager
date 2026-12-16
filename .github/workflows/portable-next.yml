@@ -1,0 +1,28 @@
+name: Native Portable candidate
+on:
+  pull_request:
+    paths:
+      - 'portable-next/**'
+      - '.github/workflows/portable-next.yml'
+  workflow_dispatch:
+jobs:
+  portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile native desktop
+        run: cargo build --release --manifest-path portable-next/Cargo.toml
+      - name: Stage and measure executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force portable-dist | Out-Null
+          Copy-Item portable-next/target/release/drmbuildmanager.exe portable-dist/
+          $exe=Get-Item portable-dist/drmbuildmanager.exe
+          $hash=(Get-FileHash $exe.FullName).Hash
+          @{bytes=$exe.Length;sha256=$hash;engine='NOT RUN';size_target_met=($exe.Length -le 20000000)} | ConvertTo-Json | Set-Content portable-dist/evidence.json
+          Get-Content portable-dist/evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-portable-preview
+          path: portable-dist/

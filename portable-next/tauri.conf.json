@@ -1,0 +1,25 @@
+{
+  "productName": "drmBuildManager",
+  "version": "0.1.0",
+  "identifier": "ru.dreamkin.drmbuildmanager",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "drmBuildManager",
+        "width": 1200,
+        "height": 780,
+        "minWidth": 850,
+        "minHeight": 600
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

@@ -1,0 +1,2 @@
+# Native Portable Edition
+Approved direction: Tauri 2 + Rust, Windows 10/11 x64, no installer for BuildManager itself. Target complete portable payload <=20 MB excluding system WebView2 and external compilers. This initial executable is a UI preview, not a replacement engine. Existing C# candidate remains available. Next: port source verification, profiles, Windows Job Object supervision, cancellation, live logs, build outputs and cache; verify real fixture and GUI. Target projects may still produce NSIS. No release until acceptance.
