@@ -253,9 +253,11 @@ fn window_action(window:tauri::Window,action:String)->Result<(),String>{
         _=>return Err("Unknown window action".into())
     };result.map_err(|e|e.to_string())
 }
+#[tauri::command]
+fn folder_exists(workspace:String)->bool{Path::new(&workspace).is_dir()}
 fn main(){
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action])
+        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
