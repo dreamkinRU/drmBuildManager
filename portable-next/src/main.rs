@@ -141,6 +141,22 @@ fn inspect(workspace:String)->Result<Project,String> {
     Ok(Project{workspace:path.to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty:!git(&path,&["--no-optional-locks","status","--porcelain"])?.is_empty()})
 }
 #[tauri::command]
+async fn studio_remote_versions()->Result<serde_json::Value,String>{
+ tauri::async_runtime::spawn_blocking(||{
+  let fetch=|path:&str|->Result<serde_json::Value,String>{
+   let url=format!("https://api.github.com/repos/dreamkinRU/drmLLMstudio/{path}");
+   let out=Command::new("curl.exe").args(["--fail","--silent","--show-error","--max-time","15","--proto","=https","-H","User-Agent: drmBuildManager",&url]).output().map_err(|e|e.to_string())?;
+   if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).into_owned())}
+   serde_json::from_slice(&out.stdout).map_err(|e|e.to_string())
+  };
+  let pr=fetch("pulls/193")?;
+  let sha=pr["head"]["sha"].as_str().ok_or("Missing PR SHA")?;
+  if sha.len()!=40||!sha.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Invalid SHA".into())}
+  let runs=fetch(&format!("actions/runs?head_sha={sha}&per_page=10")).ok();
+  Ok(serde_json::json!({"pr":pr,"runs":runs}))
+ }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
 async fn git_revisions(workspace:String)->Result<Vec<String>,String>{
     tauri::async_runtime::spawn_blocking(move||{
         let p=inspect(workspace)?;let root=Path::new(&p.workspace);
@@ -676,6 +692,6 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
+        .invoke_handler(tauri::generate_handler![studio_remote_versions,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
