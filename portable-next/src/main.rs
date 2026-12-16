@@ -1,61 +1,230 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde::{Serialize,Deserialize};
-use std::{path::PathBuf,process::Command};
+use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Write},time::Duration};
+use tauri::{Emitter,Manager};
+
 #[derive(Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
 struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool }
-fn git(path:&std::path::Path,args:&[&str])->Result<String,String>{
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+struct Settings { theme:String, output_directory:String, close_on_success:bool }
+impl Default for Settings {
+    fn default()->Self { Self{theme:"dark".into(),output_directory:String::new(),close_on_success:false} }
+}
+#[derive(Clone,Serialize)]
+#[serde(rename_all="camelCase")]
+struct BuildEvent { kind:String, message:String, step:usize }
+#[derive(Default)]
+struct JobState { running:bool, cancel:bool }
+struct AppState(Arc<Mutex<JobState>>);
+
+fn git(path:&Path,args:&[&str])->Result<String,String> {
     use std::os::windows::process::CommandExt;
     let out=Command::new("git").creation_flags(0x08000000).current_dir(path).args(args).output().map_err(|e|e.to_string())?;
-    if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).into_owned())}
+    if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())}
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+fn inspect(workspace:String)->Result<Project,String> {
+    let path=PathBuf::from(&workspace).canonicalize().map_err(|e|e.to_string())?;
+    let root=PathBuf::from(git(&path,&["rev-parse","--show-toplevel"])?).canonicalize().map_err(|e|e.to_string())?;
+    if path!=root{return Err("Выберите корневую папку Git-репозитория".into())}
+    let origin=git(&path,&["remote","get-url","origin"]).unwrap_or_else(|_|"Локальный репозиторий".into());
+    Ok(Project{workspace:path.to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty:!git(&path,&["--no-optional-locks","status","--porcelain"])?.is_empty()})
 }
 #[tauri::command]
 async fn inspect_project(workspace:String)->Result<Project,String>{
-    tauri::async_runtime::spawn_blocking(move || {
-        let path=PathBuf::from(&workspace).canonicalize().map_err(|e|e.to_string())?;
-        let root=PathBuf::from(git(&path,&["rev-parse","--show-toplevel"])?).canonicalize().map_err(|e|e.to_string())?;
-        if path!=root{return Err("Select the Git repository root".into())}
-        Ok(Project{workspace,origin:git(&path,&["remote","get-url","origin"])?,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty:!git(&path,&["--no-optional-locks","status","--porcelain"])?.is_empty()})
-    }).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move||inspect(workspace)).await.map_err(|e|e.to_string())?
+}
+fn config_file(file:&str)->Result<PathBuf,String>{
+    Ok(std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Не найдена папка приложения")?.join(file))
+}
+fn write_json<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
+    let bytes=serde_json::to_vec_pretty(value).map_err(|e|e.to_string())?;
+    let temp=path.with_extension("tmp");
+    std::fs::write(&temp,bytes).map_err(|e|e.to_string())?;
+    std::fs::rename(&temp,path).map_err(|e|e.to_string())
 }
 #[tauri::command]
-fn runtime_info()->String{format!("{} / {}",std::env::consts::OS,std::env::consts::ARCH)}
-fn profile_path()->Result<PathBuf,String>{
-    let exe=std::env::current_exe().map_err(|e|e.to_string())?;
-    Ok(exe.parent().ok_or("Executable directory unavailable")?.join("projects.json"))
-}
+fn runtime_info()->String { format!("{} / {}",std::env::consts::OS,std::env::consts::ARCH) }
 #[tauri::command]
 fn list_projects()->Result<Vec<Project>,String>{
-    let path=profile_path()?;
-    match std::fs::read_to_string(path){
+    match std::fs::read_to_string(config_file("projects.json")?){
         Ok(s)=>serde_json::from_str(&s).map_err(|e|e.to_string()),
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Vec::new()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(vec![]),
         Err(e)=>Err(e.to_string())
     }
 }
 #[tauri::command]
 async fn save_project(workspace:String)->Result<Vec<Project>,String>{
-    let project=inspect_project(workspace).await?;
-    let mut projects=list_projects()?;
-    projects.retain(|p|!p.workspace.eq_ignore_ascii_case(&project.workspace));
-    projects.push(project);
-    let path=profile_path()?;
-    let data=serde_json::to_vec_pretty(&projects).map_err(|e|e.to_string())?;
-    std::fs::write(path,data).map_err(|e|e.to_string())?;
-    Ok(projects)
+    let p=inspect_project(workspace).await?;
+    let mut list=list_projects()?;
+    list.retain(|v|!v.workspace.eq_ignore_ascii_case(&p.workspace));
+    list.insert(0,p);
+    write_json(&config_file("projects.json")?,&list)?;
+    Ok(list)
+}
+#[tauri::command]
+fn remove_project(workspace:String)->Result<Vec<Project>,String>{
+    let mut list=list_projects()?;
+    list.retain(|p|!p.workspace.eq_ignore_ascii_case(&workspace));
+    write_json(&config_file("projects.json")?,&list)?;
+    Ok(list)
+}
+#[tauri::command]
+fn load_settings()->Result<Settings,String>{
+    match std::fs::read_to_string(config_file("settings.json")?){
+        Ok(s)=>serde_json::from_str(&s).map_err(|e|e.to_string()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Settings::default()),
+        Err(e)=>Err(e.to_string())
+    }
+}
+#[tauri::command]
+fn save_settings(settings:Settings)->Result<Settings,String>{
+    if !["dark","light","system"].contains(&settings.theme.as_str()){return Err("Недопустимая тема".into())}
+    write_json(&config_file("settings.json")?,&settings)?;
+    Ok(settings)
 }
 #[tauri::command]
 async fn choose_workspace(app:tauri::AppHandle)->Result<Option<String>,String>{
     use tauri_plugin_dialog::DialogExt;
     let (tx,rx)=std::sync::mpsc::channel();
-    app.dialog().file().set_title("Выберите папку Git-проекта").pick_folder(move |folder| { let _=tx.send(folder); });
-    tauri::async_runtime::spawn_blocking(move || {
-        match rx.recv().map_err(|e|e.to_string())? {
-            Some(folder)=>Ok(Some(folder.into_path().map_err(|e|e.to_string())?.to_string_lossy().into_owned())),
-            None=>Ok(None)
-        }
+    app.dialog().file().set_title("Выберите папку Git-проекта").pick_folder(move|folder|{let _=tx.send(folder);});
+    tauri::async_runtime::spawn_blocking(move||match rx.recv().map_err(|e|e.to_string())?{
+        Some(folder)=>Ok(Some(folder.into_path().map_err(|e|e.to_string())?.to_string_lossy().into_owned())),
+        None=>Ok(None)
     }).await.map_err(|e|e.to_string())?
 }
+#[tauri::command]
+async fn choose_output(app:tauri::AppHandle)->Result<Option<String>,String>{choose_workspace(app).await}
+#[derive(Deserialize)]
+struct BuildProfile { steps:Vec<BuildStep> }
+#[derive(Deserialize)]
+struct BuildStep {
+    operation:String,cwd:String,
+    #[serde(default)] executable:String,
+    #[serde(default)] args:Vec<String>,
+    #[serde(default)] to:String,
+    #[serde(default)] from:String,
+}
+fn emit(app:&tauri::AppHandle,kind:&str,message:String,step:usize){
+    let _=app.emit("builder-event",BuildEvent{kind:kind.to_string(),message,step});
+}
+fn safe_relative(root:&Path,rel:&str)->Result<PathBuf,String>{
+    use std::path::Component;
+    let path=Path::new(rel);
+    if path.is_absolute()||path.components().any(|c|!matches!(c,Component::Normal(_)|Component::CurDir)){return Err("Некорректный относительный путь в профиле".into())}
+    let full=root.join(path);
+    if full.exists(){
+        let canonical=full.canonicalize().map_err(|e|e.to_string())?;
+        if !canonical.starts_with(root){return Err("Выход за пределы проекта".into())}
+    }
+    Ok(full)
+}
+fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>)->Result<(),String>{
+    let project=inspect(workspace)?;
+    let root=PathBuf::from(&project.workspace);
+    let profile=std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Не найдена папка EXE")?.join("profiles").join("drmllmstudio").join("profile.json");
+    // Run only explicitly supplied local profiles adjacent to the portable executable.
+    let bytes=std::fs::read_to_string(&profile).map_err(|_|format!("Не найден профиль сборки: {}. Установите profile.json рядом с приложением.",profile.display()))?;
+    let build:BuildProfile=serde_json::from_str(&bytes).map_err(|e|e.to_string())?;
+    let total=build.steps.len();
+    emit(&app,"info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
+    for (i,step) in build.steps.iter().enumerate(){
+        if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Остановлено пользователем".into())}
+        let cwd=safe_relative(&root,&step.cwd)?;
+        emit(&app,"step",format!("{}/{} · {} {}",i+1,total,step.operation,step.executable),i+1);
+        match step.operation.as_str(){
+            "process"=>{
+                let allowed=["cargo","npm","python","dotnet","rustc"];
+                if !allowed.contains(&step.executable.as_str()){return Err(format!("Команда не разрешена: {}",step.executable))}
+                let executable=if step.executable=="npm"{"npm.cmd"}else{step.executable.as_str()};
+                let mut cmd=Command::new(executable);
+                cmd.args(&step.args).current_dir(&cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
+                #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+                let mut child=cmd.spawn().map_err(|e|format!("{}: {}",step.executable,e))?;
+                let stderr=child.stderr.take().ok_or("Нет stderr")?;
+                let stdout=child.stdout.take().ok_or("Нет stdout")?;
+                let a=app.clone();let number=i+1;
+                let err_thread=std::thread::spawn(move||{
+                    for line in BufReader::new(stderr).lines().flatten(){emit(&a,"log",line,number);}
+                });
+                let a=app.clone();
+                let out_thread=std::thread::spawn(move||{
+                    for line in BufReader::new(stdout).lines().flatten(){emit(&a,"log",line,number);}
+                });
+                let status=loop{
+                    if state.lock().map_err(|e|e.to_string())?.cancel{
+                        #[cfg(windows)]{
+                            use std::os::windows::process::CommandExt;
+                            let _=Command::new("taskkill").creation_flags(0x08000000).args(["/T","/F","/PID",&child.id().to_string()]).status();
+                        }
+                        let _=child.kill();
+                        let _=child.wait();
+                        let _=out_thread.join();let _=err_thread.join();
+                        return Err("Сборка остановлена".into())
+                    }
+                    match child.try_wait().map_err(|e|e.to_string())?{
+                        Some(status)=>break status,
+                        None=>std::thread::sleep(Duration::from_millis(120))
+                    }
+                };
+                let _=out_thread.join();let _=err_thread.join();
+                if !status.success(){return Err(format!("Шаг {} завершился с кодом {:?}",i+1,status.code()))}
+            }
+            "mkdir"=>std::fs::create_dir_all(safe_relative(&root,&step.to)?).map_err(|e|e.to_string())?,
+            "copy"=>{
+                let from=safe_relative(&root,&step.from)?;
+                let to=safe_relative(&root,&step.to)?;
+                if let Some(parent)=to.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?}
+                std::fs::copy(from,to).map_err(|e|e.to_string())?;
+            }
+            _=>return Err(format!("Операция профиля не поддерживается: {}",step.operation))
+        }
+    }
+    Ok(())
+}
+#[tauri::command]
+async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String)->Result<(),String>{
+    {
+        let mut job=state.0.lock().map_err(|e|e.to_string())?;
+        if job.running{return Err("Сборка уже выполняется".into())}
+        job.running=true;job.cancel=false;
+    }
+    let current=state.0.clone();
+    tauri::async_runtime::spawn(async move{
+        let clone=current.clone();let handle=app.clone();
+        let result=tauri::async_runtime::spawn_blocking(move||run_profile(handle,workspace,clone)).await;
+        let message=match result{
+            Ok(Ok(()))=>("done","Сборка завершена успешно".to_string()),
+            Ok(Err(e))=>("error",e),
+            Err(e)=>("error",e.to_string())
+        };
+        emit(&app,message.0,message.1,0);
+        if let Ok(mut job)=current.lock(){job.running=false;job.cancel=false;}
+    });
+    Ok(())
+}
+#[tauri::command]
+fn stop_build(state:tauri::State<'_,AppState>)->Result<(),String>{
+    let mut job=state.0.lock().map_err(|e|e.to_string())?;
+    if job.running{job.cancel=true;}
+    Ok(())
+}
+#[tauri::command]
+fn build_state(state:tauri::State<'_,AppState>)->Result<bool,String>{
+    Ok(state.0.lock().map_err(|e|e.to_string())?.running)
+}
+#[tauri::command]
+async fn open_output(path:String)->Result<(),String>{
+    let p=PathBuf::from(&path).canonicalize().map_err(|e|e.to_string())?;
+    if !p.is_dir(){return Err("Выберите существующую папку".into())}
+    #[cfg(windows)] {Command::new("explorer.exe").arg(p).spawn().map_err(|e|e.to_string())?;}
+    Ok(())
+}
 fn main(){
-    tauri::Builder::default().plugin(tauri_plugin_dialog::init()).invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,choose_workspace]).run(tauri::generate_context!()).expect("desktop runtime failed");
+    tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,open_output])
+        .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
