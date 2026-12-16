@@ -17,6 +17,7 @@ on:
 jobs:
   portable:
     runs-on: windows-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,6 +59,15 @@ jobs:
         shell: pwsh
         run: ./tests/native/prepare-gui-fixture.ps1 -Evidence portable-dist
       - name: Capture real GUI build, launch, event log and filled native window
+        shell: pwsh
+        run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Preserve fixture screenshot
+        shell: pwsh
+        run: Move-Item portable-dist/native-window.png portable-dist/fixture-window.png
+      - name: Prepare pinned Studio and compiler tools
+        shell: pwsh
+        run: ./tests/native/prepare-studio.ps1
+      - name: Build and launch actual Studio through GUI
         shell: pwsh
         run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Capture layout preview (static browser render)

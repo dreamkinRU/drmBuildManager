@@ -8,7 +8,7 @@ try {
   $env:DBM_CI_CAPTURE=$png
   $resolved=(Resolve-Path $Exe).Path
   $p=Start-Process -FilePath $resolved -WorkingDirectory (Split-Path $resolved) -PassThru
-  $deadline=(Get-Date).AddSeconds(135)
+  $deadline=(Get-Date).AddSeconds(3650)
   do {
     if($p.HasExited){throw "Native process exited: $($p.ExitCode)"}
     $err=[IO.Path]::ChangeExtension($png,'error.txt')
@@ -20,11 +20,21 @@ try {
     if (!(Test-Path $env:DBM_CI_GUI_EVIDENCE)) { throw 'GUI evidence was not generated' }
     $gui=Get-Content $env:DBM_CI_GUI_EVIDENCE -Raw | ConvertFrom-Json
     if (!$gui.pass) { throw "GUI acceptance failed: $($gui.error); log=$($gui.events -join '; ')" }
+    if ($gui.profile.id -eq 'drmllmstudio') {
+      $root=$env:DBM_CI_GUI_WORKSPACE
+      foreach($rel in @('apps/desktop/src-tauri/target/release/drmLLMstudio.exe','apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe')) { if (!(Test-Path (Join-Path $root $rel))) { throw "Missing $rel" } }
+      $installers=@(Get-ChildItem (Join-Path $root 'apps/desktop/src-tauri/target/release/bundle/nsis') -Filter '*.exe')
+      if ($installers.Count -ne 1) { throw 'Expected one NSIS installer' }
+      $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue
+      if (!$studio) { throw 'Studio process not running after GUI launch' }
+      $studio | Stop-Process -Force
+    } else {
     $marker=Join-Path $env:DBM_CI_GUI_WORKSPACE 'gui-fixture-launched.txt'
     $launchDeadline=(Get-Date).AddSeconds(15)
     while (!(Test-Path $marker) -and (Get-Date) -lt $launchDeadline) { Start-Sleep -Milliseconds 150 }
     if (!(Test-Path $marker)) { throw 'Compiled GUI fixture EXE did not run' }
     if ((Get-Content $marker -Raw).Trim() -ne 'launched') { throw 'Fixture launch marker differs' }
+    }
     Write-Host "GUI acceptance PASS: $($gui.project.name) / profile $($gui.profile.id) / $($gui.progress)"
   }
   Add-Type -AssemblyName System.Drawing

@@ -582,7 +582,7 @@ fn main(){
                     std::thread::spawn(move || {
                         if let Some(evidence)=std::env::var_os("DBM_CI_GUI_EVIDENCE"){
                             let start=std::time::Instant::now();
-                            while !Path::new(&evidence).is_file() && start.elapsed()<Duration::from_secs(110){
+                            while !Path::new(&evidence).is_file() && start.elapsed()<Duration::from_secs(3600){
                                 std::thread::sleep(Duration::from_millis(200));
                             }
                             if !Path::new(&evidence).is_file(){

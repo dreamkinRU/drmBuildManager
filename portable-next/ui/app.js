@@ -121,17 +121,17 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   proof.projectCount=$('projectCount').textContent;
   $('overviewBuild').click(); // The visible operator-panel Build & Launch button.
   await until(()=>building||lastResult==='Ошибка запуска','GUI build start');
-  await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',120000);
+  await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
   const eventLog=$('details').textContent;
   proof.status=lastResult;proof.progress=$('overviewProgress').style.width;
   proof.events=eventLog.split('\n').slice(-80);
   proof.overviewEvents=$('overviewEvents').textContent;
   proof.profileShown=$('profileSummary').textContent;
   proof.projectShown=$('currentName').textContent;
-  proof.eventStepCount=(eventLog.match(/ · process rustc/g)||[]).length;
+  proof.eventStepCount=(eventLog.match(/ · process (rustc|cargo|npm)/g)||[]).length;
   proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
-   eventLog.includes('Результат:')&&proof.eventStepCount>=1&&
+   eventLog.includes('Результат:')&&(proof.eventStepCount>=1||choice.id==='drmllmstudio')&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&
    proof.projectCount!=='0'&&proof.projectShown===proof.project.name;
   if(!proof.pass)proof.error='GUI evidence assertions failed';
