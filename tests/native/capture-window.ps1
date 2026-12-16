@@ -35,6 +35,12 @@ try {
     if (!(Test-Path $marker)) { throw 'Compiled GUI fixture EXE did not run' }
     if ((Get-Content $marker -Raw).Trim() -ne 'launched') { throw 'Fixture launch marker differs' }
     }
+    if ($env:DBM_CI_VERSION_CASE -eq 'true') {
+      if ($gui.scenario -ne 'native-version-manager-git-update-build' -or !$gui.initialMismatch -or !$gui.postUpdateCompatible -or $gui.confirmations -ne 1 -or !$gui.technicalRefsCollapsed) { throw 'Version manager acceptance fields missing' }
+      if ($gui.before.sha -eq $gui.after.sha) { throw 'SHA was not updated' }
+      $sha=(& git -C $env:DBM_CI_GUI_WORKSPACE rev-parse HEAD).Trim()
+      if ($sha -ne $gui.after.sha) { throw 'Git HEAD does not match GUI evidence' }
+    }
     Write-Host "GUI acceptance PASS: $($gui.project.name) / profile $($gui.profile.id) / $($gui.progress)"
   }
   Add-Type -AssemblyName System.Drawing

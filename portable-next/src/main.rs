@@ -678,7 +678,8 @@ fn main(){
                         let workspace=workspace.to_string_lossy().to_string();
                         std::thread::spawn(move||{
                             std::thread::sleep(Duration::from_secs(5));
-                            let script=format!("window.__DBM_CI_AUTORUN?.({{workspace:{}}});",
+                            let script=format!("{}window.__DBM_CI_AUTORUN?.({{workspace:{}}});",
+                                if std::env::var("DBM_CI_VERSION_CASE").as_deref()==Ok("true"){"window.__DBM_CI_VERSION_CASE=true;"}else{""},
                                 serde_json::to_string(&workspace).unwrap_or_else(|_|"null".to_string()));
                             if let Err(error)=window.eval(&script){
                                 if let Some(path)=std::env::var_os("DBM_CI_GUI_EVIDENCE"){

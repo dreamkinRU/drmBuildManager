@@ -61,6 +61,15 @@ jobs:
       - name: Capture real GUI build, launch, event log and filled native window
         shell: pwsh
         run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Prepare version manager mismatch, local origin and pinned target
+        shell: pwsh
+        run: ./tests/native/prepare-version-fixture.ps1 -Evidence portable-dist
+      - name: Capture real version cards, confirmed Git update and GUI build
+        shell: pwsh
+        run: |
+          ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+          Move-Item portable-dist/native-window.png portable-dist/version-manager-native.png
+          Move-Item portable-dist/native-window-evidence.json portable-dist/version-manager-image-evidence.json
       - name: Capture layout preview (static browser render)
         continue-on-error: true
         shell: pwsh

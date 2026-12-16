@@ -121,7 +121,8 @@ $('launchOnly').onclick=async()=>{if(!active||busy||building)return;lock(true);t
 /* CI-only desktop automation: use the actual UI handlers and rendered event log.
  * Activated by Rust only when CI=true and a local Git fixture is supplied. */
 window.__DBM_CI_AUTORUN=async({workspace})=>{
- const proof={pass:false,scenario:'native-webview-git-profile-build-launch-events',workspace};
+ const versionCase=window.__DBM_CI_VERSION_CASE===true;
+ const proof={pass:false,scenario:versionCase?'native-version-manager-git-update-build':'native-webview-git-profile-build-launch-events',workspace};
  const until=async(predicate,label,timeout=90000)=>{
   const deadline=Date.now()+timeout;
   while(Date.now()<deadline){
@@ -134,6 +135,43 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   await until(()=>!busy,'initial app readiness',20000);
   $('workspace').value=workspace;
   $('save').click(); // Real Save-project UI handler, no direct project-state injection.
+  if(versionCase){
+    navigate('projects');
+    await until(()=>!busy&&active?.workspace&&availableProfiles.length>0,'version manager initial profile');
+    proof.before={sha:active.sha,branch:active.branch,dirty:active.dirty};
+    proof.initialMismatch=!selectedProfile&&!!profileError;
+    proof.initialCards=[...$('versionCards').querySelectorAll('.version-card strong')].map(e=>e.textContent);
+    proof.technicalRefsCollapsed=!$('advancedVersions').open;
+    const projectOrigin=active.origin||'';
+    const isStudio=/github\\.com[/:]dreamkinRU\\/drmLLMstudio(?:\\.git)?$/i.test(projectOrigin);
+    if(isStudio){
+      const refresh=[...$('versionCards').querySelectorAll('button')].find(e=>e.textContent.includes('GitHub'));
+      if(!refresh)throw new Error('GitHub refresh button missing');
+      refresh.click();
+      await until(()=>remoteVersionStatus!=='Запрос GitHub…'&&remoteVersionStatus!=='Не обновлялось','GitHub API response',50000);
+      proof.remote={status:remoteVersionStatus,sha:remoteVersion?.pr?.head?.sha||null,branch:remoteVersion?.pr?.head?.ref||null};
+      if(!remoteVersion?.pr?.head?.sha)throw new Error('Live GitHub PR metadata unavailable');
+    }else{
+      proof.remote={status:'Local fixture: GitHub network not applicable'};
+    }
+    const target=availableProfiles[0].sourceSha;
+    if(!proof.initialMismatch||active.sha===target||active.dirty)throw new Error('Initial SHA mismatch and clean tree required');
+    const before=active.sha;
+    const previousConfirm=window.confirm;
+    let confirms=0;
+    window.confirm=()=>{confirms++;return true;};
+    try{
+      $('updateProject').click();
+      await until(()=>!busy&&active?.sha===target&&selectedProfile,'confirmed Git revision change',70000);
+    }finally{window.confirm=previousConfirm;}
+    proof.confirmations=confirms;
+    proof.after={sha:active.sha,branch:active.branch,dirty:active.dirty};
+    proof.profileAfter=selectedProfile;
+    proof.postUpdateCompatible=availableProfiles.some(v=>v.compatible&&v.sourceSha===target);
+    proof.cardsAfter=[...$('versionCards').querySelectorAll('.version-card strong')].map(e=>e.textContent);
+    if(confirms!==1||before===active.sha||!proof.postUpdateCompatible)throw new Error('Revision switch or profile unblocking failed');
+    navigate('overview');
+  }
   await until(()=>!busy&&active?.workspace&&selectedProfile,'Git connection and pinned profile');
   const choice=availableProfiles.find(p=>p.id===selectedProfile);
   if(!choice?.compatible)throw new Error('Pinned build profile was not selected');
@@ -154,7 +192,7 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
    eventLog.includes('Результат:')&&(proof.eventStepCount>=1||choice.id==='drmllmstudio')&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&
-   proof.projectCount!=='0'&&proof.projectShown===proof.project.name;
+   proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2));
   if(!proof.pass)proof.error='GUI evidence assertions failed';
  }catch(error){proof.error=String(error)}
  try{await invoke('ci_gui_evidence',{evidence:JSON.stringify(proof,null,2)});}
