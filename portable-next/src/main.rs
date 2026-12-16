@@ -542,6 +542,47 @@ async fn launch_existing(workspace:String,state:tauri::State<'_,AppState>)->Resu
 fn main(){
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            #[cfg(windows)]
+            if let Some(output)=std::env::var_os("DBM_CI_CAPTURE") {
+                if std::env::var("CI").as_deref()==Ok("true") {
+                    let window=app.get_webview_window("main").ok_or("Missing main webview")?;
+                    let output=PathBuf::from(output);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(8));
+                        let _=window.with_webview(move |webview| {
+                            // Use the existing WebView2 controller, not a remote debugging port.
+                            unsafe {
+                                let result=(|| -> Result<(),Box<dyn std::error::Error>> {
+                                    let core=webview.controller().CoreWebView2()?;
+                                    let stream=windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal(None,true)?;
+                                    let target=output.clone();
+                                    let saved=stream.clone();
+                                    let handler=webview2_com::CapturePreviewCompletedHandler::create(Box::new(move |status| {
+                                        status?;
+                                        use windows::Win32::System::Com::STREAM_SEEK_SET;
+                                        saved.Seek(0,STREAM_SEEK_SET,None)?;
+                                        let mut bytes=Vec::new();
+                                        loop {
+                                            let mut buf=[0u8;65536]; let mut read=0u32;
+                                            saved.Read(buf.as_mut_ptr().cast(),buf.len() as u32,Some(&mut read)).ok()?;
+                                            bytes.extend_from_slice(&buf[..read as usize]);
+                                            if read==0 {break}
+                                        }
+                                        std::fs::write(&target,bytes).map_err(|_|windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32)))?;
+                                        Ok(())
+                                    }));
+                                    core.CapturePreview(webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,&stream,&handler)?;
+                                    Ok(())
+                                })();
+                                if let Err(e)=result {let _=std::fs::write(output.with_extension("error.txt"),e.to_string());}
+                            }
+                        });
+                    });
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
