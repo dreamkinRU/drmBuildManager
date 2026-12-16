@@ -11,6 +11,9 @@ using System.Runtime.InteropServices;
 public static class NativeWindowBounds {
  [StructLayout(LayoutKind.Sequential)] public struct RECT {public int Left, Top, Right, Bottom;}
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+ [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int command);
+ [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+ [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int width, int height, uint flags);
 }
 '@
   $resolved=(Resolve-Path $Exe).Path
@@ -22,7 +25,10 @@ public static class NativeWindowBounds {
     if($p.HasExited){throw "Native GUI exited with code $($p.ExitCode)"}
   } until ($p.MainWindowHandle -ne 0 -or (Get-Date) -ge $deadline)
   if($p.MainWindowHandle -eq 0){throw 'Native GUI window not detected on CI runner'}
-  Start-Sleep -Seconds 3
+  [void][NativeWindowBounds]::ShowWindow($p.MainWindowHandle,9)
+  [void][NativeWindowBounds]::SetWindowPos($p.MainWindowHandle,[IntPtr]::Zero,80,80,1040,780,0x0040)
+  [void][NativeWindowBounds]::SetForegroundWindow($p.MainWindowHandle)
+  Start-Sleep -Seconds 4
   $rect=New-Object NativeWindowBounds+RECT
   if(![NativeWindowBounds]::GetWindowRect($p.MainWindowHandle,[ref]$rect)){throw 'GetWindowRect failed'}
   $w=$rect.Right-$rect.Left; $h=$rect.Bottom-$rect.Top
@@ -31,13 +37,22 @@ public static class NativeWindowBounds {
   $g=[System.Drawing.Graphics]::FromImage($bmp)
   try {
     $g.CopyFromScreen($rect.Left,$rect.Top,0,0,$bmp.Size)
+    # Ignore taskbar/borders and require actual rendered UI in the window center.
+    # A black window with a colorful taskbar must NEVER be accepted.
     $colors=New-Object 'System.Collections.Generic.HashSet[int]'
-    for($y=10;$y -lt $h;$y+=[Math]::Max(1,[int]($h/16))){
-      for($x=10;$x -lt $w;$x+=[Math]::Max(1,[int]($w/16))){
-        [void]$colors.Add($bmp.GetPixel($x,$y).ToArgb())
+    $bright=0
+    $samples=0
+    for($y=[int]($h*.12);$y -lt [int]($h*.78);$y+=8){
+      for($x=[int]($w*.12);$x -lt [int]($w*.88);$x+=8){
+        $pixel=$bmp.GetPixel($x,$y)
+        [void]$colors.Add($pixel.ToArgb())
+        if([Math]::Max($pixel.R,[Math]::Max($pixel.G,$pixel.B)) -ge 110){$bright++}
+        $samples++
       }
     }
-    if($colors.Count -lt 4){throw 'Screenshot is blank / not visually verifiable'}
+    if($colors.Count -lt 12 -or $bright -lt 12){
+      throw "Native window content is blank: colors=$($colors.Count) bright_samples=$bright/$samples"
+    }
     $bmp.Save((Join-Path $Evidence 'native-window.png'),[System.Drawing.Imaging.ImageFormat]::Png)
     @{status='captured';width=$w;height=$h;unique_sample_colors=$colors.Count;source='running Tauri window'} | ConvertTo-Json | Set-Content $meta
     Write-Host 'Native Tauri window screenshot captured'
