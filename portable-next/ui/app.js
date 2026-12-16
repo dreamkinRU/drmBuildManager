@@ -164,7 +164,11 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
     let confirms=0;
     window.confirm=()=>{confirms++;return true;};
     try{
-      $('updateProject').click();
+      navigate('overview');
+      proof.oneClickEnabled=!$('overviewBuild').disabled;
+      proof.oneClickLabel=$('overviewBuild').textContent;
+      if(!proof.oneClickEnabled||!proof.oneClickLabel.includes('Обновить'))throw new Error('Dashboard update/build button unavailable');
+      $('overviewBuild').click();
       await until(()=>!busy&&active?.sha===target&&selectedProfile,'confirmed Git revision change',70000);
     }finally{window.confirm=previousConfirm;}
     proof.confirmations=confirms;
@@ -181,8 +185,8 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   proof.project={name:name(active.workspace),branch:active.branch,sha:active.sha,origin:active.origin,dirty:active.dirty};
   proof.profile={id:selectedProfile,sha:choice.sourceSha,steps:choice.steps,compatible:choice.compatible};
   proof.projectCount=$('projectCount').textContent;
-  $('overviewBuild').click(); // The visible operator-panel Build & Launch button.
-  await until(()=>building||lastResult==='Ошибка запуска','GUI build start');
+  if(!versionCase)$('overviewBuild').click(); // Version case already clicked the combined action.
+  await until(()=>building||['Готово','Ошибка','Ошибка запуска'].includes(lastResult),'GUI build start');
   await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
   const eventLog=$('details').textContent;
   proof.status=lastResult;proof.progress=$('overviewProgress').style.width;
@@ -195,7 +199,7 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
    eventLog.includes('Результат:')&&(proof.eventStepCount>=1||choice.id==='drmllmstudio')&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&
-   proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2));
+   proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2));
   if(!proof.pass)proof.error='GUI evidence assertions failed';
   if(versionCase){navigate('projects');document.querySelector('.content').scrollTop=0;proof.captureView='projects';}
  }catch(error){proof.error=String(error)}
