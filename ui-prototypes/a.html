@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>drmBuildManager — A / Compact</title><link rel="stylesheet" href="shared.css"></head>
+<body class="variant-a">
+  <header class="topbar"><div class="brand"><div class="mark">d</div><div><b>drmBuildManager</b><small>Windows Build Control</small></div></div><div class="workspace-pill">Локальная сборка · Windows 10</div><div class="statusline"><span class="dot dot-amber"></span> BUILD NOT RUN</div></header>
+  <div class="shell">
+    <aside><div class="aside-title">РАБОЧЕЕ ПРОСТРАНСТВО</div><div class="nav active"><span class="nav-icon">▦</span> Сборка</div><div class="nav"><span class="nav-icon">☷</span> Проекты</div><div class="nav"><span class="nav-icon">≡</span> История</div><div class="nav"><span class="nav-icon">⚙</span> Инструменты</div><div class="aside-foot"><span class="dot dot-green"></span> GitHub подключён<br><span class="minor">Никаких фоновых заданий</span></div></aside>
+    <main>
+      <div class="eyebrow">01 / РАБОЧИЙ ЦЕНТР</div><div class="heading"><div><h1>Собрать приложение</h1><p>Обновление исходников, компиляция и упаковка — в одном месте.</p></div><span class="draft">ПРОТОТИП A</span></div>
+      <div class="columns">
+        <section class="pane"><div class="pane-title"><span>01</span> Проект и режим</div><label>Проект</label><div class="select"><strong>drmLLMstudio</strong><span>⌄</span></div><label>Источник · фиксированный SHA</label><div class="mono field">54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1</div><label>Режим</label><div class="seg"><button class="selected" data-mode="portable">Portable</button><button data-mode="installer">Installer / NSIS</button></div><div class="notice">Portable для drmLLMstudio ещё не подтверждён профилем. Сборка заблокирована до проверки.</div><button class="primary" disabled>▶ Собрать приложение</button><div class="hint">Кнопка отключена — отсутствие проверенного portable-профиля.</div></section>
+        <section class="pane"><div class="pane-title"><span>02</span> План выполнения</div><div class="plan-row"><span>1</span><div>Проверить инструменты<small>Git · Rust · Node · Python · NSIS</small></div><span class="pending">NOT RUN</span></div><div class="plan-row"><span>2</span><div>Обновить исходники<small>Проверка закреплённого SHA</small></div><span class="pending">NOT RUN</span></div><div class="plan-row"><span>3</span><div>Скомпилировать<small>Windows Job Object · Stdout/Stderr</small></div><span class="pending">NOT RUN</span></div><div class="plan-row"><span>4</span><div>Создать артефакты<small>Portable / NSIS · SHA-256</small></div><span class="pending">NOT RUN</span></div><div class="plan-row"><span>5</span><div>Проверить результат<small>Запуск · Журнал · Приёмка</small></div><span class="pending">NOT RUN</span></div></section>
+      </div>
+      <section class="pane log-pane"><div class="pane-title"><span>03</span> Консоль сборки <span class="right muted">run: отсутствует</span></div><div class="terminal"><span class="term-green">drmBuildManager</span> / build-engine<br><span class="muted">Выберите проект и проверьте план перед запуском.</span><br><span class="term-amber">!</span> Runtime evidence: NOT RUN<span class="cursor">▍</span></div></section>
+      <div class="footer"><span>Вариант A · Плотная операционная панель</span><span>Это интерактивный UI-прототип. Не является запущенной сборкой.</span></div>
+    </main>
+  </div><script src="prototype.js"></script>
+</body></html>

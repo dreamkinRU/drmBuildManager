@@ -1,0 +1,2 @@
+// Purely local visual prototype. This script NEVER invokes the builder or GitHub.
+(() => { const buttons = Array.from(document.querySelectorAll('[data-mode]')); buttons.forEach(btn => btn.addEventListener('click', () => { const group = btn.parentElement; group.querySelectorAll('[data-mode]').forEach(x => x.classList.remove('selected','chosen')); btn.classList.add(btn.classList.contains('format-card') ? 'chosen' : 'selected'); })); })();
