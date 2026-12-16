@@ -143,7 +143,7 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
     proof.initialCards=[...$('versionCards').querySelectorAll('.version-card strong')].map(e=>e.textContent);
     proof.technicalRefsCollapsed=!$('advancedVersions').open;
     const projectOrigin=active.origin||'';
-    const isStudio=/github\\.com[/:]dreamkinRU\\/drmLLMstudio(?:\\.git)?$/i.test(projectOrigin);
+    const isStudio=/github\.com[/:]dreamkinRU\/drmLLMstudio(?:\.git)?$/i.test(projectOrigin);
     if(isStudio){
       const refresh=[...$('versionCards').querySelectorAll('button')].find(e=>e.textContent.includes('GitHub'));
       if(!refresh)throw new Error('GitHub refresh button missing');
