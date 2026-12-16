@@ -19,8 +19,8 @@ function render(){
  $('projectBuild').disabled=!active;
  $('runBuild').disabled=!active||busy||building;
  $('stopBuild').disabled=!building;
- $('buildStatus').textContent=building?'Выполняется':active?'Готов к запуску':'Проект не выбран';
- $('buildSummary').textContent=building?'Выполняется':'Ожидание';
+ $('buildStatus').textContent=building?'Выполняется':active?(lastResult==='Ожидание'?'Готов к запуску':lastResult):'Проект не выбран';
+ $('buildSummary').textContent=building?'Выполняется':lastResult;
  $('buildHint').textContent=active?'Требуется profile.json в папке profiles/drmllmstudio рядом с EXE.':'Сначала подключите Git-проект.';
  for(const id of ['new','overviewAdd','heroBrowse','browse','inspect','save','workspace'])$(id).disabled=busy||building;
  const sidebar=$('projects'),cards=$('projectCards');updateFooter();sidebar.replaceChildren();cards.replaceChildren();
@@ -40,7 +40,7 @@ async function inspect(save=false){const workspace=$('workspace').value.trim();i
 async function loadProject(workspace){if(busy||building)return;const p=profiles.find(p=>p.workspace===workspace);if(p)show(p);$('workspace').value=workspace;await inspect(false);await refreshFolders();navigate('projects');}
 async function browse(){if(busy||building)return;try{const workspace=await invoke('choose_workspace');if(workspace){$('workspace').value=workspace;navigate('projects');await inspect(true);await refreshFolders();}}catch(e){log('Ошибка диалога: '+String(e));}}
 async function chooseOutput(){try{const output=await invoke('choose_output');if(output)$('output').value=output;}catch(e){$('settingsHint').textContent=String(e);}}
-async function runBuild(launch=true){if(!active||building||busy)return;building=true;render();try{await invoke('start_build',{workspace:active.workspace,launch:launch});lastStep=0;$('stepLabel').textContent='Начало';$('progressBar').style.width='4%';navigate('build');log('Запущена сборка: '+active.workspace);render();}catch(e){building=false;render();log('Запуск не удался: '+String(e));$('buildStatus').textContent='Ошибка запуска';navigate('journal');}}
+async function runBuild(launch=true){if(!active||building||busy)return;building=true;lastResult='Ожидание';lastStep=0;$('stepLabel').textContent='Начало';$('progressBar').style.width='4%';navigate('build');render();try{await invoke('start_build',{workspace:active.workspace,launch:launch});log('Запущена сборка: '+active.workspace);render();}catch(e){building=false;lastResult='Ошибка запуска';render();log('Запуск не удался: '+String(e));$('buildStatus').textContent='Ошибка запуска';navigate('journal');}}
 async function stopBuild(){try{await invoke('stop_build');log('Отправлена команда Stop');$('buildStatus').textContent='Остановка…';}catch(e){log(String(e));}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
 async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
@@ -51,7 +51,7 @@ $('workspace').oninput=()=>{hint('Нажмите «Проверить», что�
 $('quickInspect').onclick=()=>active&&loadProject(active.workspace);
 $('quickBuild').onclick=()=>{navigate('build');runBuild();};
 $('projectBuild').onclick=()=>runBuild(true);
-$('removeProject').onclick=async()=>{if(!active||building)return;try{profiles=await invoke('remove_project',{workspace:active.workspace});log('Удалён из списка: '+active.workspace);active=null;outputInfo=null;for(const id of ['title','branch','sha','origin'])$(id).textContent='—';status('Не выбран');render();}catch(e){log(String(e));}};
+$('removeProject').onclick=async()=>{if(!active||building)return;try{profiles=await invoke('remove_project',{workspace:active.workspace});log('Удалён из списка: '+active.workspace);active=null;outputInfo=null;$('workspace').value='';lastResult='Ожидание';for(const id of ['title','branch','sha','origin'])$(id).textContent='—';status('Не выбран');render();}catch(e){log(String(e));}};
 $('runBuild').onclick=()=>runBuild(true);$('stopBuild').onclick=stopBuild;$('showLogs').onclick=()=>navigate('journal');
 $('openResult').onclick=async()=>{if(!active&&!settings.outputDirectory)return;try{const path=settings.outputDirectory||await invoke('output_location',{workspace:active.workspace});await invoke('open_output',{path});}catch(e){log(String(e));navigate('journal');}};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('details').textContent);}catch(e){log('Ошибка копирования: '+e);}};
