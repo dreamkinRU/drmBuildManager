@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'src/drmbuildmanager/**'
+      - 'src/drmbuildmanager-gui/**'
       - 'profiles/drmllmstudio/**'
       - 'tools/packaging/**'
       - 'tests/packaging/**'
@@ -25,6 +26,9 @@ jobs:
       - name: Publish Windows x64 self-contained CLI
         shell: pwsh
         run: dotnet publish src/drmbuildmanager/DrmBuildManager.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:PublishTrimmed=false --output dist
+      - name: Publish approved GUI
+        shell: pwsh
+        run: dotnet publish src/drmbuildmanager-gui/DrmBuildManager.Gui.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist
       - name: Stage profile, verify portable executable and SHA256
         shell: pwsh
         run: |
@@ -51,6 +55,7 @@ jobs:
           name: drmBuildManager-portable-win-x64
           path: |
             dist/DrmBuildManager.exe
+            dist/DrmBuildManager.Gui.exe
             dist/BUILD.md
             dist/PORTABLE-SHA256.txt
             dist/profiles/drmllmstudio/profile.json

@@ -101,7 +101,7 @@ internal static class WindowsSupervisor
     }
 
     internal static async Task<RunResult> RunAsync(string executable, IReadOnlyList<string> args, string cwd,
-        string stdoutPath, string stderrPath, TimeSpan timeout, CancellationToken cancellation = default, IReadOnlyDictionary<string,string>? overrides = null)
+        string stdoutPath, string stderrPath, TimeSpan timeout, CancellationToken cancellation = default, IReadOnlyDictionary<string,string>? overrides = null, bool liveLog = false)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows Job Object required.");
         if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable))
@@ -187,8 +187,8 @@ internal static class WindowsSupervisor
         using var stderrStream = new FileStream(new SafeFileHandle(errRead.Release(), true), FileAccess.Read);
         using var stdoutFile = File.Create(stdoutPath);
         using var stderrFile = File.Create(stderrPath);
-        var outTask = stdoutStream.CopyToAsync(stdoutFile);
-        var errTask = stderrStream.CopyToAsync(stderrFile);
+        var outTask = Pump(stdoutStream, stdoutFile, liveLog);
+        var errTask = Pump(stderrStream, stderrFile, liveLog);
         bool timedOut = false, cancelled = false;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         linked.CancelAfter(timeout);
@@ -216,5 +216,20 @@ internal static class WindowsSupervisor
         return new RunResult(unchecked((int)rawExit), clock.ElapsedMilliseconds, timedOut, cancelled, stdoutPath, stderrPath);
     }
 
+    private static async Task Pump(Stream input, Stream output, bool live)
+    {
+        if (!live) { await input.CopyToAsync(output); return; }
+        var buffer = new byte[4096];
+        var decoder = System.Text.Encoding.UTF8.GetDecoder();
+        var chars = new char[4096];
+        int count;
+        while ((count = await input.ReadAsync(buffer)) > 0) {
+            await output.WriteAsync(buffer.AsMemory(0,count));
+            var length=decoder.GetChars(buffer,0,count,chars,0,false);
+            Console.Error.Write(chars,0,length);
+        }
+        var tail=decoder.GetChars(Array.Empty<byte>(),0,0,chars,0,true);
+        Console.Error.Write(chars,0,tail);
+    }
     internal sealed record RunResult(int ExitCode, long DurationMs, bool TimedOut, bool Cancelled, string Stdout, string Stderr);
 }

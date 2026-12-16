@@ -46,6 +46,7 @@ internal static partial class Program
         using var cancellation=new CancellationTokenSource();
         ConsoleCancelEventHandler cancelHandler=(_,e)=>{e.Cancel=true;cancellation.Cancel();};
         Console.CancelKeyPress+=cancelHandler;
+        if(Console.IsInputRedirected) _ = Task.Run(async ()=> { try { if(await Console.In.ReadLineAsync()=="stop") cancellation.Cancel(); } catch(ObjectDisposedException) {} });
         try {
             foreach(var step in profile.RootElement.GetProperty("steps").EnumerateArray()) {
                 index++;
@@ -56,6 +57,8 @@ internal static partial class Program
                 if(!Directory.Exists(cwd))
                     throw new ProfileException("DBM410","Step working directory is missing.",Blocked);
                 var id=$"step-{index:D2}";
+                if(cancellation.IsCancellationRequested) throw new ProfileException("DBM430","Build cancelled.",5);
+                Console.Error.WriteLine($"[{id}] {operation}");
                 var stdout=Path.Combine(logRoot,id+".out");
                 var stderr=Path.Combine(logRoot,id+".err");
                 WindowsSupervisor.RunResult? result=null;
@@ -84,7 +87,7 @@ internal static partial class Program
                                 env[property.Name]=property.Value.GetString()!;
                             }
                         }
-                        result=await WindowsSupervisor.RunAsync(exe,args,cwd,stdout,stderr,TimeSpan.FromMinutes(45),cancellation.Token,env);
+                        result=await WindowsSupervisor.RunAsync(exe,args,cwd,stdout,stderr,TimeSpan.FromMinutes(45),cancellation.Token,env,liveLog:true);
                         if(result.Cancelled)
                             throw new ProfileException("DBM430",$"Step {id} cancelled.",5);
                         if(result.TimedOut || result.ExitCode!=0)
