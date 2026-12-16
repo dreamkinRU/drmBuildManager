@@ -25,6 +25,8 @@ jobs:
       - name: Validate frontend syntax
         shell: pwsh
         run: node --check portable-next/ui/app.js
+      - name: Test native build engine and process supervisor
+        run: cargo test --release --manifest-path portable-next/Cargo.toml -- --nocapture
       - name: Compile native desktop
         run: cargo build --release --manifest-path portable-next/Cargo.toml
       - name: Stage portable EXE, profile, ZIP and size evidence

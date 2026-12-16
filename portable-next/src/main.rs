@@ -173,6 +173,64 @@ fn safe_relative(root:&Path,rel:&str)->Result<PathBuf,String>{
     }
     Ok(full)
 }
+
+fn verify_outputs(root:&Path, outputs:&[BuildOutput])->Result<Vec<(PathBuf,u64)>,String>{
+    if outputs.is_empty(){return Err("Профиль не содержит выходных файлов".into())}
+    let mut result=Vec::new();
+    for output in outputs {
+        let paths=if let Some(dir)=output.path.strip_suffix("/*.exe"){
+            let dir=safe_relative(root,dir)?;
+            let mut found=Vec::new();
+            for entry in std::fs::read_dir(dir).map_err(|e|e.to_string())? {
+                let p=entry.map_err(|e|e.to_string())?.path();
+                if p.extension().and_then(|x|x.to_str()).map(|x|x.eq_ignore_ascii_case("exe")).unwrap_or(false) {
+                    let rel=p.strip_prefix(root).map_err(|e|e.to_string())?;
+                    found.push(safe_relative(root,&rel.to_string_lossy())?);
+                }
+            }
+            found
+        }else{vec![safe_relative(root,&output.path)?]};
+        if paths.is_empty() || (output.kind=="nsis" && paths.len()!=1){return Err(format!("Не найден однозначный результат: {}",output.path))}
+        for p in paths {
+            let m=std::fs::metadata(&p).map_err(|e|format!("{}: {e}",p.display()))?;
+            if !m.is_file() || m.len()==0 {return Err(format!("Пустой или отсутствующий результат: {}",p.display()))}
+            result.push((p,m.len()));
+        }
+    }
+    Ok(result)
+}
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    #[test]
+    fn verifies_real_outputs(){
+        let root=std::env::temp_dir().join(format!("dbm-output-test-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        let outputs=vec![BuildOutput{kind:"desktop".into(),path:"app.exe".into()}];
+        assert!(verify_outputs(&root,&outputs).is_err());
+        std::fs::write(root.join("app.exe"),[]).unwrap();
+        assert!(verify_outputs(&root,&outputs).is_err());
+        std::fs::write(root.join("app.exe"),b"fixture").unwrap();
+        assert_eq!(verify_outputs(&root,&outputs).unwrap()[0].1,7);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[cfg(windows)]
+    fn job_terminates_process(){
+        use std::os::windows::process::CommandExt;
+        let mut child=Command::new("ping.exe").args(["-n","60","127.0.0.1"]).creation_flags(0x08000000).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let job=match process_tree::Job::attach(&child){Ok(j)=>j,Err(e)=>{let _=child.kill();let _=child.wait();panic!("{e}")}};
+        job.terminate().unwrap();
+        let start=std::time::Instant::now();
+        loop{
+            if let Some(status)=child.try_wait().unwrap(){assert!(!status.success());break}
+            assert!(start.elapsed()<Duration::from_secs(10),"Stop timeout");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
     let project=inspect(workspace)?;
     let root=PathBuf::from(&project.workspace);
@@ -236,7 +294,7 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
                 let _=out_thread.join();let _=err_thread.join();
                 if !status.success(){return Err(format!("Шаг {} завершился с кодом {:?}",i+1,status.code()))}
             }
-            "mkdir"=>std::fs::create_dir_all(safe_relative(&root,&step.to)?).map_err(|e|e.to_string())?,
+            "mkdir"=>std::fs::create_dir_all(safe_relative(&cwd,&step.to)?).map_err(|e|e.to_string())?,
             "copy"=>{
                 let from=safe_relative(&root,&step.from)?;
                 let to=safe_relative(&root,&step.to)?;
@@ -245,6 +303,9 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
             }
             _=>return Err(format!("Операция профиля не поддерживается: {}",step.operation))
         }
+    }
+    for (path,bytes) in verify_outputs(&root,&build.outputs)? {
+        emit(&app,"info",format!("Результат: {} · {} bytes",path.display(),bytes),total);
     }
     if launch {
         let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("В профиле не указан исполняемый файл desktop")?;
