@@ -27,6 +27,15 @@ jobs:
         run: node --check portable-next/ui/app.js
       - name: Test native build engine and process supervisor
         run: cargo test --release --manifest-path portable-next/Cargo.toml -- --nocapture
+      - name: Build and execute Rust fixture
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force native-fixture | Out-Null
+          cargo init --bin --name dbm_fixture native-fixture
+          cargo build --release --manifest-path native-fixture/Cargo.toml 2>&1 | Tee-Object -FilePath native-fixture/build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture build failed' }
+          & native-fixture/target/release/dbm_fixture.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture launch failed' }
       - name: Compile native desktop
         run: cargo build --release --manifest-path portable-next/Cargo.toml
       - name: Stage portable EXE, profile, ZIP and size evidence
@@ -42,6 +51,7 @@ jobs:
           Compress-Archive -Path portable-dist/drmbuildmanager.exe,portable-dist/profiles -DestinationPath portable-dist/drmBuildManager-Portable-win-x64.zip
           $hash=(Get-FileHash $exe.FullName).Hash
           @{bytes=$exe.Length;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILE INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
+          Copy-Item native-fixture/build.log portable-dist/fixture-build.log
           Get-Content portable-dist/evidence.json
       - name: Capture layout preview (static browser render)
         continue-on-error: true

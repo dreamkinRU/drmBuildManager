@@ -217,6 +217,27 @@ mod native_tests {
     }
     #[test]
     #[cfg(windows)]
+    fn job_terminates_descendant(){
+        use std::os::windows::process::CommandExt;
+        let mut parent=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","Start-Sleep -Seconds 2; $p=Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; Write-Output $p.Id; Wait-Process -Id $p.Id"]).creation_flags(0x08000000).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let job=match process_tree::Job::attach(&parent){Ok(j)=>j,Err(e)=>{let _=parent.kill();let _=parent.wait();panic!("{e}")}};
+        let mut reader=BufReader::new(parent.stdout.take().unwrap());
+        let (tx,rx)=std::sync::mpsc::channel();
+        std::thread::spawn(move||{let mut line=String::new();let _=reader.read_line(&mut line);let _=tx.send(line);});
+        let pid=rx.recv_timeout(Duration::from_secs(15)).unwrap().trim().parse::<u32>().unwrap();
+        job.terminate().unwrap();
+        parent.wait().unwrap();
+        let start=std::time::Instant::now();
+        loop {
+            let output=Command::new("tasklist.exe").args(["/FI",&format!("PID eq {pid}"),"/FO","CSV","/NH"]).output().unwrap();
+            assert!(output.status.success());
+            if !String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")){break}
+            assert!(start.elapsed()<Duration::from_secs(10),"Descendant still alive");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    #[test]
+    #[cfg(windows)]
     fn job_terminates_process(){
         use std::os::windows::process::CommandExt;
         let mut child=Command::new("ping.exe").args(["-n","60","127.0.0.1"]).creation_flags(0x08000000).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
