@@ -351,7 +351,34 @@ fn run_profile(app:tauri::AppHandle,workspace:String,state:Arc<Mutex<JobState>>,
     let bytes=std::fs::read_to_string(&profile).map_err(|_|format!("Не найден профиль сборки: {}. Установите profile.json рядом с приложением.",profile.display()))?;
     let build:BuildProfile=serde_json::from_str(&bytes).map_err(|e|e.to_string())?;
     if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",build.source_sha,project.sha))}
-    execute_profile(&root,&build,state,launch,Arc::new(move|kind,message,step|emit(&app,kind,message,step)))
+    let log_dir=config_file("logs")?;
+    std::fs::create_dir_all(&log_dir).map_err(|e|format!("Создание папки журналов: {e}"))?;
+    let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
+    let log_path=log_dir.join(format!("build-{timestamp}-{}.log",std::process::id()));
+    let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&log_path)
+        .map_err(|e|format!("Открытие журнала: {e}"))?;
+    let file=Arc::new(Mutex::new(file));
+    let write_error:Arc<Mutex<Option<String>>>=Arc::new(Mutex::new(None));
+    let failure=write_error.clone();
+    let reporter:Reporter=Arc::new(move|kind,message,step|{
+        let write_result=(||->std::io::Result<()>{
+            let mut target=file.lock().map_err(|_|std::io::Error::other("Build log lock poisoned"))?;
+            writeln!(target,"[{kind}] [step {step}] {message}")?;
+            target.flush()
+        })();
+        if let Err(error)=write_result{if let Ok(mut slot)=failure.lock(){*slot=Some(error.to_string())}}
+        emit(&app,kind,message,step);
+    });
+    reporter("info",format!("Журнал сборки: {}",log_path.display()),0);
+    let result=execute_profile(&root,&build,state,launch,reporter.clone());
+    reporter(if result.is_ok(){"info"}else{"error"},match &result{
+        Ok(())=>"Build finished successfully".to_string(),
+        Err(e)=>format!("Build failed: {e}")
+    },build.steps.len());
+    if let Some(error)=write_error.lock().map_err(|e|e.to_string())?.as_ref(){
+        return Err(format!("Ошибка сохранения журнала: {error}"))
+    }
+    result
 }
 type Reporter=Arc<dyn Fn(&str,String,usize)+Send+Sync>;
 fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,launch:bool,report:Reporter)->Result<(),String>{
