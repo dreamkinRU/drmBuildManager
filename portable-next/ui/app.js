@@ -74,7 +74,7 @@ async function init(){
    if(e.kind==='step'){lastStep=e.step;$('stepLabel').textContent='Шаг '+e.step;$('progressBar').style.width=Math.min(92,5+e.step*8)+'%';}
    if(e.kind==='done'||e.kind==='error'){building=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshOutput();$('buildStatus').textContent=e.kind==='done'?'Готово':'Ошибка';$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('progressBar').style.width=e.kind==='done'?'100%':'0%';if(e.kind==='error'||!settings.closeOnSuccess)navigate('journal');render();}
   });
-  render();navigate('projects');if(profiles.length&&!building){lock(false);await loadProject(profiles[0].workspace);}
+  render();navigate('overview');if(profiles.length&&!building){lock(false);await loadProject(profiles[0].workspace);navigate('overview');}
  }catch(e){log(String(e));}finally{lock(false);}
 }
 function displayPath(p){const bs=String.fromCharCode(92),prefix=bs+bs+'?'+bs;return p?.startsWith(prefix+'UNC'+bs)?bs+bs+p.slice(8):p?.startsWith(prefix)?p.slice(4):p||'—';}
