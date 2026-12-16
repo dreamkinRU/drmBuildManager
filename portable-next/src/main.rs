@@ -555,7 +555,7 @@ fn main(){
                             unsafe {
                                 let result=(|| -> Result<(),Box<dyn std::error::Error>> {
                                     let core=webview.controller().CoreWebView2()?;
-                                    let stream=windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal(None,true)?;
+                                    let stream=windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL::default(),true)?;
                                     let target=output.clone();
                                     let saved=stream.clone();
                                     let handler=webview2_com::CapturePreviewCompletedHandler::create(Box::new(move |status| {
