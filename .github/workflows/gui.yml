@@ -1,0 +1,31 @@
+name: Windows GUI candidate
+on:
+  pull_request:
+    paths:
+      - 'src/drmbuildmanager-gui/**'
+      - '.github/workflows/gui.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - shell: pwsh
+        run: |
+          dotnet publish src/drmbuildmanager/DrmBuildManager.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist-gui
+          if ($LASTEXITCODE -ne 0) { throw 'CLI publish failed' }
+          dotnet publish src/drmbuildmanager-gui/DrmBuildManager.Gui.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist-gui
+          if ($LASTEXITCODE -ne 0) { throw 'GUI publish failed' }
+          Copy-Item profiles dist-gui/profiles -Recurse
+          & ./dist-gui/DrmBuildManager.exe projects --root dist-gui --json
+          if ($LASTEXITCODE -ne 0) { throw 'CLI discovery failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drmBuildManager-gui-candidate
+          path: dist-gui/
+          if-no-files-found: error
