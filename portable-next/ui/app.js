@@ -3,7 +3,7 @@ const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
 const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='';
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
 function stamp(){return new Date().toLocaleTimeString('ru-RU');}
-function log(message){const el=$('details');el.textContent=(el.textContent+'\n['+stamp()+'] '+message).trim().slice(-90000);el.scrollTop=el.scrollHeight;$('overviewEvents').textContent=el.textContent.split('\n').slice(-9).join('\n')||'Ожидание событий';}
+function log(message){const el=$('details');el.textContent=(el.textContent+'\n['+stamp()+'] '+message).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').slice(-9).join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;}
 function hint(message){$('hint').textContent=message;}
 function status(value,kind='idle'){$('status').textContent=value;$('status').dataset.state=kind;}
 function navigate(page){document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!=='view-'+page);document.querySelectorAll('.nav-link').forEach(b=>b.classList.toggle('selected',b.dataset.view===page));$('projectMenu').hidden=page!=='projects';}
@@ -13,7 +13,7 @@ function render(){
  $('currentBranch').textContent=active?active.branch:'—';
  $('emptyOverview').hidden=!!active;$('activeOverview').hidden=!active;
  $('activeName').textContent=active?name(active.workspace):'—';
- $('activePath').textContent=active?active.workspace:'—';
+ $('activePath').textContent=displayPath(active?.workspace);
  $('buildProject').textContent=active?name(active.workspace)+' · '+active.branch:'Выберите репозиторий во вкладке «Проекты»';
  $('overviewPath').textContent=displayPath(active?.workspace);$('overviewBranch').textContent=active?.branch||'—';$('overviewSha').textContent=active?.sha||'—';$('overviewOrigin').textContent=active?.origin||'—';$('overviewDirty').textContent=active?(active.dirty?'Есть изменения':'Чистая рабочая копия'):'—';
  const ready=!!active&&!!selectedProfile&&!profileError;const current=availableProfiles.find(p=>p.id===selectedProfile);$('profileSummary').textContent=current?.name||'Не выбран';$('profileCount').textContent=availableProfiles.length+' доступно';
