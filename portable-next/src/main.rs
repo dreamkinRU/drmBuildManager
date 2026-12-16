@@ -141,6 +141,37 @@ fn inspect(workspace:String)->Result<Project,String> {
     Ok(Project{workspace:path.to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty:!git(&path,&["--no-optional-locks","status","--porcelain"])?.is_empty()})
 }
 #[tauri::command]
+async fn git_revisions(workspace:String)->Result<Vec<String>,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let p=inspect(workspace)?;let root=Path::new(&p.workspace);
+        let refs=git(root,&["for-each-ref","--format=%(refname)","refs/heads","refs/remotes/origin","refs/tags"])?;
+        Ok(refs.lines().filter(|s|!s.ends_with("/HEAD")).map(str::to_owned).collect())
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn update_project(workspace:String,expected_sha:String,target:String,confirmed:bool,state:tauri::State<'_,AppState>)->Result<Project,String>{
+    if !confirmed{return Err("Требуется подтверждение обновления".into())}
+    let shared=state.0.clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        let guard=shared.lock().map_err(|e|e.to_string())?;
+        if guard.running{return Err("Сборка выполняется".into())}
+        let p=inspect(workspace)?;
+        if p.dirty||p.sha!=expected_sha{return Err("Рабочая копия изменена или SHA устарел. Обновление отменено.".into())}
+        let root=Path::new(&p.workspace);
+        let is_sha=target.len()==40&&target.bytes().all(|b|b.is_ascii_hexdigit());
+        if !is_sha && !["refs/heads/","refs/remotes/origin/","refs/tags/"].iter().any(|prefix|target.starts_with(prefix)){return Err("Недопустимая ревизия".into())}
+        git(root,&["fetch","origin"])?;
+        if is_sha && git(root,&["cat-file","-e",&format!("{target}^{{commit}}")]).is_err(){git(root,&["fetch","origin",&target])?;}
+        let resolved=git(root,&["rev-parse","--verify","--end-of-options",&format!("{target}^{{commit}}")])?;
+        let current=inspect(p.workspace.clone())?;
+        if current.dirty||current.sha!=expected_sha{return Err("Рабочая копия изменилась во время получения данных".into())}
+        git(root,&["switch","--detach","--no-overwrite-ignore",&resolved])?;
+        let updated=inspect(p.workspace.clone())?;
+        let mut list=list_projects()?;list.retain(|v|!v.workspace.eq_ignore_ascii_case(&updated.workspace));list.insert(0,updated.clone());write_json(&config_file("projects.json")?,&list)?;
+        drop(guard);Ok(updated)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
 async fn inspect_project(workspace:String)->Result<Project,String>{
     tauri::async_runtime::spawn_blocking(move||inspect(workspace)).await.map_err(|e|e.to_string())?
 }
@@ -645,6 +676,6 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
+        .invoke_handler(tauri::generate_handler![git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }

@@ -21,6 +21,8 @@ function render(){
  for(const id of ['overviewBuild','overviewBuildOnly','runBuild','quickBuild'])$(id).disabled=!ready||busy||building;
  $('overviewStop').disabled=!building;$('overviewState').textContent=building?'Выполняется':lastResult;$('overviewStep').textContent=building?'Шаг '+lastStep:lastResult;
  syncProfileSelectors();
+ $('projectProfileHint').textContent=profileError?(profileError+' '+(availableProfiles[0]?'Требуемый SHA: '+availableProfiles[0].sourceSha:'')):ready?'Профиль совместим с текущим SHA.':'Проверка профиля…';
+ $('updateProject').disabled=!active||busy||building||active.dirty||(!availableProfiles.length&&!$('revisionChoice').value);$('refreshRevisions').disabled=!active||busy||building;
  $('removeProject').disabled=!active||building;
  $('projectBuild').disabled=!active;
  $('runBuild').disabled=!active||!selectedProfile||!!profileError||busy||building;
@@ -40,7 +42,7 @@ function render(){
    const path=document.createElement('small');path.textContent=displayPath(p.workspace);const mark=document.createElement('span');mark.className='folder-status';setMark(mark,folderStates.get(p.workspace));card.classList.toggle('active',active?.workspace.toLowerCase()===p.workspace.toLowerCase());card.append(t,path,mark);card.onclick=()=>loadProject(p.workspace);cards.append(card);
  }
 }
-function show(project){active=project;outputInfo=null;selectedProfile='';profileError='';availableProfiles=[];refreshProfiles();$('workspace').value=project.workspace;$('title').textContent=name(project.workspace);$('branch').textContent=project.branch;$('sha').textContent=project.sha;$('origin').textContent=project.origin;status(project.dirty?'Изменённые файлы':'Чистая рабочая копия',project.dirty?'dirty':'clean');hint('Репозиторий проверен. Исходный код не изменён.');render();}
+function show(project){$('revisionChoice').replaceChildren(new Option('Ревизия профиля',''));active=project;outputInfo=null;selectedProfile='';profileError='';availableProfiles=[];refreshProfiles();$('workspace').value=project.workspace;$('title').textContent=name(project.workspace);$('branch').textContent=project.branch;$('sha').textContent=project.sha;$('origin').textContent=project.origin;status(project.dirty?'Изменённые файлы':'Чистая рабочая копия',project.dirty?'dirty':'clean');hint('Репозиторий проверен. Исходный код не изменён.');render();}
 function lock(value){busy=value;render();}
 async function inspect(save=false){const workspace=$('workspace').value.trim();if(!workspace){navigate('projects');$('workspace').focus();return;}lock(true);status('Проверка…','busy');try{const project=await invoke('inspect_project',{workspace});if(save){profiles=await invoke('save_project',{workspace});log('Проект сохранён: '+workspace);}show(project);log('Git inspection: '+project.branch+' @ '+project.sha.slice(0,12));}catch(e){hint(String(e));status('Ошибка','error');log('Ошибка проверки: '+String(e));}finally{lock(false);}}
 async function loadProject(workspace){if(busy||building)return;const p=profiles.find(p=>p.workspace===workspace);if(p)show(p);$('workspace').value=workspace;await inspect(false);await refreshFolders();navigate('projects');}
@@ -57,6 +59,10 @@ $('workspace').oninput=()=>{hint('Нажмите «Проверить», что�
 $('quickInspect').onclick=()=>active&&loadProject(active.workspace);
 $('quickBuild').onclick=()=>{navigate('build');runBuild();};
 $('projectBuild').onclick=()=>runBuild(true);
+$('revisionChoice').onchange=render;
+$('refreshRevisions').onclick=async()=>{if(!active||busy||building)return;lock(true);try{const refs=await invoke('git_revisions',{workspace:active.workspace});$('revisionChoice').replaceChildren(new Option('Ревизия профиля',''),...refs.map(ref=>new Option(ref,ref)));}catch(e){hint(String(e));}finally{lock(false);}};
+$('updateProject').onclick=async()=>{if(!active||busy||building||active.dirty)return;const target=$('revisionChoice').value||availableProfiles[0]?.sourceSha;if(!target)return;if(!window.confirm('Получить данные origin и переключить рабочую копию на '+target+'? Текущая ветка сохранится, HEAD будет отсоединён.'))return;lock(true);try{const updated=await invoke('update_project',{workspace:active.workspace,expectedSha:active.sha,target,confirmed:true});profiles=await invoke('list_projects');show(updated);log('Git update: '+updated.sha);hint('Ревизия обновлена. Проверяем профиль.');}catch(e){hint('Обновление не выполнено: '+String(e));log(String(e));}finally{lock(false);}};
+
 $('overviewInspect').onclick=()=>active&&loadProject(active.workspace).then(()=>navigate('overview'));
 $('overviewBuild').onclick=()=>runBuild(true);$('overviewBuildOnly').onclick=()=>runBuild(false);
 $('overviewStop').onclick=stopBuild;$('overviewLogs').onclick=()=>navigate('journal');$('overviewResult').onclick=()=>$('openResult').click();
