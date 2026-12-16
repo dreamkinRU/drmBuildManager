@@ -44,6 +44,18 @@ async fn save_project(workspace:String)->Result<Vec<Project>,String>{
     std::fs::write(path,data).map_err(|e|e.to_string())?;
     Ok(projects)
 }
+#[tauri::command]
+async fn choose_workspace(app:tauri::AppHandle)->Result<Option<String>,String>{
+    use tauri_plugin_dialog::DialogExt;
+    let (tx,rx)=std::sync::mpsc::channel();
+    app.dialog().file().set_title("Выберите папку Git-проекта").pick_folder(move |folder| { let _=tx.send(folder); });
+    tauri::async_runtime::spawn_blocking(move || {
+        match rx.recv().map_err(|e|e.to_string())? {
+            Some(folder)=>Ok(Some(folder.into_path().map_err(|e|e.to_string())?.to_string_lossy().into_owned())),
+            None=>Ok(None)
+        }
+    }).await.map_err(|e|e.to_string())?
+}
 fn main(){
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project]).run(tauri::generate_context!()).expect("desktop runtime failed");
+    tauri::Builder::default().plugin(tauri_plugin_dialog::init()).invoke_handler(tauri::generate_handler![runtime_info,inspect_project,list_projects,save_project,choose_workspace]).run(tauri::generate_context!()).expect("desktop runtime failed");
 }
