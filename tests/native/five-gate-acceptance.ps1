@@ -7,6 +7,7 @@ Set-StrictMode -Version Latest
 $root=(Resolve-Path $Evidence).Path
 $report=Join-Path $root 'five-gate-acceptance.json'
 $results=[ordered]@{source='real Windows GUI and GitHub pinned PR';gates=@();product_acceptance='PARTIAL';reason='Physical RX 7800 XT Vulkan inference not measured by GitHub Actions'}
+$pinned=''
 function Gate([string]$name,[scriptblock]$check) {
   try {
     & $check
