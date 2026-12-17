@@ -413,8 +413,10 @@ mod native_tests {
 }
 
 fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
+    emit(&app,"info",format!("Проверка рабочей копии: {}",workspace),0);
     let project=inspect(workspace)?;
     let root=PathBuf::from(&project.workspace);
+    emit(&app,"info",format!("Чтение профиля: {}",profile_id),0);
     let build=read_profile(&profile_id)?;
     if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",build.source_sha,project.sha))}
     let log_dir=config_file("logs")?;
@@ -453,7 +455,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
     for (i,step) in build.steps.iter().enumerate(){
         if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Остановлено пользователем".into())}
         let cwd=safe_relative(&root,&step.cwd)?;
-        report("step",format!("{}/{} · {} {}",i+1,total,step.operation,step.executable),i+1);
+        report("step",format!("{}/{} · {} {} {}",i+1,total,step.operation,step.executable,step.args.join(" ")),i+1);
         match step.operation.as_str(){
             "process"=>{
                 let allowed=["cargo","npm","python","dotnet","rustc"];
