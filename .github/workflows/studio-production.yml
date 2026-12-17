@@ -1,5 +1,8 @@
 name: Studio production acceptance
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/studio-production.yml'
   workflow_dispatch:
     inputs:
       parallelism:

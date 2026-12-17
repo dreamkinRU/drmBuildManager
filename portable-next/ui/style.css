@@ -66,3 +66,9 @@ button:disabled{opacity:.42}
 
 /* Compact version workspace: keep project navigation and header visible. */
 #view-projects .project-layout{grid-template-columns:minmax(145px,190px) minmax(0,1fr);align-items:start;gap:10px}#view-projects .panel{min-width:0;padding:12px}#view-projects .project-card{min-height:58px;padding:8px 30px 8px 8px}#view-projects .project-card .folder-status{right:6px;top:15px}#view-projects .quick-actions{margin-top:8px;gap:6px}#view-projects .quick-actions button{padding:7px 10px;font-size:12px}#view-projects #versionCards{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:8px 0}#versionCards>button{grid-column:1/-1;justify-self:start}#view-projects .version-card{padding:8px;border-color:var(--border)}#view-projects .version-card p{margin:3px 0;line-height:1.35}#view-projects .info-grid{margin:10px 0}#view-projects .info-grid>div{padding:8px}#view-projects .project-head h1{font-size:20px;margin:3px 0}#view-projects #advancedVersions{margin:8px 0}@media(max-width:850px){#view-projects .project-layout{grid-template-columns:1fr}}@media(max-width:550px){#view-projects #versionCards{grid-template-columns:1fr}}
+
+/* Product First: native build progress and live compiler output. */
+.build-current{font-size:13px;font-weight:600;line-height:1.45;overflow-wrap:anywhere;min-height:20px;margin:12px 0 5px}
+.build-clock{font:12px/1.5 Consolas,monospace;color:var(--muted);margin:3px 0 10px}
+.build-live-log{height:clamp(170px,28vh,330px);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:#080f16;color:#bfd0d9;border:1px solid var(--border);border-radius:8px;font:12px/1.5 Consolas,monospace;tab-size:2}
+#view-build .build-layout .panel{min-width:0}

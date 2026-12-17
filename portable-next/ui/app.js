@@ -1,9 +1,11 @@
 const $=id=>document.getElementById(id);
 const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
-const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='';
+const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,stopRequested=false;
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
 function stamp(){return new Date().toLocaleTimeString('ru-RU');}
-function log(message){const el=$('details');el.textContent=(el.textContent+'\n['+stamp()+'] '+message).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').slice(-9).join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;}
+function log(message){const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').slice(-9).join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
+function refreshBuildClock(){if(building&&buildStartedAt){const seconds=Math.floor((Date.now()-buildStartedAt)/1000);$('buildElapsed').textContent='Выполняется '+Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else if(buildStartedAt){const seconds=Math.floor((Date.now()-buildStartedAt)/1000);$('buildElapsed').textContent='Последняя операция: '+seconds+' сек';}else $('buildElapsed').textContent='—';}
+setInterval(refreshBuildClock,1000);
 function hint(message){$('hint').textContent=message;}
 function status(value,kind='idle'){$('status').textContent=value;$('status').dataset.state=kind;}
 function navigate(page){const changed=$('view-'+page).hidden;if(changed)document.querySelector('.content').scrollTop=0;document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!=='view-'+page);document.querySelectorAll('.nav-link').forEach(b=>b.classList.toggle('selected',b.dataset.view===page));$('projectMenu').hidden=page!=='projects';}
@@ -37,15 +39,15 @@ function render(){renderVersions();
  const ready=!!active&&!!selectedProfile&&!profileError;const current=availableProfiles.find(p=>p.id===selectedProfile);$('profileSummary').textContent=current?.name||'Не выбран';$('profileCount').textContent=availableProfiles.length+' доступно';
  $('overviewProfileHint').textContent=$('buildProfileHint').textContent=profileError||(!active?'Выберите проект.':ready?`Проверен SHA ${active.sha.slice(0,12)} · ${current.steps} шагов`:'Выберите совместимый профиль сборки.');
  for(const id of ['overviewBuild','overviewBuildOnly','runBuild','quickBuild'])$(id).disabled=!ready||busy||building;
- $('overviewStop').disabled=!building;$('overviewState').textContent=building?'Выполняется':lastResult;$('overviewStep').textContent=building?'Шаг '+lastStep:lastResult;
+ $('overviewStop').disabled=!building||stopRequested;$('overviewState').textContent=building?'Выполняется':lastResult;$('overviewStep').textContent=building?'Шаг '+lastStep:lastResult;
  syncProfileSelectors();
  $('projectProfileHint').textContent=profileError?(profileError+' '+(availableProfiles[0]?'Требуемый SHA: '+availableProfiles[0].sourceSha:'')):ready?'Профиль совместим с текущим SHA.':'Проверка профиля…';
  $('updateProject').disabled=!active||busy||building||active.dirty||(!availableProfiles.length&&!$('revisionChoice').value)||(!$('revisionChoice').value&&!!availableProfiles.find(p=>p.compatible));$('refreshRevisions').disabled=!active||busy||building;
  $('removeProject').disabled=!active||building;
  $('projectBuild').disabled=!active;
  $('runBuild').disabled=!active||!selectedProfile||!!profileError||busy||building;
- $('stopBuild').disabled=!building;
- $('buildStatus').textContent=building?'Выполняется':active?(lastResult==='Ожидание'?'Готов к запуску':lastResult):'Проект не выбран';
+ $('stopBuild').disabled=!building||stopRequested;
+ $('buildStatus').textContent=building?(stopRequested?'Остановка…':'Выполняется'):active?(lastResult==='Ожидание'?'Готов к запуску':lastResult):'Проект не выбран';
  $('buildSummary').textContent=building?'Выполняется':lastResult;
  $('buildHint').textContent=profileError||(active?'Выберите профиль, совместимый с SHA проекта.':'Сначала подключите Git-проект.');
  for(const id of ['new','overviewAdd','heroBrowse','browse','inspect','save','workspace'])$(id).disabled=busy||building;
@@ -66,8 +68,8 @@ async function inspect(save=false){const workspace=$('workspace').value.trim();i
 async function loadProject(workspace){if(busy||building)return;const p=profiles.find(p=>p.workspace===workspace);if(p)show(p);$('workspace').value=workspace;await inspect(false);await refreshFolders();navigate('projects');}
 async function browse(){if(busy||building)return;try{const workspace=await invoke('choose_workspace');if(workspace){$('workspace').value=workspace;navigate('projects');await inspect(true);await refreshFolders();}}catch(e){log('Ошибка диалога: '+String(e));}}
 async function chooseOutput(){try{const output=await invoke('choose_output');if(output)$('output').value=output;}catch(e){$('settingsHint').textContent=String(e);}}
-async function runBuild(launch=true){if(!active||!selectedProfile||profileError||building||busy)return;building=true;lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile);$('stepLabel').textContent='Подготовка';$('progressBar').style.width='4%';$('overviewProgress').style.width='4%';render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch});log('Запущена сборка: '+active.workspace);render();}catch(e){building=false;lastResult='Ошибка запуска';render();log('Запуск не удался: '+String(e));$('buildStatus').textContent='Ошибка запуска';navigate('journal');}}
-async function stopBuild(){try{await invoke('stop_build');log('Отправлена команда Stop');$('buildStatus').textContent='Остановка…';}catch(e){log(String(e));}}
+async function runBuild(launch=true){if(!active||!selectedProfile||profileError||building||busy)return;building=true;stopRequested=false;buildStartedAt=Date.now();lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildLiveLog').textContent='';$('buildCurrentOperation').textContent='Подготовка · '+name(active.workspace);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile);$('stepLabel').textContent='Проверка среды';$('progressBar').style.width='3%';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));render();navigate('build');}}
+async function stopBuild(){if(!building||stopRequested)return;stopRequested=true;$('buildCurrentOperation').textContent='Останавливаем текущий процесс и дочерние процессы…';render();try{await invoke('stop_build');log('Запрошена остановка процесса; ожидаем завершения Job Object.');}catch(e){stopRequested=false;log('Ошибка Stop: '+String(e));$('buildCurrentOperation').textContent='Ошибка остановки: '+String(e);render();}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
 async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
 document.querySelectorAll('.nav-link').forEach(b=>b.onclick=()=>navigate(b.dataset.view));
@@ -105,8 +107,10 @@ async function init(){
   const listen=window.__TAURI__.event?.listen;
   if(listen)await listen('builder-event',({payload:e})=>{
    log(e.message);
-   if(e.kind==='step'){lastStep=e.step;$('stepLabel').textContent='Шаг '+e.step;$('progressBar').style.width=Math.min(92,5+e.step*8)+'%';$('overviewProgress').style.width=$('progressBar').style.width;}
-   if(e.kind==='done'||e.kind==='error'){building=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshOutput();$('buildStatus').textContent=e.kind==='done'?'Готово':'Ошибка';$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('progressBar').style.width=e.kind==='done'?'100%':'0%';$('overviewProgress').style.width=$('progressBar').style.width;if(e.kind==='error')navigate('journal');render();}
+   if(e.kind==='step'){lastStep=e.step;const count=availableProfiles.find(p=>p.id===selectedProfile)?.steps||1;$('stepLabel').textContent='Шаг '+e.step+' / '+count;$('buildCurrentOperation').textContent=e.message;const percent=Math.min(95,5+Math.floor((e.step-1)*90/count));$('progressBar').style.width=percent+'%';$('overviewProgress').style.width=$('progressBar').style.width;}
+    if(e.kind==='heartbeat'){$('buildCurrentOperation').textContent=e.message;}
+    if(e.kind==='info'&&e.step===0&&building){$('buildCurrentOperation').textContent=e.message;}
+   if(e.kind==='done'||e.kind==='error'){building=false;stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;$('progressBar').style.width=e.kind==='done'?'100%':$('progressBar').style.width;$('overviewProgress').style.width=$('progressBar').style.width;navigate('build');render();}
   });
   render();navigate('overview');if(profiles.length&&!building){lock(false);await loadProject(profiles[0].workspace);navigate('overview');}
  }catch(e){log(String(e));}finally{lock(false);}
@@ -190,12 +194,15 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
   const eventLog=$('details').textContent;
   proof.status=lastResult;proof.progress=$('overviewProgress').style.width;
+  proof.liveLog=!!$('buildLiveLog').textContent.trim()&&$('buildLiveLog').textContent.includes('Результат:');
+  proof.buildScreen=!$('view-build').hidden;
+  proof.elapsedVisible=$('buildElapsed').textContent.includes('сек');
   proof.events=eventLog.split('\n').slice(-80);
   proof.overviewEvents=$('overviewEvents').textContent;
   proof.profileShown=$('profileSummary').textContent;
   proof.projectShown=$('currentName').textContent;
   proof.eventStepCount=(eventLog.match(/ · process (rustc|cargo|npm)/g)||[]).length;
-  proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&
+  proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&proof.liveLog&&proof.buildScreen&&proof.elapsedVisible&&
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
    eventLog.includes('Результат:')&&(proof.eventStepCount>=1||choice.id==='drmllmstudio')&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&

@@ -480,6 +480,8 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 let out_thread=std::thread::spawn(move||{
                     for line in BufReader::new(stdout).lines().flatten(){a("log",line,number);}
                 });
+                let process_started=std::time::Instant::now();
+                let mut next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
                 let status=loop{
                     if state.lock().map_err(|e|e.to_string())?.cancel{
                         #[cfg(windows)]
@@ -492,7 +494,13 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                     }
                     match child.try_wait().map_err(|e|e.to_string())?{
                         Some(status)=>break status,
-                        None=>std::thread::sleep(Duration::from_millis(120))
+                        None=>{
+                            if std::time::Instant::now()>=next_heartbeat {
+                                report("heartbeat",format!("Шаг {}/{}: {} выполняется {} сек (Stop доступен)",i+1,total,step.executable,process_started.elapsed().as_secs()),i+1);
+                                next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
+                            }
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
                     }
                 };
                 #[cfg(windows)]
