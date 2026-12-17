@@ -3,7 +3,13 @@ on:
   pull_request:
     paths:
       - '.github/workflows/studio-production.yml'
+      - 'profiles/drmllmstudio/profile.json'
+      - 'tests/native/prepare-studio.ps1'
+      - 'tests/native/five-gate-acceptance.ps1'
   workflow_dispatch:
+concurrency:
+  group: studio-production-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
     inputs:
       parallelism:
         description: 'Native CMake jobs (1 baseline, 4 experimental)'
@@ -75,6 +81,9 @@ jobs:
             $timer.Stop()
             @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ inputs.parallelism }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
           }
+      - name: Verify five sequential production acceptance gates
+        shell: pwsh
+        run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE
       - name: Capture layout preview (static browser render)
         continue-on-error: true
         shell: pwsh

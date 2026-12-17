@@ -1,0 +1,65 @@
+param(
+  [Parameter(Mandatory=$true)][string]$Evidence,
+  [Parameter(Mandatory=$true)][string]$Workspace
+)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$root=(Resolve-Path $Evidence).Path
+$report=Join-Path $root 'five-gate-acceptance.json'
+$results=[ordered]@{source='real Windows GUI and GitHub pinned PR';gates=@();product_acceptance='PARTIAL';reason='Physical RX 7800 XT Vulkan inference not measured by GitHub Actions'}
+function Gate([string]$name,[scriptblock]$check) {
+  try {
+    & $check
+    $results.gates+=@{name=$name;status='PASS'}
+    Write-Host "PASS $name"
+  } catch {
+    $results.gates+=@{name=$name;status='FAIL';error=$_.Exception.Message}
+    throw
+  }
+}
+try {
+  $profile=Get-Content (Join-Path $root 'profiles/drmllmstudio/profile.json') -Raw | ConvertFrom-Json
+  $pinned=[string]$profile.sourceSha
+  $gui=Get-Content (Join-Path $root 'studio-acceptance.json') -Raw | ConvertFrom-Json
+  Gate 'G1 Pinned Git source' {
+    if($pinned -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid pinned SHA'}
+    $actual=(& git -C $Workspace rev-parse HEAD).Trim()
+    if($LASTEXITCODE -ne 0 -or $actual -ne $pinned){throw "Studio Git SHA mismatch: expected $pinned, actual $actual"}
+  }
+  Gate 'G2 Real native GUI build terminal' {
+    if($gui.pass -ne $true -or $gui.status -ne 'Готово' -or $gui.progress -ne '100%'){throw 'GUI did not report complete real build'}
+    if($gui.profile.id -ne 'drmllmstudio' -or $gui.profile.sha -ne $pinned){throw 'GUI build profile differs from source'}
+  }
+  Gate 'G3 Live logging and build UX' {
+    if($gui.liveLog -ne $true -or $gui.buildScreen -ne $true -or $gui.elapsedVisible -ne $true){throw 'Live compiler log, build page, or elapsed timer absent'}
+    if(-not (($gui.events -join [Environment]::NewLine).Contains('Результат:'))){throw 'Native build output event missing'}
+  }
+  Gate 'G4 Executables and NSIS' {
+    foreach($path in @('apps/desktop/src-tauri/target/release/drmLLMstudio.exe','apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe')){
+      $file=Join-Path $Workspace $path
+      if(!(Test-Path $file) -or (Get-Item $file).Length -lt 100000){throw "Missing or too small: $path"}
+    }
+    $folder=Join-Path $Workspace 'apps/desktop/src-tauri/target/release/bundle/nsis'
+    $installers=@(Get-ChildItem $folder -Filter '*.exe' -ErrorAction Stop)
+    if($installers.Count -ne 1 -or $installers[0].Length -lt 100000){throw 'Expected one real NSIS installer'}
+    $results.nsisBytes=$installers[0].Length
+    $results.nsisSha256=(Get-FileHash $installers[0].FullName).Hash
+  }
+  Gate 'G5 Studio PR currency and native launch' {
+    $revisions=Invoke-RestMethod -Uri 'https://api.github.com/repos/dreamkinRU/drmLLMstudio/pulls/193' -Headers @{'User-Agent'='drmBuildManager-product-acceptance'} -TimeoutSec 25
+    $live=[string]$revisions.head.sha
+    $results.remoteStudioSha=$live
+    if($live -ne $pinned){throw "STALE: PR193 HEAD $live differs from pinned profile $pinned"}
+    if(-not (($gui.events -join [Environment]::NewLine).Contains('Запущен '))){throw 'No native Studio launch event'}
+  }
+  $results.gate_result='PASS'
+} catch {
+  $results.gate_result='FAIL'
+  $results.failure=$_.Exception.Message
+  Write-Error "Acceptance rejected: $($results.failure)" -ErrorAction Continue
+} finally {
+  $results.pinnedStudioSha=$pinned
+  $results | ConvertTo-Json -Depth 10 | Set-Content -Path $report -Encoding UTF8
+}
+if($results.gate_result -ne 'PASS'){throw "Five-gate production evidence failed: $($results.failure)"}
+Write-Host 'Five native gates PASS; physical Vulkan GGUF acceptance still PARTIAL.'
