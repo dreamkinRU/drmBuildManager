@@ -53,6 +53,25 @@ try {
     if($live -ne $pinned){throw "STALE: PR193 HEAD $live differs from pinned profile $pinned"}
     if(-not (($gui.events -join [Environment]::NewLine).Contains('Запущен '))){throw 'No native Studio launch event'}
   }
+  # Export the exact binaries validated above, without rebuilding or modifying Studio.
+  $delivery=Join-Path $root 'studio-delivery'
+  New-Item -ItemType Directory -Force $delivery | Out-Null
+  $sources=@(
+    (Join-Path $Workspace 'apps/desktop/src-tauri/target/release/drmLLMstudio.exe'),
+    (Join-Path $Workspace 'apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe')
+  )
+  $sources+=@(Get-ChildItem (Join-Path $Workspace 'apps/desktop/src-tauri/target/release/bundle/nsis') -Filter '*.exe' -File | ForEach-Object {$_.FullName})
+  if($sources.Count -ne 3){throw 'Expected desktop, worker and one installer for delivery'}
+  $manifest=@(foreach($source in $sources){
+    $name=[IO.Path]::GetFileName($source)
+    $destination=Join-Path $delivery $name
+    Copy-Item -LiteralPath $source -Destination $destination -Force
+    $hash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+    if((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $hash){throw "Delivery hash mismatch: $name"}
+    @{name=$name;bytes=(Get-Item -LiteralPath $destination).Length;sha256=$hash}
+  })
+  @{sourceSha=$pinned;files=$manifest;product_acceptance='PARTIAL'} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $delivery 'manifest.json') -Encoding UTF8
+  $results['delivery']=$manifest
   $results['gate_result']='PASS'
 } catch {
   $results['gate_result']='FAIL'
