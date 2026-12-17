@@ -11,10 +11,10 @@ $pinned=''
 function Gate([string]$name,[scriptblock]$check) {
   try {
     & $check
-    $results.gates+=@{name=$name;status='PASS'}
+    $results['gates']+=@{name=$name;status='PASS'}
     Write-Host "PASS $name"
   } catch {
-    $results.gates+=@{name=$name;status='FAIL';error=$_.Exception.Message}
+    $results['gates']+=@{name=$name;status='FAIL';error=$_.Exception.Message}
     throw
   }
 }
@@ -43,24 +43,24 @@ try {
     $folder=Join-Path $Workspace 'apps/desktop/src-tauri/target/release/bundle/nsis'
     $installers=@(Get-ChildItem $folder -Filter '*.exe' -ErrorAction Stop)
     if($installers.Count -ne 1 -or $installers[0].Length -lt 100000){throw 'Expected one real NSIS installer'}
-    $results.nsisBytes=$installers[0].Length
-    $results.nsisSha256=(Get-FileHash $installers[0].FullName).Hash
+    $results['nsisBytes']=$installers[0].Length
+    $results['nsisSha256']=(Get-FileHash $installers[0].FullName).Hash
   }
   Gate 'G5 Studio PR currency and native launch' {
     $revisions=Invoke-RestMethod -Uri 'https://api.github.com/repos/dreamkinRU/drmLLMstudio/pulls/193' -Headers @{'User-Agent'='drmBuildManager-product-acceptance'} -TimeoutSec 25
     $live=[string]$revisions.head.sha
-    $results.remoteStudioSha=$live
+    $results['remoteStudioSha']=$live
     if($live -ne $pinned){throw "STALE: PR193 HEAD $live differs from pinned profile $pinned"}
     if(-not (($gui.events -join [Environment]::NewLine).Contains('Запущен '))){throw 'No native Studio launch event'}
   }
-  $results.gate_result='PASS'
+  $results['gate_result']='PASS'
 } catch {
-  $results.gate_result='FAIL'
-  $results.failure=$_.Exception.Message
-  Write-Error "Acceptance rejected: $($results.failure)" -ErrorAction Continue
+  $results['gate_result']='FAIL'
+  $results['failure']=$_.Exception.Message
+  Write-Error "Acceptance rejected: $($results['failure'])" -ErrorAction Continue
 } finally {
-  $results.pinnedStudioSha=$pinned
+  $results['pinnedStudioSha']=$pinned
   $results | ConvertTo-Json -Depth 10 | Set-Content -Path $report -Encoding UTF8
 }
-if($results.gate_result -ne 'PASS'){throw "Five-gate production evidence failed: $($results.failure)"}
+if($results['gate_result'] -ne 'PASS'){throw "Five-gate production evidence failed: $($results['failure'])"}
 Write-Host 'Five native gates PASS; physical Vulkan GGUF acceptance still PARTIAL.'
