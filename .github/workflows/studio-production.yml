@@ -7,18 +7,20 @@ on:
       - 'tests/native/prepare-studio.ps1'
       - 'tests/native/five-gate-acceptance.ps1'
   workflow_dispatch:
-concurrency:
-  group: studio-production-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: false
     inputs:
       parallelism:
         description: 'Native CMake jobs (1 baseline, 4 experimental)'
         type: choice
         options: ['1', '4']
         default: '1'
+concurrency:
+  group: studio-production-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
 jobs:
   portable:
     runs-on: windows-latest
+    env:
+      BUILD_PARALLELISM: ${{ inputs.parallelism || '1' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -62,14 +64,14 @@ jobs:
           path: |
             ${{ runner.temp }}/studio/.dbm-vk
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
-          key: studio-compiled-v1-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ inputs.parallelism }}
+          key: studio-compiled-v1-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
       - name: Select benchmark parallelism
         shell: pwsh
         run: |
           $path='portable-dist/profiles/drmllmstudio/profile.json'
           $profile=Get-Content $path -Raw | ConvertFrom-Json
           foreach($step in $profile.steps) {
-            if ($step.env -and $step.env.CMAKE_BUILD_PARALLEL_LEVEL) { $step.env.CMAKE_BUILD_PARALLEL_LEVEL='${{ inputs.parallelism }}' }
+            if ($step.env -and $step.env.CMAKE_BUILD_PARALLEL_LEVEL) { $step.env.CMAKE_BUILD_PARALLEL_LEVEL='${{ env.BUILD_PARALLELISM }}' }
           }
           [IO.File]::WriteAllText((Resolve-Path $path).Path,($profile | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
       - name: Build and launch actual Studio through GUI
@@ -79,7 +81,7 @@ jobs:
           try { ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist }
           finally {
             $timer.Stop()
-            @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ inputs.parallelism }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
+            @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
           }
       - name: Verify five sequential production acceptance gates
         shell: pwsh
