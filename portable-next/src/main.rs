@@ -609,6 +609,54 @@ fn clang_resolver_skips_missing_directory(){
     std::fs::remove_dir_all(root).unwrap();
 }
 #[cfg(windows)]
+fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<(),String>{
+    let deps=config_file("dependencies")?;
+    std::fs::create_dir_all(&deps).map_err(|e|e.to_string())?;
+    let script=r#"
+$ErrorActionPreference='Stop'
+[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+function Ensure-Tool($exe,$folder,$relative,$url,$sha,$nested){
+ $dest=Join-Path $env:DBM_DEPENDENCIES $folder
+ if(Test-Path (Join-Path $dest $relative)){return}
+ if(Get-Command $exe -ErrorAction SilentlyContinue){return}
+ $stage=Join-Path $env:DBM_DEPENDENCIES ([guid]::NewGuid().ToString())
+ New-Item -ItemType Directory -Path $stage | Out-Null
+ try {
+  $zip=Join-Path $stage 'tool.zip'
+  Write-Output "Downloading $exe"
+  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+  if((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $sha){throw "$exe SHA256 mismatch"}
+  $out=Join-Path $stage 'out'
+  Expand-Archive -LiteralPath $zip -DestinationPath $out
+  $source=$out
+  if($nested){$source=Join-Path $out $nested}
+  if(!(Test-Path (Join-Path $source $relative))){throw "$exe missing from archive"}
+  if(Test-Path $dest){throw "Incomplete existing directory: $dest"}
+  Move-Item -LiteralPath $source -Destination $dest
+ } finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
+}
+Ensure-Tool 'cmake.exe' 'cmake' 'bin\cmake.exe' 'https://github.com/Kitware/CMake/releases/download/v4.1.3/cmake-4.1.3-windows-x86_64.zip' '010d496453fdc5d11f88dbbcc0a5e54c5db7d9e04e008f516087d9d163301d89' 'cmake-4.1.3-windows-x86_64'
+Ensure-Tool 'ninja.exe' 'ninja' 'ninja.exe' 'https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-win.zip' '26a40fa8595694dec2fad4911e62d29e10525d2133c9a4230b66397774ae25bf' ''
+"#;
+    let mut cmd=Command::new("powershell.exe");
+    cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&deps).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|e.to_string())?;
+    let mut readers=Vec::new();
+    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    let start=std::time::Instant::now();
+    let status=loop{
+        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(900){
+            job.terminate()?;let _=child.wait();for t in readers{let _=t.join();}return Err("Подготовка инструментов остановлена".into())
+        }
+        if let Some(s)=child.try_wait().map_err(|e|e.to_string())?{break s}
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    for t in readers{let _=t.join();}
+    if !status.success(){return Err(format!("Подготовка CMake/Ninja: {status}"))}
+    Ok(())
+}
+#[cfg(windows)]
 fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString)>,String>{
     let deps=config_file("dependencies")?;
     let cache=config_file("cache")?;
@@ -639,7 +687,7 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
 fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,launch:bool,report:Reporter)->Result<(),String>{
     #[cfg(windows)]
     let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
-        Some(hint)=>{let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
+        Some(hint)=>{prepare_build_tools(&state,&report)?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
         None=>None
     };
     #[cfg(windows)]
