@@ -50,16 +50,17 @@ Copy-Item -LiteralPath $builder -Destination $exePath
 $exe = Get-Item -LiteralPath $exePath
 $profileFiles = @(Get-ChildItem -LiteralPath $profilesDestination -Recurse -File | Sort-Object FullName)
 if ($profileFiles.Count -ne 2) { throw "Expected two production profiles, found $($profileFiles.Count)" }
-$payload = @($exe) + @($profileFiles)
-$payloadBytes = [int64]($payload | Measure-Object -Property Length -Sum).Sum
+$payloadPaths = @($exePath) + @($profileFiles | ForEach-Object { $_.FullName })
+$payloadBytes = [int64]($payloadPaths | ForEach-Object { (Get-Item -LiteralPath $_).Length } | Measure-Object -Sum).Sum
 $profileBytes = [int64]($profileFiles | Measure-Object -Property Length -Sum).Sum
 if ($payloadBytes -gt 20000000) { throw "Portable payload exceeds 20 MB: $payloadBytes" }
 
-$files = @(foreach ($file in $payload) {
+$files = @(foreach ($path in $payloadPaths) {
+    $file = Get-Item -LiteralPath $path
     @{
-        path = Get-RelativePath $Destination $file.FullName
+        path = (Get-RelativePath $Destination $path)
         bytes = [int64]$file.Length
-        sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
     }
 })
 $manifest = [ordered]@{
@@ -78,7 +79,7 @@ $manifest = [ordered]@{
 $manifestPath = Join-Path $Destination 'release-manifest.json'
 Write-JsonFile $manifestPath $manifest
 $zip = Join-Path $Destination 'drmBuildManager-Portable-win-x64.zip'
-Compress-Archive -Path $exe.FullName, $profilesDestination, $manifestPath -DestinationPath $zip -Force
+Compress-Archive -Path $exePath, $profilesDestination, $manifestPath -DestinationPath $zip -Force
 $zipItem = Get-Item -LiteralPath $zip
 $evidence = [ordered]@{
     bytes = [int64]$exe.Length
@@ -87,7 +88,7 @@ $evidence = [ordered]@{
     sha256 = $builderHash
     source_sha = $SourceSha.ToLowerInvariant()
     zip_bytes = [int64]$zipItem.Length
-    zip_sha256 = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash
+    zip_sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
     manifest_sha256 = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash
     signature_status = 'UNSIGNED'
     engine = 'BUILD PROFILES INCLUDED - NOT ACCEPTED'
