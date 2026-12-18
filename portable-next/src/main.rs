@@ -765,7 +765,7 @@ fn manifest_steps(build:&BuildProfile,events:&[serde_json::Value],result:&Result
     }).collect()
 }
 fn file_sha256(path:&Path)->Result<String,String>{
-    let output=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",r#"$path=$env:DBM_HASH_PATH; if([string]::IsNullOrWhiteSpace($path)){exit 2}; (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()"#])
+    let output=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",r#"$path=$env:DBM_HASH_PATH; try{if([string]::IsNullOrWhiteSpace($path)){exit 2}; $stream=[System.IO.File]::OpenRead($path); $sha=[System.Security.Cryptography.SHA256]::Create(); try{$hash=$sha.ComputeHash($stream)}finally{$sha.Dispose();$stream.Dispose()}; [System.BitConverter]::ToString($hash).Replace('-','').ToLowerInvariant()}catch{[Console]::Error.WriteLine($_.Exception.Message); exit 1}"#])
         .env("DBM_HASH_PATH",path).output().map_err(|error|format!("SHA-256 {}: {error}",path.display()))?;
     if !output.status.success(){return Err(format!("SHA-256 {}: {}",path.display(),String::from_utf8_lossy(&output.stderr).trim()))}
     let hash=String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
