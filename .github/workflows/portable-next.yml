@@ -25,8 +25,6 @@ jobs:
   fast:
     runs-on: windows-latest
     timeout-minutes: 25
-    outputs:
-      regression: ${{ steps.scope.outputs.regression }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,9 +50,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: portable-next
-          shared-key: builder-release-v1
+          shared-key: builder-release-v2
           cache-on-failure: true
           cache-all-crates: true
+          cache-workspace-crates: true
       - name: Validate frontend syntax
         run: node --check portable-next/ui/app.js
       - name: Compile release Builder
@@ -64,27 +63,11 @@ jobs:
           name: builder-release-exe
           path: portable-next/target/release/drmbuildmanager.exe
           if-no-files-found: error
-  regression:
-    needs: fast
-    if: needs.fast.outputs.regression == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: portable-next
-          shared-key: builder-release-v1
-          cache-on-failure: true
-          cache-all-crates: true
-      - uses: actions/download-artifact@v4
-        with:
-          name: builder-release-exe
-          path: portable-next/target/release
       - name: Test native build engine and process supervisor
+        if: steps.scope.outputs.regression == 'true'
         run: cargo test --release --locked --manifest-path portable-next/Cargo.toml -- --nocapture
       - name: Build and execute Rust fixture
+        if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force native-fixture | Out-Null
@@ -94,6 +77,7 @@ jobs:
           & native-fixture/target/release/dbm_fixture.exe
           if ($LASTEXITCODE -ne 0) { throw 'Fixture launch failed' }
       - name: Stage portable EXE, profile, ZIP and size evidence
+        if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force portable-dist/profiles/drmllmstudio | Out-Null
@@ -108,25 +92,32 @@ jobs:
           @{bytes=$exe.Length;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILE INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
           Get-Content portable-dist/evidence.json
       - name: Prepare source-pinned Git fixture and GUI profile
+        if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/prepare-gui-fixture.ps1 -Evidence portable-dist
       - name: Capture real GUI build, launch, event log and filled native window
+        if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Prepare version manager mismatch, local origin and pinned target
+        if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/prepare-version-fixture.ps1 -Evidence portable-dist
       - name: Capture real version cards, confirmed Git update and GUI build
+        if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: |
           ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Prepare dirty checkout with staged, unstaged and untracked changes
+        if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/prepare-version-fixture.ps1 -Evidence portable-dist -Dirty
       - name: Capture separate worktree build and verify original files unchanged
+        if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Capture layout preview (static browser render)
+        if: steps.scope.outputs.regression == 'true'
         continue-on-error: true
         shell: pwsh
         run: |
@@ -137,7 +128,7 @@ jobs:
             if (Test-Path portable-dist/workspace-preview.png) { Write-Host 'Static workspace screenshot captured' }
           }
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.scope.outputs.regression == 'true'
         with:
           name: native-regression-evidence
           path: portable-dist/
