@@ -70,7 +70,14 @@ jobs:
           path: |
             ${{ runner.temp }}/studio/.dbm-vk
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
-          key: studio-compiled-v1-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+          key: studio-compiled-compact-v2-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+      - name: Provision and verify compact LLVM from empty directory
+        shell: pwsh
+        run: |
+          $env:DBM_DEPENDENCIES=(Join-Path (Resolve-Path portable-dist).Path 'dependencies')
+          New-Item -ItemType Directory -Force $env:DBM_DEPENDENCIES | Out-Null
+          ./tests/native/compact-clang.ps1
+          if (!(Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) { throw 'Compact DLL unavailable' }
       - name: Select benchmark parallelism
         shell: pwsh
         run: |
@@ -118,6 +125,10 @@ jobs:
             & $edge --headless=new --disable-gpu --no-first-run --hide-scrollbars --window-size=1440,1000 "--screenshot=$((Resolve-Path portable-dist).Path)\workspace-preview.png" $page.AbsoluteUri
             if (Test-Path portable-dist/workspace-preview.png) { Write-Host 'Static workspace screenshot captured' }
           }
+      - name: Remove downloaded compiler from evidence package
+        if: always()
+        shell: pwsh
+        run: Remove-Item portable-dist/dependencies -Recurse -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         if: always()
         with:
