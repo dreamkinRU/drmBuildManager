@@ -27,7 +27,32 @@ def set_time(path, stamp):
     os.utime(path, (path.stat().st_atime, stamp))
 
 
-def restore(root, pin):
+ACL_MANIFEST = TAURI / "target/dbm-permissions-v1.json"
+
+
+def permissions_digest(root, pin):
+    directory = root / TAURI / "permissions"
+    files = {}
+    if directory.is_symlink() or not directory.resolve().is_relative_to(root):
+        raise ValueError("Invalid permissions path")
+    for path in directory.rglob("*"):
+        if path.is_symlink() or not path.resolve().is_relative_to(directory):
+            raise ValueError("Unexpected permission path")
+        files[path.relative_to(directory).as_posix()] = (
+            None if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest())
+    return json.dumps({"pin": pin, "files": files}, sort_keys=True)
+
+
+def record_permissions(root, pin):
+    if git(root, "rev-parse", "HEAD").decode().strip() != pin:
+        raise ValueError("Studio pin changed during build")
+    git(root, "diff", "--quiet", "HEAD", "--", (TAURI / "permissions").as_posix())
+    data = permissions_digest(root, pin)
+    (root / ACL_MANIFEST).write_text(data, encoding="utf-8")
+    print(f"Recorded {len(json.loads(data)['files'])} permission entries with the native target")
+
+
+def restore(root, pin, paired=False):
     stamp = verify(root, pin)
     count = 0
     # Cargo also tracks include_str!("schema.sql") and Tauri configuration.
@@ -47,12 +72,18 @@ def restore(root, pin):
         if not folder.is_dir() or folder.is_symlink() or not folder.resolve().is_relative_to(root):
             continue
         members = list(folder.rglob("*"))
-        if any(p.is_symlink() or not p.resolve().is_relative_to(folder)
-               or (not p.is_dir() and p not in tracked) for p in members):
+        # Only the archive containing both target and Tauri-generated permissions
+        # can supply untracked command definitions. Never accept arbitrary extras.
+        manifest = root / ACL_MANIFEST
+        if paired and name == "permissions" and manifest.is_file():
+            if manifest.read_text(encoding="utf-8") != permissions_digest(root, pin):
+                raise ValueError("Tauri permissions differ from the cached target")
+        elif any(p.is_symlink() or not p.resolve().is_relative_to(folder)
+                 or (not p.is_dir() and p not in tracked) for p in members):
             continue
-        for directory in [folder, *(p for p in members if p.is_dir())]:
-            set_time(directory, stamp)
-            print(f"Restored tracked ACL directory {directory.name}")
+        for path in [*members, folder]:
+            set_time(path, stamp)
+        print(f"Restored ACL directory {name} with {len(members)} entries")
     print(f"Restored {count} tracked build input timestamps for {pin}")
 
 
@@ -78,14 +109,6 @@ def generated(root, pin, record):
                 files[key] = hashlib.file_digest(stream, "sha256").hexdigest()
     current = {"pin": pin, "files": files}
     manifest = root / MANIFEST
-    for output in (root / TAURI / "target/release/build").glob("drm-desktop-*/output"):
-        for line in output.read_text(encoding="utf-8").splitlines():
-            if line.startswith("cargo:rerun-if-changed="):
-                watched = root / TAURI / line.split("=", 1)[1]
-                if watched.resolve().is_relative_to(root):
-                    state = ("missing" if not watched.exists() else
-                             "newer" if watched.stat().st_mtime > output.stat().st_mtime else "unchanged")
-                    print(f"Tauri input {watched.name} {state}")
     if record:
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps(current, sort_keys=True), encoding="utf-8")
@@ -105,6 +128,8 @@ if __name__ == "__main__":
     root = Path(sys.argv[1]).resolve()
     pin = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8-sig"))["sourceSha"]
     if len(sys.argv) == 3:
-        restore(root, pin)
+        restore(root, pin, os.environ.get("PAIRED_PERMISSIONS") == "true")
+    elif sys.argv[3] == "permissions":
+        record_permissions(root, pin)
     else:
         generated(root, pin, {"record": True, "check": False}[sys.argv[3]])

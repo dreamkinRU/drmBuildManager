@@ -120,19 +120,22 @@ jobs:
           path: |
             ${{ runner.temp }}/studio/.dbm-vk
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
-          key: studio-compiled-compact-vulkan-v4-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
-      - name: Seed from the previous pinned target on the original runner image
-        if: steps.studio-target.outputs.cache-hit != 'true' && env.STUDIO_IMAGE == '20261213.340.1'
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/permissions
+          key: studio-compiled-compact-vulkan-v5-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+      - name: Seed from the exact previous target without generated permissions
+        if: steps.studio-target.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         id: seed
         with:
           path: |
             ${{ runner.temp }}/studio/.dbm-vk
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
-          key: studio-compiled-compact-vulkan-v3-${{ runner.os }}--${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+          key: studio-compiled-compact-vulkan-v4-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
       - name: Restore clean tracked inputs on an exact target hit
         if: steps.studio-target.outputs.cache-hit == 'true' || steps.seed.outputs.cache-hit == 'true'
         shell: pwsh
+        env:
+          PAIRED_PERMISSIONS: ${{ steps.studio-target.outputs.cache-hit }}
         run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json
       - name: Restore or provision and verify compact LLVM
         shell: pwsh
@@ -226,7 +229,7 @@ jobs:
             seed_hit=($env:SEED_HIT -eq 'true')
             input_checks=@($lines -match 'generated inputs|Generated inputs changed')
             timings=@($lines -match '^\[timing\]')
-            dirty=@($lines -match 'Tauri input|Dirty drm-|stale:|dirty for|fingerprint error' | Select-Object -First 30)
+            dirty=@($lines -match 'Dirty drm-|stale:|dirty for|fingerprint error' | Select-Object -First 30)
             compile_steps=@($lines -match '\bCompiling\s')
             nsis_hit=($env:NSIS_HIT -eq 'true')
             nsis_downloads=@($lines -match 'Downloading .*nsis').Count
@@ -256,6 +259,10 @@ jobs:
       - name: Verify five sequential production acceptance gates
         shell: pwsh
         run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE
+      - name: Bind generated Tauri permissions to the accepted target
+        if: steps.studio-target.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json permissions
       - name: Capture layout preview (static browser render)
         if: inputs.repeat == true
         continue-on-error: true
