@@ -132,6 +132,21 @@ jobs:
             portable-dist/compact-vulkan-win-x64.zip
             portable-dist/compact-vulkan-win-x64.zip.json
           key: ${{ steps.compact-cache.outputs.cache-primary-key }}
+      - name: Locate Tauri NSIS tools for the pinned CLI
+        id: nsis
+        shell: pwsh
+        run: |
+          $profile = Get-Content portable-dist/profiles/drmllmstudio/profile.json -Raw | ConvertFrom-Json
+          $cli = @($profile.steps | ForEach-Object { $_.args } | Where-Object { $_ -match '^--package=@tauri-apps/cli@[0-9]+\.[0-9]+\.[0-9]+$' })
+          if ($cli.Count -ne 1) { throw 'Expected one pinned Tauri CLI version' }
+          "version=$($cli[0].Split('@')[-1])" >> $env:GITHUB_OUTPUT
+          "path=$(Join-Path $env:LOCALAPPDATA 'tauri/NSIS')" >> $env:GITHUB_OUTPUT
+      - name: Cache NSIS compiler and Tauri plugin
+        id: nsis-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.nsis.outputs.path }}
+          key: studio-nsis-v1-${{ runner.os }}-${{ runner.arch }}-tauri-${{ steps.nsis.outputs.version }}
       - name: Select benchmark parallelism
         shell: pwsh
         run: |
@@ -150,6 +165,29 @@ jobs:
             $timer.Stop()
             @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
           }
+      - name: Record Studio compilation and NSIS download counts
+        shell: pwsh
+        env:
+          NSIS_ROOT: ${{ steps.nsis.outputs.path }}
+          NSIS_HIT: ${{ steps.nsis-cache.outputs.cache-hit }}
+        run: |
+          $tools = foreach ($name in 'makensis.exe','Plugins/x86-unicode/additional/nsis_tauri_utils.dll') {
+            $file = Join-Path $env:NSIS_ROOT $name
+            @{file=$name; sha256=(Get-FileHash -LiteralPath $file -ErrorAction Stop).Hash}
+          }
+          $log = Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          if (!$log) { throw 'Missing Studio build log' }
+          $lines = Get-Content -LiteralPath $log.FullName
+          $metrics = [ordered]@{
+            nsis_hit=($env:NSIS_HIT -eq 'true')
+            nsis_downloads=@($lines -match 'Downloading .*nsis').Count
+            cargo_downloaded=@($lines -match '\bDownloaded\s').Count
+            cargo_compiling=@($lines -match '\bCompiling\s').Count
+            gui_seconds=(Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json).seconds
+            tools=$tools
+          }
+          $metrics | ConvertTo-Json -Depth 4 | Tee-Object -FilePath portable-dist/studio-cache.json
+          "NSIS hit=$($metrics.nsis_hit), downloads=$($metrics.nsis_downloads), Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
       - name: Measure immediate repeat build through GUI
         if: inputs.repeat == true
         shell: pwsh
