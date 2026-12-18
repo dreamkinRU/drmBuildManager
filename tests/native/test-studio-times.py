@@ -17,6 +17,7 @@ class CacheTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.sql = self.write("crates/drm-storage/src/schema.sql", "SELECT 1")
         self.config = self.write("apps/desktop/src-tauri/tauri.conf.json", "{}")
+        self.acl = self.write(api["TAURI"] / "capabilities/default.json", "{}").parent
         self.git("init", "-q")
         self.git("add", ".")
         self.git("-c", "user.name=ci", "-c", "user.email=ci@example.invalid", "commit", "-qm", "test")
@@ -47,6 +48,15 @@ class CacheTests(unittest.TestCase):
         for path in self.sql, self.config:
             self.assertEqual(path.stat().st_mtime, self.stamp)
         self.assertEqual(extra.stat().st_mtime_ns, before)
+
+    def test_acl_directory_requires_tracked_children(self):
+        extra = self.write(self.acl / "local.json", "{}")
+        os.utime(self.acl, (self.stamp + 60,) * 2)
+        api["restore"](self.root, self.pin)
+        self.assertGreater(self.acl.stat().st_mtime, self.stamp)
+        extra.unlink()
+        api["restore"](self.root, self.pin)
+        self.assertEqual(self.acl.stat().st_mtime, self.stamp)
 
     def test_generated_inputs_must_match_as_a_set(self):
         self.write("apps/desktop/dist/index.html", "page")

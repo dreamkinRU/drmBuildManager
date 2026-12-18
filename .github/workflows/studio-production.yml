@@ -188,6 +188,9 @@ jobs:
           $guard=@{operation='process';cwd='.';executable='python';args=@($script,'.',(Resolve-Path $path).Path,$mode)}
           $profile.steps=@(foreach ($step in $profile.steps) {
             if ($step.executable -eq 'cargo' -and $step.args -contains 'test') { $guard }
+            if ($mode -eq 'check' -and $step.cwd -eq 'apps/desktop/src-tauri' -and $step.executable -eq 'cargo' -and ($step.args -contains 'test' -or $step.args -contains 'build')) {
+              $step.args += '--verbose'
+            }
             $step
           })
           [IO.File]::WriteAllText((Resolve-Path $path).Path,($profile | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
@@ -223,7 +226,7 @@ jobs:
             seed_hit=($env:SEED_HIT -eq 'true')
             input_checks=@($lines -match 'generated inputs|Generated inputs changed')
             timings=@($lines -match '^\[timing\]')
-            dirty=@($lines -match 'stale:|dirty for|fingerprint error' | Select-Object -First 30)
+            dirty=@($lines -match 'Tauri input|Dirty drm-|stale:|dirty for|fingerprint error' | Select-Object -First 30)
             compile_steps=@($lines -match '\bCompiling\s')
             nsis_hit=($env:NSIS_HIT -eq 'true')
             nsis_downloads=@($lines -match 'Downloading .*nsis').Count

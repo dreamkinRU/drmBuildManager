@@ -31,16 +31,28 @@ def restore(root, pin):
     stamp = verify(root, pin)
     count = 0
     # Cargo also tracks include_str!("schema.sql") and Tauri configuration.
-    for name in git(root, "ls-files", "-z", "--", "*.rs", "Cargo.toml", "*/Cargo.toml",
-                    "Cargo.lock", "*/Cargo.lock", "crates/", TAURI.as_posix() + "/",
-                    "apps/desktop/launch-trust/").split(b"\0"):
-        if not name:
-            continue
-        path = root / name.decode("utf-8")
+    tracked = {root / name.decode("utf-8") for name in
+               git(root, "ls-files", "-z", "--", "*.rs", "Cargo.toml", "*/Cargo.toml",
+                   "Cargo.lock", "*/Cargo.lock", "crates/", TAURI.as_posix() + "/",
+                   "apps/desktop/launch-trust/").split(b"\0") if name}
+    for path in tracked:
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
             continue
         set_time(path, stamp)
         count += 1
+    # Tauri monitors ACL directories as well as individual files. A checkout
+    # creates fresh directory entries even if every child is unchanged.
+    for name in ("capabilities", "permissions"):
+        folder = root / TAURI / name
+        if not folder.is_dir() or folder.is_symlink() or not folder.resolve().is_relative_to(root):
+            continue
+        members = list(folder.rglob("*"))
+        if any(p.is_symlink() or not p.resolve().is_relative_to(folder)
+               or (not p.is_dir() and p not in tracked) for p in members):
+            continue
+        for directory in [folder, *(p for p in members if p.is_dir())]:
+            set_time(directory, stamp)
+            print(f"Restored tracked ACL directory {directory.name}")
     print(f"Restored {count} tracked build input timestamps for {pin}")
 
 
@@ -66,6 +78,14 @@ def generated(root, pin, record):
                 files[key] = hashlib.file_digest(stream, "sha256").hexdigest()
     current = {"pin": pin, "files": files}
     manifest = root / MANIFEST
+    for output in (root / TAURI / "target/release/build").glob("drm-desktop-*/output"):
+        for line in output.read_text(encoding="utf-8").splitlines():
+            if line.startswith("cargo:rerun-if-changed="):
+                watched = root / TAURI / line.split("=", 1)[1]
+                if watched.resolve().is_relative_to(root):
+                    state = ("missing" if not watched.exists() else
+                             "newer" if watched.stat().st_mtime > output.stat().st_mtime else "unchanged")
+                    print(f"Tauri input {watched.name} {state}")
     if record:
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps(current, sort_keys=True), encoding="utf-8")
@@ -75,6 +95,9 @@ def generated(root, pin, record):
     else:
         for path in paths:
             set_time(path, stamp)
+        for folder in (root / TAURI / "icons", root / TAURI / "binaries"):
+            if not folder.is_symlink() and all(p in paths for p in folder.iterdir()):
+                set_time(folder, stamp)
         print(f"Verified {len(files)} generated inputs against cached SHA256 manifest")
 
 
