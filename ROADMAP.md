@@ -1,61 +1,74 @@
-# drmBuildManager — MVP Roadmap
+# drmBuildManager — дорожная карта MVP
 
-## Product goal
-A local Windows 10/11 x64 builder for drmLLMstudio first, then any project with a versioned profile. GitHub stores source and evidence; compilation runs on the user's PC.
+## Цель продукта
 
-## Release definition
-MVP is usable only when both workflows pass on a real Windows 10/11 machine:
-1. Portable: select project/ref → update source → build → validate output → launch → smoke test.
-2. Installer: same validated build → create NSIS installer → install into a clean test directory → launch → smoke test.
+Локальный сборщик для Windows 10/11 x64: сначала для drmLLMstudio, затем для любого проекта с версионированным профилем. GitHub хранит исходники и доказательства; компиляция выполняется на ПК пользователя.
 
-A successful CI job or an artifact existing is not product acceptance.
+## Определение релиза
 
-## Workstreams and gates
-### Gate 0 — Baseline and contracts
-- Freeze supported OS, architecture, toolchain discovery, project profile schema, output layout.
-- Record baseline repository HEAD and keep main unchanged until accepted.
-- Define cancellation, process-tree termination, log retention, and safe cleanup.
+MVP пригоден к использованию только когда оба сценария пройдены на реальной машине Windows 10/11:
 
-### Gate 1 — CLI engine (first executable value)
-- CLI commands: doctor, projects, plan, build, package, run, history.
-- Process runner streams stdout/stderr, records exit code/duration, supports cancellation and process-tree kill.
-- Each run has immutable run ID, source SHA, profile version, command, environment summary, log paths and artifact hashes.
-- Fail closed on missing tools, dirty/unknown source state where policy requires, invalid profile, or missing outputs.
+1. Portable: выбрать проект и ref → обновить источник → собрать → проверить результат → запустить → smoke-тест.
+2. Installer: та же проверенная сборка → создать NSIS-установщик → установить в чистый тестовый каталог → запустить → smoke-тест.
 
-### Gate 2 — drmLLMstudio adapter
-- Explicit commands for dependency checks, frontend/native build, portable staging, NSIS packaging, smoke checks.
-- No guessed paths or commands: derive from current drmLLMstudio build scripts and validate on Windows.
-- Separate CPU/Vulkan build profiles only if the source project exposes supported, tested variants.
-- Never download model weights as part of application build.
+Успешное задание CI или существующий артефакт не являются приёмкой продукта.
 
-### Gate 3 — Portable and installer workflows
-- Portable output is self-contained to the degree supported by drmLLMstudio; verify runtime dependencies.
-- NSIS output is installed into a clean path and uninstalled without touching user models/configuration.
-- Build and install directories are configurable; no silent overwrite.
+## Потоки работ и контрольные точки
 
-### Gate 4 — Desktop shell
-- UI is a thin client of the CLI/engine, not a second build implementation.
-- Project selector, ref/SHA preview, mode selector, Build button, live log, cancellation, artifact links, history.
-- No hidden execution: show exact plan before running.
-- UI remains optional until CLI contracts stabilize.
+### Контрольная точка 0 — базовая линия и контракты
 
-### Gate 5 — Reliability and first release
-- Windows 10 clean-machine acceptance; Windows 11 regression.
-- Cold and warm builds; clean-build fallback; cache disabled by default until invalidation tests pass.
-- Failure injection: missing tool, network interruption, compile failure, disk-space error, cancel, stale source SHA.
-- Signed/unsigned status stated honestly; checksums and manifest generated.
-- Publish Draft PR and release candidate. Main is not changed without explicit acceptance.
+- Зафиксировать поддерживаемые ОС, архитектуру, обнаружение набора инструментов, схему профиля и структуру результатов.
+- Записать базовый HEAD репозитория и не менять `main` до приёмки.
+- Определить отмену, завершение дерева процессов, хранение журналов и безопасную очистку.
 
-## Parallel ownership (three workers)
-- WORKER-01: engine/process execution and run evidence.
-- WORKER-02: drmLLMstudio profile/adapter and build command verification.
-- WORKER-03: portable/NSIS packaging, install/uninstall and smoke-test harness.
-- MASTER: architecture/contracts, conflict control, integration, CI, Windows product acceptance and release decision.
+### Контрольная точка 1 — CLI-движок
 
-Each assignment is <=20 minutes, one owner, exact file allowlist, base SHA, expected deliverable, tests, and REPORT. Split larger work into sequential short claims. No worker is asked to implement overlapping files.
+- CLI-команды: `doctor`, `projects`, `plan`, `build`, `package`, `run`, `history`.
+- Модуль запуска процессов потоково передаёт stdout/stderr, записывает код выхода и длительность, поддерживает отмену и завершение дерева процессов.
+- Каждый запуск имеет неизменяемый run ID, SHA источника, версию профиля, команду, сводку окружения, пути журналов и хеши артефактов.
+- При отсутствии инструментов, неизвестном или изменённом состоянии источника, неправильном профиле либо отсутствующих результатах выполнение должно завершаться ошибкой.
 
-## Definition of done per task
-A commit exists on the assigned branch; REPORT includes base/head SHA, changed paths, commands, actual results, logs/artifact references, known gaps, and ownership confirmation. No claim based on intention or static inspection alone.
+### Контрольная точка 2 — адаптер drmLLMstudio
 
-## Current status
-Bootstrap only. README defines product intent. No engine, adapter, installer, executable or Windows acceptance is claimed yet.
+- Явные команды проверки зависимостей, сборки интерфейса и нативной части, подготовки Portable, NSIS-упаковки и smoke-проверок.
+- Не угадывать пути и команды: выводить их из текущих скриптов сборки drmLLMstudio и проверять на Windows.
+- Разделять CPU/Vulkan-профили только если исходный проект предоставляет поддерживаемые проверенные варианты.
+- Не скачивать веса моделей как часть сборки приложения.
+
+### Контрольная точка 3 — Portable и Installer
+
+- Portable-результат должен быть самодостаточным в степени, поддерживаемой drmLLMstudio; проверять зависимости среды выполнения.
+- NSIS устанавливается в чистый путь, а удаление не должно затрагивать модели и конфигурацию пользователя.
+- Каталоги сборки и установки настраиваются; молчаливая перезапись запрещена.
+
+### Контрольная точка 4 — Desktop-оболочка
+
+- UI — тонкий клиент CLI и движка, а не вторая реализация сборки.
+- Выбор проекта, просмотр ref/SHA, выбор режима, кнопка сборки, живой журнал, отмена, ссылки на артефакты и история.
+- Никакого скрытого выполнения: перед запуском показывать точный план.
+- UI остаётся необязательным, пока CLI-контракты не стабилизированы.
+
+### Контрольная точка 5 — надёжность и первый релиз
+
+- Приёмка на чистой Windows 10 и регрессия на Windows 11.
+- Холодная и тёплая сборки; запасной вариант чистой сборки; кэш отключён, пока не проверены ключи и инвалидация.
+- Внедрение ошибок: отсутствующий инструмент, обрыв сети, ошибка компиляции, нехватка диска, отмена и устаревший SHA.
+- Честно указывать, подписана поставка или нет; создавать контрольные суммы и манифест.
+- Публиковать Draft PR и кандидата релиза. `main` не меняется без явного подтверждения.
+
+## Параллельное владение
+
+- WORKER-01: движок и выполнение процессов, доказательства запусков.
+- WORKER-02: профиль и адаптер drmLLMstudio, проверка команд сборки.
+- WORKER-03: Portable/NSIS-упаковка, установка, удаление и smoke-тесты.
+- MASTER: архитектура и контракты, контроль конфликтов, интеграция, CI, приёмка продукта на Windows и решение о релизе.
+
+Каждое назначение занимает не более 20 минут, имеет одного владельца, точный список разрешённых файлов, базовый SHA, ожидаемый результат, тесты и REPORT. Более крупные задачи разбиваются на последовательные короткие заявки. Работы владельцев не должны пересекаться.
+
+## Критерии завершения задачи
+
+Существует коммит в назначенной ветке; REPORT включает base/head SHA, изменённые пути, команды, фактические результаты, журналы и ссылки на артефакты, известные пробелы и подтверждение владения. Нельзя основывать заявление только на намерении или статическом просмотре.
+
+## Текущий статус
+
+Разделы выше описывают целевую дорожную карту, а не завершённые работы. Для HEAD кода `3e0a735cb91d25f2643d65044bd27a02b69092bb` [прогон Windows fast 50362278361](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50362278361) завершился успешно. Чистая Windows 10, регрессия Windows 11, полный производственный прогон и изолированная приёмка NSIS ещё не подтверждены. Подробности — в [блокерах релиза](docs/RELEASE_BLOCKERS.md).

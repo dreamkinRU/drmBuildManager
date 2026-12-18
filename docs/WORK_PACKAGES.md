@@ -1,49 +1,60 @@
-# Work Packages — live execution register
+# Рабочие пакеты — регистр выполнения
 
-## Authority and current integration point
-MASTER owns integration and acceptance. Current integration branch: `feat/mvp-foundation-20261215`.
-Initial PR #1 HEAD before worker integration: `96bb534e8f4beaa93db31274b8a3ba9d2a86e9d0`.
-Current PR #1 HEAD: `1ed2468a9f3e62beaf8e40a5960aa52bcac13cf2` (after profile recipe commit).
-Main remains unchanged. PR #1 remains Draft/open.
+> **Исторический регистр.** Статусы ниже относятся к моменту соответствующих записей, а не к текущей ветке. Для HEAD кода `3e0a735cb91d25f2643d65044bd27a02b69092bb` актуальный [прогон Windows fast 50362278361](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50362278361) завершился успешно. Перед слиянием регистр нужно синхронизировать с фактической историей PR #1.
 
-## Completed worker packages — integrated into PR #1
-| Package | Owner | Source PR/commit | Integrated paths | Status |
+## Полномочия и точка интеграции
+
+MASTER владеет интеграцией и приёмкой. Интеграционная ветка: `feat/mvp-foundation-20261215`.
+
+Начальный HEAD PR #1 до интеграции worker: `96bb534e8f4beaa93db31274b8a3ba9d2a86e9d0`.
+
+HEAD PR #1 на момент исторической записи: `1ed2468a9f3e62beaf8e40a5960aa52bcac13cf2` после коммита рецепта профиля.
+
+`main` не изменялся. PR #1 остаётся Draft/open.
+
+## Завершённые пакеты worker, интегрированные в PR #1
+
+| Пакет | Владелец | Исходный PR или коммит | Интегрированные пути | Статус на момент записи |
 |---|---|---|---|---|
-| DBM-004 CLI/toolchain contract | WORKER-01 | commit `8337b981cf3d6f0735cda369fae90126db42c1b3` | `docs/ENGINE_CONTRACT.md`, `docs/TOOLCHAIN_DISCOVERY.md` | Integrated; runtime tests NOT RUN |
-| DBM-002 drmLLMstudio profile | WORKER-02 | PR #7, commit `917a10379fd8b50e554f6b14fe5208f4eeeb6c18` | `profiles/drmllmstudio/README.md`, `profile.schema.json`, `profile.json` | Integrated; source commands verified; execution NOT RUN |
-| DBM-003 NSIS harness | WORKER-03 | PR #6, commit `a0d78ee0fd7e0f677d23e3df913058e9a76d7e34` | `tests/packaging/README.md`, `nsis_acceptance.ps1` | Integrated; PowerShell/Windows execution NOT RUN |
+| DBM-004, контракт CLI и набора инструментов | WORKER-01 | Коммит `8337b981cf3d6f0735cda369fae90126db42c1b3` | `docs/ENGINE_CONTRACT.md`, `docs/TOOLCHAIN_DISCOVERY.md` | Интегрировано; тесты среды выполнения `NOT RUN` |
+| DBM-002, профиль drmLLMstudio | WORKER-02 | PR #7, коммит `917a10379fd8b50e554f6b14fe5208f4eeeb6c18` | `profiles/drmllmstudio/README.md`, `profile.schema.json`, `profile.json` | Интегрировано; команды проверены по источнику; выполнение `NOT RUN` |
+| DBM-003, набор проверки NSIS | WORKER-03 | PR #6, коммит `a0d78ee0fd7e0f677d23e3df913058e9a76d7e34` | `tests/packaging/README.md`, `nsis_acceptance.ps1` | Интегрировано; выполнение PowerShell/Windows `NOT RUN` |
 
-Worker PRs #6 and #7 remain Draft/open as source-of-work records. Their commits are parents of the integration commit; no worker branch was force-pushed. Static profile JSON parsing PASS; JSON Schema validation NOT RUN. The profile recipe is tied to drmLLMstudio source SHA `54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1`.
+Запросы на слияние воркеров #6 и #7 на момент записи оставались Draft/open как записи исходной работы. Их коммиты являются родителями интеграционного коммита; ветки worker не перезаписывались force-push. Статический разбор JSON профиля дал `PASS`; проверка JSON Schema была `NOT RUN`. Рецепт профиля тогда был связан с SHA источника drmLLMstudio `54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1`.
 
-## Current execution — MASTER DBM-005A/005B/005C
-- Implemented `src/drmbuildmanager` read-only .NET 10 CLI commands: `doctor --json`, `projects --json`, and `plan --project drmllmstudio --ref <sha> --mode installer|portable --json`.
-- Profile parsing is fail-closed for unknown keys, unsupported operations, invalid execution states, and stale source SHA. Portable plans are BLOCKED because no portable output is defined.
-- Added Windows CI workflow `.github/workflows/cli-ci.yml` and five PowerShell contract scenarios in `tests/cli/contract-tests.ps1`.
-- CLI CI run #49478541708 on exact SHA `1d52adb390abf26e0769dc09688cb5a87d4b9e4a`: SUCCESS; .NET 10 build 0 warnings/0 errors; all five CLI contract scenarios PASS. This is GitHub Windows Server 2025 runner evidence, not Windows 10 product acceptance.
-- NSIS harness hardened: PowerShell 7, argument-array process invocation, bounded process-tree termination confirmation, retained logs, JSON NOT RUN/PASS/FAIL, user-data snapshot, no host execution by default.
-- Added dry-run/hash-rejection tests and supported-subset schema contract checks. Earlier CI runs exposed a PowerShell parser issue; corrected in commit `9c1d752`. Full current-head CI remains IN PROGRESS; do not claim these new packaging/profile tests PASS until logs are read.
-- No local .NET/PowerShell execution was performed in this environment.
+## Выполнение MASTER DBM-005A/005B/005C на момент записи
 
-## Current ownership
-- MASTER: review and harden the NSIS harness; implement CLI engine; own CI and product acceptance.
-- WORKER-01: available for the next bounded follow-up after the CLI contract is approved.
-- WORKER-02: available for profile instance/schema validation and Windows build evidence.
-- WORKER-03: available for NSIS harness fixes and Windows isolated-install evidence.
+- Реализованы команды только для чтения .NET 10 CLI в `src/drmbuildmanager`: `doctor --json`, `projects --json` и `plan --project drmllmstudio --ref <sha> --mode installer|portable --json`.
+- Разбор профиля закрывал неизвестные ключи, неподдерживаемые операции, неправильные состояния выполнения и устаревший SHA источника. Portable-планы были `BLOCKED`, потому что portable-результат не определён.
+- Добавлены Windows CI workflow `.github/workflows/cli-ci.yml` и пять PowerShell-контрактных сценариев в `tests/cli/contract-tests.ps1`.
+- Прогон CLI CI #49478541708 на точном SHA `1d52adb390abf26e0769dc09688cb5a87d4b9e4a` завершился `SUCCESS`: сборка .NET 10 без предупреждений и ошибок, все пять контрактных сценариев получили `PASS`. Это доказательство исполнителя GitHub Windows Server 2025, а не приёмки продукта на Windows 10.
+- Набор проверки NSIS усилен: PowerShell 7, вызов процесса массивом аргументов, ограниченное подтверждение завершения дерева процессов, сохранённые журналы, JSON `NOT RUN/PASS/FAIL`, снимок пользовательских данных и запрет выполнения на хосте по умолчанию.
+- Добавлены пробные тесты без установки, тесты отклонения хеша и проверки поддерживаемого подмножества контракта схемы. Ранние прогоны CI выявили ошибку парсера PowerShell, исправленную в коммите `9c1d752`. Полный CI тогдашнего HEAD оставался `IN PROGRESS`; `PASS` новых тестов упаковки и профиля запрещалось заявлять до чтения журналов.
+- В этом окружении локальное выполнение .NET и PowerShell не выполнялось.
 
-## Next execution gates
-1. **DBM-005A — runtime approval and doctor/projects/plan CLI**: create .NET LTS CLI skeleton, parse profile schema/instance, tool discovery, stable JSON output. Do not execute project build steps.
-2. **DBM-005B — safe process supervisor**: argument-array execution, concurrent stdout/stderr, timeout and Windows Job Object process-tree cancellation; fail closed if ownership cannot be established.
-3. **DBM-005C — Git source manager**: clean-worktree checks, immutable SHA resolution, fetch/checkout, no force and no destructive cleanup.
-4. **DBM-005D — build orchestration**: only VERIFIED profile steps; immutable plan and run manifest; retain logs and artifact hashes.
-5. **DBM-005E — portable packaging**: blocked until portable layout/runtime completeness is source-verified and accepted on Windows.
-6. **DBM-005F — NSIS package/install acceptance**: create installer only from verified build; isolated disposable Windows VM; prove uninstall and user-data preservation.
-7. **DBM-005G — release gate**: Windows 10 and 11 evidence, no false PASS, Draft PR until explicit acceptance.
+## Владение на момент записи
 
-## Non-negotiable status rules
-- Source VERIFIED does not mean command EXECUTED.
-- CI success does not prove a local Windows installation.
-- Build success does not prove portable or installer success.
-- Portable packaging is currently NOT VERIFIED.
-- Vulkan desktop/GPU acceptance is NOT VERIFIED.
-- No cache until clean/warm invalidation tests pass.
-- No main changes, merge, or Draft conversion without explicit user approval.
+- MASTER: проверка и усиление набор проверки NSIS, реализация CLI-движка, владение CI и приёмкой продукта.
+- WORKER-01: следующий ограниченный этап после одобрения контракта CLI.
+- WORKER-02: проверка экземпляра и схемы профиля, доказательства сборки Windows.
+- WORKER-03: исправления набор проверки NSIS и доказательства изолированной установки Windows.
+
+## Следующие контрольные точки выполнения
+
+1. **DBM-005A — одобрение среды выполнения и CLI `doctor/projects/plan`:** создать скелет .NET LTS CLI, разбирать схему и экземпляр профиля, обнаруживать инструменты и выводить стабильный JSON. Шаги сборки проекта не выполнять.
+2. **DBM-005B — безопасный supervisor процессов:** массив аргументов, одновременные stdout/stderr, timeout и отмена дерева процессов Windows Job Object; при невозможности установить владение закрывать выполнение.
+3. **DBM-005C — менеджер источника Git:** проверки чистой рабочей копии, разрешение неизменяемого SHA, fetch/checkout без force и деструктивной очистки.
+4. **DBM-005D — оркестрация сборки:** только `VERIFIED` шаги профиля; неизменяемые план и манифест запуска; сохранение журналов и хешей артефактов.
+5. **DBM-005E — упаковка Portable:** блокируется, пока структура и полнота runtime не проверены по источнику и не приняты на Windows.
+6. **DBM-005F — приёмка пакета и установки NSIS:** создавать установщик только из проверенной сборки; использовать изолированную одноразовую Windows VM; доказать удаление и сохранность пользовательских данных.
+7. **DBM-005G — контрольная точка релиза:** доказательства Windows 10 и 11, без ложного `PASS`, Draft PR до явного подтверждения.
+
+## Необсуждаемые правила статусов
+
+- `VERIFIED` для источника не означает `EXECUTED` для команды.
+- Успех CI не доказывает локальную установку Windows.
+- Успех сборки не доказывает успех Portable или Installer.
+- На момент исторической записи упаковка Portable была `NOT VERIFIED`.
+- Приёмка Vulkan desktop/GPU — `NOT VERIFIED`.
+- Кэш запрещён, пока не пройдены тесты инвалидации для чистой и тёплой сборки.
+- Без явного одобрения пользователя запрещены изменения `main`, слияние и перевод PR из Draft.

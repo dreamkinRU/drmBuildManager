@@ -1,31 +1,37 @@
-# MASTER / WORKER Protocol
+# Протокол MASTER / WORKER
 
-## Authority
-MASTER owns scope, base SHA, file ownership, integration, CI and product acceptance. WORKER executes only its assigned package. A worker cannot expand scope, merge, alter main, change another worker's paths, or claim unrun tests.
+## Полномочия
 
-## Assignment envelope
-Every task states:
-- issue ID and worker ID;
-- repository and branch;
-- immutable base SHA;
-- exact allowed paths;
-- forbidden paths and dependency boundaries;
-- one expected outcome deliverable;
-- required local tests and evidence;
-- deadline/size limit (one task <=20 minutes);
-- REPORT format.
+MASTER владеет областью работ, базовым SHA, владением файлами, интеграцией, CI и приёмкой продукта. WORKER выполняет только назначенный пакет. Worker не может расширять область работ, выполнять слияние, менять `main`, изменять пути другого worker или заявлять о непроведённых тестах.
 
-## Claim
-Worker posts CLAIM before editing: task ID, worker ID, branch, observed HEAD, intended paths, estimated duration. MASTER checks active claims and path intersection.
+## Параметры назначения
 
-## Execution
-- Use a separate branch per worker, created from the declared base.
-- Commit only allowlisted paths.
-- Do not rebase/force-push; publish with expected SHA / fast-forward CAS.
-- If base moved, stop and report stale-base; do not silently adapt.
-- Keep generated binaries and model files out of Git unless explicitly requested.
+Каждая задача указывает:
 
-## REPORT (required)
+- ID issue и ID worker;
+- репозиторий и ветку;
+- неизменяемый базовый SHA;
+- точный список разрешённых путей;
+- запрещённые пути и границы зависимостей;
+- один ожидаемый результат;
+- требуемые локальные тесты и доказательства;
+- срок и ограничение размера: одна задача не более 20 минут;
+- формат REPORT.
+
+## Заявка на выполнение
+
+Перед редактированием worker публикует заявку: ID задачи, ID worker, ветку, наблюдаемый HEAD, предполагаемые пути и оценочную длительность. MASTER проверяет активные заявки и пересечение путей.
+
+## Выполнение
+
+- Использовать отдельную ветку для каждого worker, созданную от объявленной базы.
+- Коммитить только разрешённые пути.
+- Не выполнять rebase или force-push; публиковать с ожидаемым SHA и проверкой fast-forward.
+- Если база сдвинулась, остановиться и сообщить об устаревшей базе, не адаптируясь молча.
+- Держать сгенерированные исполняемые файлы и модели вне Git, если это явно не запрошено.
+
+## Обязательный REPORT
+
 ```json
 {
   "task_id": "DBM-...",
@@ -41,7 +47,8 @@ Worker posts CLAIM before editing: task ID, worker ID, branch, observed HEAD, in
 }
 ```
 
-A REPORT must distinguish NOT RUN, PASS, FAIL and BLOCKED. Evidence must be linkable and tied to head_sha.
+REPORT должен различать `NOT RUN`, `PASS`, `FAIL` и `BLOCKED`. Доказательства должны быть доступны по ссылке и связаны с `head_sha`.
 
-## Integration
-MASTER fetches current PR/branch head, verifies ancestry and changed paths, checks ownership and compares blobs, then integrates only with expected_sha and force=false. Package CI runs after integration. Conflicts or unexpected files reject the package; no partial integration. Failed packages are localized and reassigned as a new task.
+## Интеграция
+
+MASTER получает текущий HEAD PR или ветки, проверяет родословную и изменённые пути, контролирует владение и сравнивает blobs. Интеграция разрешена только с `expected_sha` и `force=false`. После неё запускается CI пакета. Конфликты или неожиданные файлы отклоняют пакет; частичная интеграция запрещена. Ошибочный пакет локализуется и назначается заново как новая задача.

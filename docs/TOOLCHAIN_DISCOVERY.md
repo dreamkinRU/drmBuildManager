@@ -1,37 +1,45 @@
-# Windows toolchain discovery — DBM-004
+# Обнаружение набора инструментов Windows — DBM-004
 
-Status: proposed; actual target-machine availability NOT RUN. Project-specific requirements belong to WORKER-02 issue #2; do not infer drmLLMstudio build commands.
+Статус: предложение; фактическая доступность на целевой машине — `NOT RUN`. Требования конкретного проекта относятся к WORKER-02 issue #2; команды сборки drmLLMstudio нельзя выводить предположением.
 
-## Runtime decision
-| Runtime | Advantages | Costs |
+## Выбор среды выполнения (историческое решение)
+
+| Среда | Преимущества | Издержки |
 |---|---|---|
-| .NET (supported LTS) | Typed JSON/CLI, ProcessStartInfo.ArgumentList, async streams, Windows Job Object via narrow P/Invoke, self-contained win-x64 deployment | SDK needed to build; self-contained distribution larger; verify Windows 10 edition/build support |
-| Rust | Native executable, explicit ownership, existing Rust familiarity, Windows APIs via windows crate | Cargo/MSVC setup and compile cost; more process/async/Win32 glue; architecture currently prefers .NET or PS7 |
-| PowerShell 7 | Fast scripting, easy Windows diagnostics, good prototype | Requires pwsh installation, native argument/version differences, robust job/process lifecycle needs .NET interop, weaker distribution story |
+| .NET (поддерживаемый LTS) | Типизированные JSON/CLI, `ProcessStartInfo.ArgumentList`, асинхронные потоки, Windows Job Object через узкий P/Invoke, автономное развёртывание win-x64 | Для сборки нужен SDK; автономный дистрибутив больше; требуется проверить поддержку выпуска и сборки Windows 10 |
+| Rust | Нативный исполняемый файл, явное владение, существующий опыт Rust, Windows API через `windows` crate | Настройка Cargo/MSVC и стоимость компиляции; больше кода для процессов, асинхронности и Win32; первоначальная архитектура предпочитала .NET или PS7 |
+| PowerShell 7 | Быстрая разработка скриптов, удобная диагностика Windows, хороший прототип | Требует установки `pwsh`; различаются аргументы и версии; надёжный жизненный цикл задач и процессов требует .NET interop; сложнее распространение |
 
-Recommend .NET LTS self-contained win-x64 CLI, conditional on actual SDK and target Windows compatibility verified by MASTER. Do not pin an unverified SDK version. PS7 remains useful for reviewed acceptance scripts. Rust is a fallback only after architecture decision is amended. No engine implementation authorized here.
+Первоначальная рекомендация — автономный .NET LTS CLI для win-x64 при условии проверки MASTER фактического SDK и совместимости целевой Windows. Нельзя закреплять непроверенную версию SDK. PS7 остаётся полезным для проверенных скриптов приёмки. Rust был запасным вариантом только после изменения архитектурного решения.
 
-## Discovery order
-For each required tool: explicit approved absolute path in profile/local configuration; trusted platform installation metadata; PATH search in order. Never search current project directory implicitly or execute arbitrary downloaded tools. Resolve canonical executable, record source of discovery, reject ambiguous/untrusted paths or require explicit selection. Probe with fixed argument array, bounded timeout, captured output and exit status; parse version against profile constraint. Missing, timeout, malformed output, incompatible version, or ambiguous resolution blocks dependent stages. Optional tool absence is NOT RUN for its dependent optional feature. No auto-install.
+Текущий нативный кандидат PR #1 использует Rust/Tauri. Это изменение решения должно быть отражено в одобренной архитектуре перед слиянием.
 
-| Tool | Candidate probe (not executed) | Discovery notes |
+## Порядок обнаружения
+
+Для каждого требуемого инструмента использовать в порядке приоритета: явный одобренный абсолютный путь в профиле или локальной конфигурации; доверенные платформенные метаданные установки; затем поиск в `PATH`. Нельзя неявно искать в текущем каталоге проекта или выполнять произвольные скачанные инструменты. Нужно разрешать канонический executable, записывать источник обнаружения и отклонять неоднозначные или недоверенные пути либо требовать явный выбор.
+
+Проверка выполняется фиксированным массивом аргументов с ограниченным timeout, захваченным выводом и кодом выхода. Версия разбирается относительно ограничения профиля. Отсутствие инструмента, timeout, повреждённый вывод, несовместимая версия или неоднозначное разрешение блокируют зависимые этапы. Отсутствие необязательного инструмента означает `NOT RUN` для зависимой необязательной функции. Автоматическая установка не выполняется.
+
+| Инструмент | Кандидат проверки (не выполнялась) | Заметки по обнаружению |
 |---|---|---|
-| Git | git --version | approved path/PATH; record executable |
-| .NET SDK | dotnet --list-sdks; dotnet --info | distinguish SDK from runtime; architecture and supported target OS |
-| PowerShell 7 | pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' | fixed reviewed probe only, not interpolated project input |
-| Rust | rustc --version --verbose; cargo --version | rustup toolchain if present; verify effective toolchain in project cwd |
-| Node | node --version | verify architecture and profile version |
-| Package manager | npm --version / pnpm --version / yarn --version | only profile-selected manager; Windows script shims require reviewed interpreter invocation, not arbitrary cmd strings |
-| MSVC | vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | locate VS installer metadata; verify actual compiler/linker and SDK in approved developer environment; do not assume PATH |
-| CMake | cmake --version | only if profile requires |
-| Ninja | ninja --version | only if profile requires |
-| NSIS | makensis /VERSION | approved install path or PATH; verify actual packaging requirement |
-| Vulkan SDK | profile-specific approved probe | optional unless verified build profile requires; SDK presence does not prove GPU inference |
+| Git | `git --version` | Одобренный путь или `PATH`; записать executable |
+| .NET SDK | `dotnet --list-sdks`; `dotnet --info` | Различать SDK и runtime; проверить архитектуру и поддерживаемую целевую ОС |
+| PowerShell 7 | `pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'` | Только фиксированная проверенная команда без подстановки проектного ввода |
+| Rust | `rustc --version --verbose`; `cargo --version` | Набор инструментов rustup при наличии; проверить эффективный toolchain в каталоге проекта |
+| Node | `node --version` | Проверить архитектуру и версию профиля |
+| Пакетный менеджер | `npm --version` / `pnpm --version` / `yarn --version` | Только выбранный профилем менеджер; Windows script shims требуют проверенный вызов интерпретатора, а не произвольные cmd-строки |
+| MSVC | `vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json` | Найти метаданные установщика VS; проверить фактические compiler/linker и SDK в одобренной среде разработчика; не предполагать `PATH` |
+| CMake | `cmake --version` | Только если требуется профилем |
+| Ninja | `ninja --version` | Только если требуется профилем |
+| NSIS | `makensis /VERSION` | Одобренный путь установки или `PATH`; проверить фактическую потребность упаковки |
+| Vulkan SDK | Одобренная проверка для профиля | Необязателен, если проверенный профиль сборки его не требует; наличие SDK не доказывает вывод на GPU |
 
-MSVC environment initialization must use a reviewed fixed bootstrap and capture only required environment keys; no untrusted shell concatenation. If secure argument passing for a required shim is not implemented, BLOCKED rather than fallback to shell interpolation.
+Инициализация окружения MSVC должна использовать проверенный фиксированный bootstrap и захватывать только необходимые ключи окружения; недоверенная shell-конкатенация запрещена. Если безопасная передача аргументов для требуемого shim не реализована, результат — `BLOCKED`, а не переход на shell-интерполяцию.
 
-## Doctor output
-Record Windows edition/build, architecture, CPU/RAM, free space on source/output volumes, GPU inventory when available, tool id/path/version/constraint/discovery source/probe exit code/duration/status/remediation. Never record credentials or full environment. Validate configured roots, writable run directory, available disk, Git repository identity, profile hash and version constraints. Do not claim disk requirement if profile does not provide it; block staging when required capacity is unknown.
+## Вывод команды `doctor`
 
-## Acceptance (NOT RUN)
-On Windows 10 and 11: missing tool; two PATH versions; explicit override; wrong architecture; incompatible version; timeout; spaces/Unicode in paths; missing MSVC workload/SDK; missing NSIS; non-admin account; untrusted executable in cwd; tool version changes after plan. Verify deterministic selection and actionable diagnostics. All probes above are specifications, not measured evidence. MASTER must combine with verified profile #2 and actual doctor results before runtime approval.
+Записывать выпуск и сборку Windows, архитектуру, CPU/RAM, свободное место на томах источника и результатов, перечень GPU при доступности, а для каждого инструмента — id, путь, версию, ограничение, источник обнаружения, код и длительность проверки, статус и способ устранения. Учётные данные и полное окружение записывать нельзя. Проверять настроенные корни, доступный для записи каталог запуска, свободное место, идентичность Git-репозитория, хеш профиля и ограничения версий. Не заявлять дисковые требования, если профиль их не предоставляет; блокировать подготовку, когда необходимый объём неизвестен.
+
+## Приёмка (NOT RUN)
+
+На Windows 10 и 11 проверить: отсутствующий инструмент; две версии в `PATH`; явное переопределение; неправильную архитектуру; несовместимую версию; тайм-аут; пробелы и Unicode в путях; отсутствующие компоненты MSVC/SDK; отсутствующий NSIS; неадминистративную учётную запись; недоверенный исполняемый файл в текущем каталоге; изменение версии инструмента после планирования. Требуются детерминированный выбор и понятная диагностика. Все проверки выше — спецификации, а не измеренные доказательства. MASTER должен объединить проверенный профиль #2 и фактические результаты `doctor` перед одобрением среды выполнения.

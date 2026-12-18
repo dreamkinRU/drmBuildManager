@@ -1,43 +1,47 @@
 # drmBuildManager
 
-Universal local Windows application builder. It builds, packages, and launches projects on the user's own machine instead of requiring GitHub-hosted runners for every iteration.
+Универсальный локальный сборщик приложений для Windows. Он собирает, пакует и запускает проекты на компьютере пользователя, вместо того чтобы требовать удалённые runners GitHub для каждой итерации.
 
-## Product outcome
+## Результат продукта
 
-From one desktop entry point, a user can choose a project and perform either workflow:
+Из одной desktop-точки входа пользователь выбирает проект и выполняет один из двух сценариев:
 
-- **Portable — Update → Build → Run:** update the selected source ref, build locally, validate the result, and launch the application without an installer.
-- **Installer — Update → Build → NSIS:** run the same validated build pipeline and produce a distributable NSIS installer.
+- **Portable — Update → Build → Run:** обновить выбранную ревизию источника, локально собрать проект, проверить результат и запустить приложение без установщика.
+- **Installer — Update → Build → NSIS:** выполнить тот же проверенный конвейер сборки и создать распространяемый NSIS-установщик.
 
-The first integration target is **drmLLMstudio**. The builder remains project-agnostic: project-specific commands and checks live in versioned adapters/profiles.
+Первая интеграционная цель — **drmLLMstudio**. Сборщик остаётся независимым от проекта: команды и проверки конкретного проекта хранятся в версионированных адаптерах и профилях.
 
-## Product principles
+## Принципы продукта
 
-- Local-first; compilation runs on the user's Windows PC.
-- No false green: build, package, launch, smoke test, and product acceptance are separate states.
-- Reproducible: record repository, ref, commit SHA, toolchain versions, command, exit code, logs, artifact hashes, and duration.
-- Safe: show the project/profile and actions before execution; never silently overwrite user data or delete diagnostic output.
-- Recoverable: retain failed logs and workspaces; cleanup is explicit and scoped.
-- Efficient: incremental build/cache is opt-in until cache keys and invalidation are verified; always provide clean build.
-- Collaborative: MASTER owns integration and acceptance; three WORKER lanes receive bounded, non-overlapping tasks with base SHA and machine-readable REPORT.
-- Product First: no endless platform self-development. Every task must remove a verified blocker or advance the first usable release.
+- Local-first: компиляция выполняется на ПК пользователя с Windows.
+- Нет ложного зелёного статуса: сборка, упаковка, запуск, smoke-тест и приёмка продукта — разные состояния.
+- Воспроизводимость: записывать репозиторий, ref, SHA коммита, версии набора инструментов, команду, код выхода, журналы, хеши артефактов и длительность.
+- Безопасность: показывать проект, профиль и действия перед выполнением; никогда молча не перезаписывать данные пользователя и не удалять диагностические данные.
+- Восстановимость: сохранять журналы и рабочие каталоги после ошибок; очистка явная и ограниченная.
+- Эффективность: инкрементальная сборка и кэш выбираются явно, пока не проверены ключи и инвалидация кэша; всегда предоставлять чистую сборку.
+- Совместная работа: MASTER отвечает за интеграцию и приёмку; три WORKER-потока получают ограниченные непересекающиеся задачи с базовым SHA и машиночитаемым REPORT.
+- Product First: не заниматься бесконечной разработкой самой платформы. Каждая задача должна устранять проверенный блокер или приближать первый рабочий релиз.
 
-## Initial supported platform and scope
+## Поддерживаемая платформа и начальная область
 
 - Windows 10/11 x64.
-- CLI build engine first; desktop UI wraps the stable engine.
-- Portable build-and-run mode.
-- NSIS installer mode.
-- Project adapters, starting with drmLLMstudio.
-- Build history, logs, diagnostics, artifact manifest, and actionable error summaries.
-- Three parallel WORKER lanes with explicit ownership and integration gates.
+- Сначала CLI-движок сборки; desktop UI является оболочкой вокруг стабильного движка.
+- Portable-режим сборки и запуска.
+- NSIS-режим установщика.
+- Адаптеры проектов, начиная с drmLLMstudio.
+- История сборок, журналы, диагностика, манифест артефактов и понятные сообщения об ошибках.
+- Три параллельных WORKER-потока с явным владением и интеграционными контрольными точками.
 
-## Status
+## Статус
 
-This repository is in initial planning/bootstrap. No working build is claimed until the end-to-end acceptance scenario passes on a real Windows machine.
+В ветке PR #1 есть нативный Rust/Tauri-кандидат. [Прогон Windows fast 50362278361](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50362278361) завершился успешно для HEAD кода `3e0a735cb91d25f2643d65044bd27a02b69092bb`, включая нативный движок и GUI-сценарии.
 
-- [Development roadmap](ROADMAP.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [MASTER/WORKER protocol](docs/WORKER_PROTOCOL.md)
-- [Acceptance criteria](docs/ACCEPTANCE.md)
-- [First four work packages](docs/WORK_PACKAGES.md)
+Это **не заменяет** приёмку на реальной чистой Windows 10/11 и полный производственный прогон. `main` не изменялся; слияние требует явного подтверждения.
+
+- [Дорожная карта разработки](ROADMAP.md)
+- [Архитектура](docs/ARCHITECTURE.md)
+- [Протокол MASTER/WORKER](docs/WORKER_PROTOCOL.md)
+- [Критерии приёмки](docs/ACCEPTANCE.md)
+- [Рабочие пакеты](docs/WORK_PACKAGES.md)
+- [Сравнение алгоритмов сборщика](docs/BUILDER_ALGORITHMS.md)
+- [Оставшиеся блокеры перед слиянием и релизом](docs/RELEASE_BLOCKERS.md)

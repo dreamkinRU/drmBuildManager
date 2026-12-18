@@ -1,37 +1,48 @@
-# Architecture
+# Архитектура
 
-## Layers
-1. **CLI / public contract** — stable commands and machine-readable JSON output.
-2. **Orchestrator** — validates project profile, resolves source ref, builds an execution plan, sequences steps, cancellation and status transitions.
-3. **Process supervisor** — launches child processes without shell interpolation, streams stdout/stderr, captures exit code, duration, cancellation and process-tree termination.
-4. **Project adapter** — versioned declarative profile plus narrowly scoped scripts for project-specific commands.
-5. **Artifact manager** — validates expected outputs, stages portable files, invokes NSIS, hashes artifacts and writes manifest.
-6. **History/evidence** — append-only run records and retained logs; no false PASS.
-7. **Desktop UI (later)** — presentation layer calling the same CLI/API; never reimplements build logic.
+## Слои
 
-## Initial technology decision
-Start with a Windows-native CLI in PowerShell 7 or .NET only after toolchain availability is checked on the target machine. Keep the engine independent of Tauri. The desktop shell is deferred until the CLI is proven. This avoids introducing a second runtime and lets the user build without GitHub runners.
+1. **CLI и публичный контракт** — стабильные команды и машиночитаемый JSON-вывод.
+2. **Оркестратор** — проверяет профиль проекта, разрешает ref источника, строит план выполнения и управляет шагами, отменой и статусами.
+3. **Supervisor процессов** — запускает дочерние процессы без shell-интерполяции, потоково передаёт stdout/stderr и фиксирует код выхода, длительность, отмену и завершение дерева процессов.
+4. **Адаптер проекта** — версионированный декларативный профиль и узконаправленные скрипты для команд конкретного проекта.
+5. **Менеджер артефактов** — проверяет ожидаемые результаты, подготавливает portable-файлы, вызывает NSIS, хеширует артефакты и пишет манифест.
+6. **История и доказательства** — записи запусков только с добавлением и сохранённые журналы; без ложного `PASS`.
+7. **Desktop UI** — презентационный слой, вызывающий тот же CLI/API; он никогда не реализует логику сборки заново.
 
-## Profile contract (v1)
-Required fields: schema_version, id, display_name, repository, default_ref, source_dir, output_dir, required_tools, steps, outputs, smoke_tests.
-Each step has id, working_directory, executable, argument array, timeout_seconds, expected_exit_codes, log_name.
-Do not permit arbitrary profile shell text. Use executable + argument array; validate paths are contained within configured roots. Any project-specific script must be versioned and reviewed.
+## Первоначальное технологическое решение (историческое)
 
-## Run state machine
-QUEUED → PREFLIGHT → FETCH → BUILD → STAGE → PACKAGE (installer mode) → VERIFY → LAUNCH (portable mode) → SMOKE_TEST → SUCCESS.
-Any step may transition to FAILED or CANCELLED. SUCCESS requires every mandatory step for the selected mode. A build-only result is not a successful portable run or installer acceptance.
+Первоначальный план предполагал нативный Windows CLI на PowerShell 7 или .NET только после проверки доступности набора инструментов на целевой машине. Движок должен был остаться независимым от Tauri, а desktop-оболочка — отложенной до доказательства CLI. Это позволяло не вводить вторую среду выполнения и собирать проекты без удалённых исполнителей GitHub.
 
-## Safety and reproducibility
-- Never execute commands assembled by string concatenation.
-- Record exact source commit SHA and profile hash.
-- Detect dirty worktrees; require explicit policy to build dirty source and record changed-file list.
-- No destructive cleanup by default; cleanup can only target a run-owned directory with a verified marker.
-- Keep logs on failure; redact secrets from environment capture.
-- Check free disk space before staging large outputs.
-- Cancellation terminates the process tree and records final status.
-- Cache disabled by default until cache key, invalidation, and clean fallback are tested.
+Текущий нативный кандидат в PR #1 вместо этого использует Rust/Tauri; фактическое состояние описано в [portable-next/README.md](../portable-next/README.md). Расхождение первоначального плана и текущей реализации необходимо явно закрыть перед слиянием.
 
-## Output layout
+## Целевой контракт профиля v1
+
+Обязательные поля: `schema_version`, `id`, `display_name`, `repository`, `default_ref`, `source_dir`, `output_dir`, `required_tools`, `steps`, `outputs`, `smoke_tests`.
+
+Каждый шаг имеет `id`, `working_directory`, `executable`, массив аргументов, `timeout_seconds`, `expected_exit_codes` и `log_name`.
+
+Нельзя разрешать произвольный shell-текст профиля. Использовать `executable` и массив аргументов, а пути проверять на вхождение в настроенные корни. Любой скрипт конкретного проекта должен быть версионирован и проверен.
+
+## Конечный автомат запуска
+
+`QUEUED → PREFLIGHT → FETCH → BUILD → STAGE → PACKAGE (installer mode) → VERIFY → LAUNCH (portable mode) → SMOKE_TEST → SUCCESS`.
+
+Любой шаг может перейти в `FAILED` или `CANCELLED`. `SUCCESS` требует выполнения каждого обязательного шага для выбранного режима. Результат только сборки не является успешным Portable-запуском или приёмкой Installer.
+
+## Безопасность и воспроизводимость
+
+- Нельзя выполнять команды, собранные строковой конкатенацией.
+- Записывать точный SHA коммита источника и хеш профиля.
+- Обнаруживать изменённые рабочие копии; для их сборки требовать явную политику и записывать список изменённых файлов.
+- По умолчанию не выполнять деструктивную очистку; очищать только каталог конкретного запуска с проверенным маркером.
+- Сохранять журналы после ошибок и удалять секреты из записываемого окружения.
+- Проверять свободное место перед подготовкой больших результатов.
+- При отмене завершать дерево процессов и записывать финальный статус.
+- Держать кэш отключённым, пока не проверены его ключ, инвалидация и запасной вариант чистой сборки.
+
+## Структура результатов
+
 ```text
 <output_root>/
   runs/<run_id>/logs/
@@ -41,5 +52,6 @@ Any step may transition to FAILED or CANCELLED. SUCCESS requires every mandatory
   history/<run_id>.json
 ```
 
-## Non-goals for MVP
-Cloud compilation, automatic model downloads, background polling, self-modifying workers, automatic merge to main, and a new agent-management platform.
+## Не-цели для MVP
+
+Облачная компиляция, автоматическое скачивание моделей, фоновый опрос, самомодифицирующиеся workers, автоматическое слияние в `main` и новая платформа управления агентами.

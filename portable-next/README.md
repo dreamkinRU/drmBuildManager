@@ -1,33 +1,38 @@
-# drmBuildManager — Native Portable (Tauri 2 + Rust)
+# drmBuildManager — нативный Portable (Tauri 2 + Rust)
 
-Native Windows 10/11 x64 desktop workspace, under development in Draft PR #1. The legacy C# candidate is preserved, not replaced on `main`.
+Нативное desktop-приложение для Windows 10/11 x64, разрабатывается в Draft PR #1. Устаревший C#-кандидат сохранён и не заменён в `main`.
 
-## Implemented in branch
+## Реализовано в ветке
 
-- Dedicated Overview, Projects, Build, Journal and Settings views; responsive layout and light/dark theme.
-- Windows native folder picker (no manual path entry required), Git root validation and read-only Git inspection, saved project switching and removal.
-- Local portable settings in `settings.json` and project list in `projects.json` beside the EXE.
-- A real native profile-driven runner: pinned source SHA verification, allowlisted commands and environment variables, stream stdout/stderr, per-step progress, Stop with Windows process-tree cancellation.
-- A **Build and Launch** action: after all profile steps pass, launch the configured desktop executable; if the executable is missing, show a failure instead of claiming acceptance.
-- A Windows CI artifact with the unpacked `drmbuildmanager.exe`, `profiles/drmllmstudio/profile.json`, `drmBuildManager-Portable-win-x64.zip` and `evidence.json`. Total uncompressed portable payload must be <=20,000,000 bytes.
+- Отдельные экраны «Обзор», «Проекты», «Сборка», «Журнал» и «Настройки»; адаптивная разметка и светлая/тёмная тема.
+- Нативный выбор папки Windows без ручного ввода пути, проверка корня Git, инспекция репозитория без изменений, сохранённое переключение и удаление проектов.
+- Локальные portable-настройки в `settings.json` и список проектов в `projects.json` рядом с EXE.
+- Нативный модуль выполнения на основе профиля: проверка закреплённого SHA, списки разрешённых команд и переменных окружения, потоковый stdout/stderr, прогресс по шагам и Stop с завершением дерева процессов Windows.
+- Действие **«Собрать и запустить»**: после успешного выполнения всех шагов профиля запускается настроенный desktop EXE. Если файл отсутствует, показывается ошибка вместо ложного подтверждения приёмки.
+- Артефакт Windows CI с распакованным `drmbuildmanager.exe`, `profiles/drmllmstudio/profile.json`, `drmBuildManager-Portable-win-x64.zip` и `evidence.json`.
 
-## Algorithm selection
+## Выбор алгоритмов
 
-[Builder algorithm comparison](../docs/BUILDER_ALGORITHMS.md) explains what each algorithm does, its usefulness and limits, and why acceptance combines immutable source pins, SHA-256 integrity checks, output validation and native launch evidence instead of polling an external HEAD.
+[Сравнение алгоритмов сборщика](../docs/BUILDER_ALGORITHMS.md) объясняет назначение, пользу и ограничения каждого алгоритма. Приёмка комбинирует неизменяемый SHA источника, проверку SHA-256, валидацию результатов и подтверждение нативного запуска вместо опроса внешнего HEAD.
 
-## Use
+## Использование
 
-Extract `drmBuildManager-Portable-win-x64.zip` preserving its `profiles/` folder, or take the unpacked EXE **together** with `profiles/`. Launch `drmbuildmanager.exe`. Select a Git folder in Projects. Save the project. Build only if the checkout HEAD matches the pinned profile sourceSha. The profile is external and editable: target specific revisions explicitly, never force-checkout or change the project's Git branch.
+Распакуйте `drmBuildManager-Portable-win-x64.zip`, сохранив папку `profiles/`, или возьмите распакованный EXE **вместе с `profiles/`**. Запустите `drmbuildmanager.exe`. В проектах выберите Git-папку и сохраните проект. Собирайте только если HEAD рабочей копии совпадает с `sourceSha` профиля. Профиль внешний и редактируемый: явно указывайте целевые ревизии, не выполняйте принудительный checkout и не меняйте ветку проекта.
 
-Compiler steps can generate build outputs within the checkout; read-only here means no automatic Git checkout, pull, commit, reset, deletion, or source editing. The repo itself is not a read-only filesystem.
+Шаги компилятора могут создавать результаты сборки внутри рабочей копии. Режим только для чтения здесь означает отсутствие автоматических Git checkout, pull, commit, reset, удаления или редактирования исходников. Сам репозиторий не является файловой системой только для чтения.
 
-## Acceptance gaps
+## Ограничение размера
 
-- Native Windows Job Object supervision starts child processes suspended, assigns them to a kill-on-close Job Object, and resumes the primary thread after successful assignment. Windows CI exercises direct and descendant termination.
-- The native Build Engine saves each build's streamed output and final outcome to `logs/build-*.log` beside the Portable executable. Log write failures prevent false PASS.
-- CI attempts to capture a screenshot from the running Tauri process. If its desktop session cannot be captured, `native-window-evidence.json` explicitly records `unavailable`; a static browser preview does not qualify as native evidence.
-- Superseded .NET GUI files and its old GUI acceptance harness have been deleted. The .NET CLI remains pending full replacement of its source-management functions.
-- The profile is currently packaged for **drmLLMstudio only**. More projects require profile selection and verification.
-- User Windows 10 acceptance, actual drmLLMstudio NSIS build, runtime Vulkan/GGUF acceptance and reliable cross-process cleanup have **not** passed.
-- A browser-rendered screenshot, if produced by CI, is a static layout preview, not evidence that the actual Tauri window ran.
-- Do not merge until the real Windows Portable application has been accepted.
+CI проверяет размер **только распакованных EXE и `profile.json`**: их сумма должна быть не более 20 000 000 байт. В эту метрику не входят инструменты компилятора, Vulkan SDK, зависимости, кэши и собираемые проекты; их нельзя выдавать за полный размер portable-поставки.
+
+## Пробелы приёмки
+
+- Нативное управление Windows Job Object запускает дочерние процессы приостановленными, назначает им Job Object с флагом `kill-on-close` и возобновляет основной поток после успешного назначения. Windows CI проверяет завершение прямого и дочернего процессов.
+- Нативный движок сборки сохраняет потоковый вывод и итог каждой сборки в `logs/build-*.log` рядом с Portable EXE. Ошибка записи журнала предотвращает ложный `PASS`.
+- CI пытается захватить изображение запущенного Tauri-процесса. Если desktop-сессию захватить нельзя, `native-window-evidence.json` явно записывает `unavailable`; статический браузерный предпросмотр не считается нативным доказательством.
+- Устаревшие .NET GUI-файлы и старый набор проверки приёмки GUI удалены. Замена функций управления источником в .NET CLI ещё не завершена.
+- Сейчас в пакет включён профиль только для **drmLLMstudio**. Для других проектов требуются выбор и проверка профилей.
+- Приёмка пользователя на Windows 10, фактическая сборка drmLLMstudio NSIS, приёмка среды выполнения Vulkan/GGUF и надёжная межпроцессная очистка **не пройдены**.
+- Изображение, отрисованное браузером, является только статическим предпросмотром разметки, а не доказательством запуска настоящего Tauri-окна.
+- [Прогон Windows fast 50362278361](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50362278361) прошёл для HEAD кода `3e0a735cb91d25f2643d65044bd27a02b69092bb`, но перечисленные пробелы он не закрывает.
+- Не выполнять слияние, пока реальное Windows Portable-приложение не принято.

@@ -1,36 +1,59 @@
-# Engine contract v1 — DBM-004
+# Контракт движка v1 — DBM-004
 
-Status: proposed for MASTER approval; no executable or Windows test claimed. CLI is the sole source of truth; future UI invokes it without duplicating orchestration. Based on architecture and acceptance at 96bb534e8f4beaa93db31274b8a3ba9d2a86e9d0.
+Статус: предложен на одобрение MASTER; в этом пакете нет исполняемого файла или проведённого Windows-теста. CLI является единственным источником истины; будущий UI вызывает его без дублирования оркестрации. Документ основан на архитектуре и приёмке при `96bb534e8f4beaa93db31274b8a3ba9d2a86e9d0`.
 
-## Commands
-All commands accept --json for one UTF-8 JSON result on stdout; diagnostics/progress go to stderr (JSON lines with run_id, sequence, stage, timestamp when requested). No interactive prompts in JSON mode. Invalid flags fail before mutation.
+## Команды
 
-| Command | Contract |
+Все команды принимают `--json` для одного UTF-8 JSON-результата в stdout; диагностика и прогресс направляются в stderr как строки JSON с `run_id`, `sequence`, `stage` и `timestamp` по запросу. В JSON-режиме нет интерактивных запросов. Неправильные флаги отклоняются до изменений.
+
+| Команда | Контракт |
 |---|---|
-| doctor [--project ID] | Probe host/tools; report paths, versions, missing requirements; no installation |
-| projects | List validated registered profiles and their hashes |
-| plan --project ID --ref REF --mode portable/installer | Resolve ref to immutable SHA; output exact executable/argv/cwd, outputs and prerequisites; no checkout/build |
-| update --plan FILE | Fetch and checkout pinned SHA in configured workspace; reject dirty worktree by default |
-| build --plan FILE | Validate plan hash, profile hash, SHA and tool requirements; execute ordered build steps |
-| package --run ID --portable or --nsis | Require successful matching build; validate artifacts; NSIS only with verified profile command |
-| run --run ID | Launch validated portable artifact; report launch and smoke separately |
-| history [--run ID] | Read retained records/log paths, no mutation |
-| cancel --run ID | Request cancellation of active owned run; report terminal only after confirmed termination |
+| `doctor [--project ID]` | Проверяет хост и инструменты, сообщает пути, версии и отсутствующие требования; ничего не устанавливает |
+| `projects` | Перечисляет проверенные зарегистрированные профили и их хеши |
+| `plan --project ID --ref REF --mode portable/installer` | Преобразует ref в неизменяемый SHA и выводит точные executable/argv/cwd, результаты и предварительные требования; без извлечения ревизии и сборки |
+| `update --plan FILE` | Получает и извлекает закреплённый SHA в настроенной рабочей копии; по умолчанию отклоняет локальные изменения |
+| `build --plan FILE` | Проверяет хеш плана, хеш профиля, SHA и требования инструментов, затем выполняет упорядоченные шаги сборки |
+| `package --run ID --portable` или `--nsis` | Требует успешную соответствующую сборку и проверяет артефакты; NSIS разрешён только с проверенной командой профиля |
+| `run --run ID` | Запускает проверенный portable-артефакт и отдельно сообщает запуск и smoke |
+| `history [--run ID]` | Читает сохранённые записи и пути журналов без изменений |
+| `cancel --run ID` | Запрашивает отмену активного контролируемого запуска; финальный статус только после подтверждённого завершения |
 
-Portable one-click sequence: plan, update, build, package --portable, run. Installer sequence: plan, update, build, package --nsis; isolated install/uninstall acceptance is separate. UI may orchestrate these commands, but must display actual stage outcomes. A future pipeline command may wrap the same operations.
+Portable-последовательность: `plan`, `update`, `build`, `package --portable`, `run`. Installer-последовательность: `plan`, `update`, `build`, `package --nsis`; изолированная приёмка установки и удаления выполняется отдельно. UI может вызывать эти команды, но должен показывать фактические результаты этапов. Будущая pipeline-команда может объединять те же операции.
 
-## Result schema (normative field contract)
-schema_version: integer 1; command: string; run_id: UUID or null for non-run commands; status: PASS|FAIL|BLOCKED|NOT RUN; state: QUEUED|PREFLIGHT|FETCH|BUILD|STAGE|PACKAGE|VERIFY|LAUNCH|SMOKE_TEST|SUCCESS|FAILED|CANCELLED|BLOCKED; started_at/finished_at: UTC RFC3339 or null; duration_ms: nonnegative integer measured with monotonic clock or null; source: {repository,ref,sha,dirty}; profile: {id,sha256}; tools: array of {id,path,version,status}; steps: array of {id,stage,executable,args,cwd,timeout_seconds,exit_code,duration_ms,status,stdout_log,stderr_log}; artifacts: array of {path,bytes,sha256,kind}; acceptance: {build,portable,installer,launch,smoke,product} each PASS|FAIL|BLOCKED|NOT RUN; errors: array of {code,message,stage,remediation}; warnings: string array. Fields unavailable are null, not invented. Every artifact digest is calculated from actual bytes. Secrets in args/logs must be redacted, with explicit redaction markers. Never serialize full environment.
+## Нормативная схема результата
 
-Exit codes: 0 requested operation PASS; 2 invalid input; 3 missing prerequisites or stale plan BLOCKED; 4 execution/validation FAIL; 5 cancelled; 6 internal error. Child exit codes retained separately. NOT RUN denotes an unattempted stage, not success. CANCELLED is lifecycle state, not PASS; report interrupted stage FAIL with cancellation code, untouched stages NOT RUN.
+- `schema_version`: целое `1`.
+- `command`: строка.
+- `run_id`: UUID или `null` для команд вне запуска.
+- `status`: `PASS|FAIL|BLOCKED|NOT RUN`.
+- `state`: `QUEUED|PREFLIGHT|FETCH|BUILD|STAGE|PACKAGE|VERIFY|LAUNCH|SMOKE_TEST|SUCCESS|FAILED|CANCELLED|BLOCKED`.
+- `started_at` и `finished_at`: UTC RFC3339 или `null`.
+- `duration_ms`: неотрицательное целое, измеренное монотонными часами, или `null`.
+- `source`: `{repository,ref,sha,dirty}`.
+- `profile`: `{id,sha256}`.
+- `tools`: массив `{id,path,version,status}`.
+- `steps`: массив `{id,stage,executable,args,cwd,timeout_seconds,exit_code,duration_ms,status,stdout_log,stderr_log}`.
+- `artifacts`: массив `{path,bytes,sha256,kind}`.
+- `acceptance`: `{build,portable,installer,launch,smoke,product}`, каждое значение — `PASS|FAIL|BLOCKED|NOT RUN`.
+- `errors`: массив `{code,message,stage,remediation}`.
+- `warnings`: массив строк.
 
-## Execution and state
-Validate profile schema and approved executable/argument arrays; resolve cwd and output roots; reject path escape, unexpected reparse points and unreviewed scripts. No cmd.exe /c or shell string interpolation. Explicit reviewed script interpreter + script path + argument array only. Acquire exclusive per-workspace lock; verify SHA and profile hash immediately before execution. Plan is immutable, changes require new plan. No destructive cleanup by default. Keep unique run directory, logs and manifest; write terminal records atomically. Cache disabled until invalidation acceptance.
+Недоступные поля равны `null`, а не выдумываются. Каждый digest артефакта вычисляется из фактических байтов. Секреты в аргументах и журналах должны быть скрыты с явными маркерами. Полное окружение сериализовать нельзя.
 
-State transitions follow ARCHITECTURE.md; command-specific mandatory stages determine operation success, not product acceptance. Failures stop dependent stages. Independent build PASS never implies installer or product PASS. Record disk preflight, exact tool versions and elapsed durations. Stream both output pipes concurrently, bounded buffering, retain logs; log write failure is explicit failure.
+Коды выхода: `0` — запрошенная операция получила `PASS`; `2` — неправильный ввод; `3` — отсутствуют предварительные требования или план устарел (`BLOCKED`); `4` — ошибка выполнения или проверки; `5` — отмена; `6` — внутренняя ошибка. Коды дочерних процессов сохраняются отдельно. `NOT RUN` обозначает непопытанный этап, а не успех. `CANCELLED` — состояние жизненного цикла, а не `PASS`; прерванный этап сообщается как `FAIL` с кодом отмены, нетронутые этапы — `NOT RUN`.
 
-## Windows cancellation
-Supervisor owns each child tree using a Windows Job Object with kill-on-close; create child suspended, assign to job before resume; fail closed if assignment fails. Do not rely on killing parent PID alone. Disable breakaway unless explicitly reviewed. Ctrl+C or cancel command signals the owned supervisor via local authenticated/ACL-scoped IPC; no arbitrary PID killing. Stop scheduling, request cooperative stop if supported, then terminate job after bounded grace (proposed 5s); wait for confirmed job empty, drain pipes with bounded timeout and persist terminal state. If confirmation fails report FAIL/BLOCKED with retained evidence, not CANCELLED success. Timeout uses same termination path. Launched interactive app lifetime is explicitly separate from build children; cancellation of a build must not kill unrelated applications.
+## Выполнение и состояния
 
-## Acceptance vectors (NOT RUN)
-Missing tool; invalid profile; dirty checkout; stale SHA/profile; nonzero child exit; missing artifact; insufficient disk; child spawning grandchild then cancellation; log pipe saturation; job assignment failure; interrupted packaging; user-data preservation; corrupt cache. Verify actual Windows 10 and 11 evidence before release. See ACCEPTANCE.md. No implementation in this package.
+Проверять схему профиля и одобренные пары executable/аргументы; разрешать cwd и корни результатов; отклонять выход за пределы путей, неожиданные точки повторной обработки и непроверенные скрипты. Запрещены `cmd.exe /c` и shell-интерполяция. Разрешён только явный проверенный интерпретатор, путь скрипта и массив аргументов. Получать эксклюзивную блокировку рабочей копии и проверять SHA и хеш профиля непосредственно перед выполнением. План неизменяем; изменения требуют нового плана. Деструктивная очистка по умолчанию запрещена. Сохранять уникальный каталог запуска, журналы и манифест; финальные записи писать атомарно. Кэш отключён до приёмки инвалидации.
+
+Переходы состояний следуют `ARCHITECTURE.md`; обязательные этапы команды определяют успех операции, а не приёмку продукта. Ошибки останавливают зависимые этапы. Независимый `PASS` сборки никогда не означает `PASS` установщика или продукта. Записывать проверку диска, точные версии инструментов и длительности. Одновременно читать оба канала вывода с ограниченным буфером и сохранять журналы; ошибка записи журнала является явной ошибкой.
+
+## Отмена в Windows
+
+Supervisor владеет каждым деревом дочерних процессов через Windows Job Object с kill-on-close. Дочерний процесс создаётся приостановленным и назначается job до возобновления; при ошибке назначения выполнение запрещается. Нельзя полагаться только на завершение родительского PID. `breakaway` отключается, если он явно не проверен. Ctrl+C или команда cancel сигнализирует контролируемому supervisor через локальный IPC с аутентификацией и ACL; произвольное завершение PID запрещено.
+
+Остановить планирование, при поддержке запросить кооперативную остановку, затем завершить job после ограниченного льготного интервала (предложено 5 секунд). Дождаться подтверждения пустого job, дочитать каналы с ограниченным timeout и сохранить финальное состояние. Если подтверждение не получено, сообщать `FAIL` или `BLOCKED` с сохранёнными доказательствами, а не успешную отмену. Timeout использует тот же путь завершения. Время жизни интерактивного приложения явно отделено от дочерних процессов сборки; отмена сборки не должна завершать посторонние приложения.
+
+## Векторы приёмки (NOT RUN)
+
+Отсутствующий инструмент; неправильный профиль; изменённая рабочая копия; устаревшие SHA или профиль; ненулевой код дочернего процесса; отсутствующий артефакт; нехватка диска; дочерний процесс создаёт потомка, затем отмена; переполнение журнального канала; ошибка назначения job; прерванная упаковка; сохранность пользовательских данных; повреждённый кэш. Перед релизом проверить фактические доказательства на Windows 10 и 11. См. `ACCEPTANCE.md`. В этом пакете нет реализации.

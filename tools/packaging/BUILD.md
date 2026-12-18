@@ -1,10 +1,10 @@
-# drmBuildManager Windows candidate
+# Кандидат drmBuildManager для Windows
 
-This package contains a standalone .NET 10 Windows x64 CLI, an approved drmLLMstudio build profile, and no GGUF models. The CLI has no second GUI.
+Этот пакет содержит автономный .NET 10 CLI для Windows x64 и одобренный профиль сборки drmLLMstudio; GGUF-моделей в нём нет. Второго GUI у CLI нет.
 
-Run `DrmBuildManager.exe --smoke-test` to validate the installed profile. It does NOT run model generation, compile drmLLMstudio, or prove Windows 10 product acceptance.
+Запустите `DrmBuildManager.exe --smoke-test`, чтобы проверить установленный профиль. Это НЕ запускает генерацию модели, не компилирует drmLLMstudio и не доказывает приёмку продукта на Windows 10.
 
-From PowerShell inside the extracted or installed directory:
+Из PowerShell внутри распакованного или установленного каталога:
 
 ```powershell
 .\DrmBuildManager.exe doctor --json
@@ -12,8 +12,8 @@ From PowerShell inside the extracted or installed directory:
 .\DrmBuildManager.exe plan --project drmllmstudio --ref 54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1 --mode installer --json
 ```
 
-Local building requires a dedicated, clean Git clone of `https://github.com/dreamkinRU/drmLLMstudio.git`, Git, MSVC x64/Windows SDK, Rust 1.100.1, Node, Python, CMake, libclang, NSIS, and other dependencies checked against the selected Studio source. The build profile pins an older Studio revision and does not guarantee Vulkan or a fully working product.
+Локальная сборка требует выделенный чистый клон Git `https://github.com/dreamkinRU/drmLLMstudio.git`, Git, MSVC x64/Windows SDK, Rust 1.100.1, Node, Python, CMake, libclang, NSIS и другие зависимости, сверенные с выбранным исходником Studio. Профиль сборки закрепляет более старую ревизию Studio и не гарантирует Vulkan или полностью рабочий продукт.
 
-The `update` command requires `--workspace <dedicated-clone>` and the pinned SHA. `build` also requires the dedicated workspace, exact SHA, and `--mode installer`. The current compiler integration is a candidate; inspect logs and verify actual toolchain paths before trusting results. No model downloads are performed.
+Команда `update` требует `--workspace <dedicated-clone>` и закреплённый SHA. `build` также требует выделенную рабочую копию, точный SHA и `--mode installer`. Текущая интеграция компилятора — кандидат; перед доверием результатам изучите журналы и проверьте фактические пути набора инструментов. Скачивание моделей не выполняется.
 
-Use a disposable Windows VM for NSIS installation tests. This release candidate is NOT ACCEPTED for Windows 10 until local acceptance evidence is available.
+Используйте одноразовую Windows VM для тестов установки NSIS. Этот кандидат релиза НЕ ПРИНЯТ для Windows 10, пока нет доказательств локальной приёмки.

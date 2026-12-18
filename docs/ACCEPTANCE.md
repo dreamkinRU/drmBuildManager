@@ -1,37 +1,42 @@
-# MVP Acceptance
+# Приёмка MVP
 
-## Machine baseline
-- Windows 10 x64/11 x64, documented edition/build.
-- CPU, RAM, free disk and GPU are recorded; no minimum GPU is assumed for building.
-- Git, required language runtimes, Rust toolchain, Node package manager and NSIS are detected by doctor; exact requirements must be derived from the current drmLLMstudio source.
-- No network credentials or secrets are written to logs.
+## Базовая конфигурация машины
 
-## Portable scenario
-1. Choose drmLLMstudio profile and source ref.
-2. Preview exact repository, ref, resolved SHA, commands, output paths and estimated disk requirement.
-3. Update source and verify resulting SHA.
-4. Build; stream logs; cancel works.
-5. Validate every required output and runtime dependency.
-6. Launch staged application and run smoke test.
-7. Verify manifest, checksums, history and retained logs.
-8. Repeat using same source and warm cache; compare with clean build.
+- Windows 10 x64 или Windows 11 x64, с зафиксированными выпуском и сборкой ОС.
+- CPU, RAM, свободное место на диске и GPU записываются; минимальный GPU для сборки не предполагается.
+- Git, необходимые среды выполнения языков, набор инструментов Rust, пакетный менеджер Node и NSIS обнаруживаются через `doctor`; точные требования выводятся из текущего источника drmLLMstudio.
+- Сетевые учётные данные и секреты не записываются в журналы.
 
-## Installer scenario
-1. Run same preflight/build.
-2. Produce NSIS installer with recorded tool version and source SHA.
-3. Verify installer exists and checksum matches manifest.
-4. Install into clean test directory.
-5. Launch and run smoke test.
-6. Verify user model/config directories were not overwritten or removed.
-7. Uninstall; verify application files removed and user data preserved.
+## Сценарий Portable
 
-## Failure scenarios
-Missing tool, invalid profile, network failure, compile nonzero exit, missing artifact, insufficient disk, cancellation during child process, stale expected SHA, interrupted packaging, corrupted cache. Each must produce FAILED/CANCELLED, actionable error, retained log, and no false SUCCESS.
+1. Выбрать профиль drmLLMstudio и ref источника.
+2. Предпросмотреть точные репозиторий, ref, resolved SHA, команды, пути результатов и оценочную потребность в диске.
+3. Обновить источник и проверить полученный SHA.
+4. Собрать проект, потоково передавать журналы и проверить отмену.
+5. Проверить каждый требуемый результат и зависимость среды выполнения.
+6. Запустить подготовленное приложение и выполнить smoke-тест.
+7. Проверить манифест, контрольные суммы, историю и сохранённые журналы.
+8. Повторить с тем же источником и тёплым кэшем, затем сравнить с чистой сборкой.
 
-## Release gate
-- All mandatory scenarios PASS on real Windows 10.
-- Windows 11 regression PASS.
-- No open P0/P1 defects.
-- Portable and NSIS outputs are both user-tested.
-- Evidence manifest contains exact source SHA, profile SHA, tool versions, commands, exit codes, durations and artifact hashes.
-- CI PASS is supporting evidence, not a substitute for local Windows acceptance.
+## Сценарий Installer
+
+1. Выполнить ту же предпосылочную проверку и сборку.
+2. Создать NSIS-установщик с записанной версией инструмента и SHA источника.
+3. Проверить существование установщика и совпадение контрольной суммы с манифестом.
+4. Установить приложение в чистый тестовый каталог.
+5. Запустить приложение и выполнить smoke-тест.
+6. Проверить, что каталоги моделей и конфигурации пользователя не перезаписаны и не удалены.
+7. Удалить приложение и проверить удаление его файлов при сохранности пользовательских данных.
+
+## Сценарии ошибок
+
+Отсутствующий инструмент, неправильный профиль, сетевая ошибка, ненулевой код компиляции, отсутствующий артефакт, нехватка диска, отмена во время дочернего процесса, устаревший ожидаемый SHA, прерванная упаковка и повреждённый кэш. Каждый случай должен давать `FAILED` или `CANCELLED`, понятную ошибку и сохранённый журнал, но никогда ложный `SUCCESS`.
+
+## Критерий релиза
+
+- Все обязательные сценарии получили `PASS` на реальной Windows 10.
+- Регрессия на Windows 11 получила `PASS`.
+- Нет открытых дефектов P0/P1.
+- Результаты Portable и NSIS проверены пользователем.
+- Манифест доказательств содержит точные SHA источника и профиля, версии инструментов, команды, коды выхода, длительности и хеши артефактов.
+- `PASS` в CI является дополнительным доказательством, а не заменой локальной приёмки на Windows.

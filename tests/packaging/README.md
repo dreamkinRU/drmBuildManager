@@ -1,8 +1,9 @@
-# NSIS acceptance harness
+# Набор проверки приёмки NSIS
 
-Requires PowerShell 7. Dry-run is default and emits one machine-readable JSON result with `status: NOT RUN`; exit code 0 is not installation acceptance. Supply an actual installer, independently obtained SHA-256, relative smoke executable and uninstaller paths, and an absolute user-data directory.
+Требуется PowerShell 7. По умолчанию выполняется пробный запуск без установки, который выдаёт один машиночитаемый JSON-результат со `status: NOT RUN`; код выхода 0 не является подтверждением установки. Необходимо предоставить фактический установщик, независимо полученный SHA-256, относительные пути smoke-программы и деинсталлятора, а также абсолютный каталог пользовательских данных.
 
-Example:
+Пример:
+
 ```powershell
 pwsh -NoProfile -File ./tests/packaging/nsis_acceptance.ps1 `
   -Installer "C:\artifacts\drmLLMstudio Setup.exe" `
@@ -12,8 +13,8 @@ pwsh -NoProfile -File ./tests/packaging/nsis_acceptance.ps1 `
   -UserData "$env:APPDATA\drmLLMstudio"
 ```
 
-Execute only in a disposable Windows VM with no host shares or production credentials. Add `-Execute -DisposableVmConfirmed` only after independently establishing the disposable VM. This flag is operator attestation, not technical VM or host-share detection. NSIS `/D` is a convention, not a sandbox.
+Выполнять только в одноразовой Windows VM без общих папок хоста и производственных учётных данных. Добавлять `-Execute -DisposableVmConfirmed` только после независимого подтверждения одноразовой VM. Этот флаг является подтверждением оператора, а не техническим обнаружением VM или общих папок. Параметр NSIS `/D` — соглашение, а не песочница.
 
-The harness uses .NET ProcessStartInfo.ArgumentList (no shell command string), bounded 120-second process waits, process-tree termination on timeout, separate stdout/stderr logs, installer SHA verification, a unique retained temp root, and a user-data snapshot that rejects reparse points. It checks install, a smoke executable, uninstaller exit, install-target removal, and user-data preservation. It does not certify registry, ACL, timestamps, external side effects or complete uninstall. Windows VM execution remains NOT RUN until actually performed.
+Набор проверки использует .NET `ProcessStartInfo.ArgumentList` без shell-строки, ограниченное 120-секундное ожидание процессов, завершение дерева процессов по тайм-ауту, отдельные журналы stdout/stderr, проверку SHA установщика, уникальный сохранённый временный корень и снимок пользовательских данных с отклонением точек повторной обработки. Проверяются установка, smoke-программа, код выхода деинсталлятора, удаление целевого каталога и сохранность пользовательских данных. Он не подтверждает корректность реестра, ACL и меток времени, внешних побочных эффектов или полного удаления. Выполнение в Windows VM остаётся `NOT RUN`, пока фактически не выполнено.
 
-The smoke executable must implement `--smoke-test` and exit zero; this contract is not verified for drmLLMstudio. The CI harness tests run dry-run only and never execute an installer.
+Smoke-программа должна поддерживать `--smoke-test` и завершаться кодом ноль; этот контракт для drmLLMstudio не проверен. CI-тесты набора проверки выполняют только пробный запуск и никогда не запускают установщик.

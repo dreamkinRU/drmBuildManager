@@ -1,10 +1,10 @@
-# drmBuildManager CLI — initial slice
+# drmBuildManager CLI — начальный фрагмент
 
-Target: .NET 10. Commands in this slice: `doctor --json`, `projects --json`, and `plan --project ID --ref <40-hex-sha> --mode portable|installer --json`.
+Цель: .NET 10. Команды этого фрагмента: `doctor --json`, `projects --json` и `plan --project ID --ref <40-hex-sha> --mode portable|installer --json`.
 
-This version is read-only. It does not install tools, fetch Git refs, checkout source, execute profile steps, build, package, install, or launch applications.
+Эта версия только читает данные. Она не устанавливает инструменты, не получает Git refs, не выполняет checkout источника, не запускает шаги профиля, не собирает, не пакует, не устанавливает и не запускает приложения.
 
-## Usage
+## Использование
 
 ```powershell
 dotnet run --project src/drmbuildmanager -- doctor --json
@@ -12,6 +12,6 @@ dotnet run --project src/drmbuildmanager -- projects --json
 dotnet run --project src/drmbuildmanager -- plan --project drmllmstudio --ref 54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1 --mode installer --json
 ```
 
-The repository root is discovered by walking up from the current directory until a `profiles/` directory is found. Use `--root <path>` to specify it explicitly.
+Корень репозитория обнаруживается подъёмом от текущего каталога, пока не будет найден каталог `profiles/`. Используйте `--root <path>`, чтобы указать его явно.
 
-Exit codes: 0 operation completed; 2 invalid input; 3 missing prerequisites or stale/unsupported profile; 4 operation failure; 5 cancelled; 6 internal error. `doctor` reports tool probes but does not install or repair tools. Probe stdout/stderr is bounded and not returned in full.
+Коды выхода: `0` — операция завершена; `2` — неправильный ввод; `3` — отсутствуют предварительные требования или профиль устарел/не поддерживается; `4` — ошибка операции; `5` — отменено; `6` — внутренняя ошибка. `doctor` сообщает результаты проверок, но не устанавливает и не ремонтирует инструменты. Вывод stdout/stderr проверки ограничен и не возвращается полностью.

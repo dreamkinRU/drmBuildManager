@@ -1,28 +1,30 @@
-# Builder algorithm comparison
+# Сравнение алгоритмов сборщика
 
-## Decision
+## Решение
 
-Builder acceptance uses a combination of **immutable source pin + SHA-256 integrity + output validation + native launch evidence**. It does not use external HEAD polling as proof that the builder works.
+Приёмка сборщика использует комбинацию **неизменяемого SHA источника + целостности SHA-256 + проверки результатов + подтверждения нативного запуска**. Опрос внешнего HEAD не считается доказательством работоспособности сборщика.
 
-| Algorithm | What it does | Usefulness | Limits and combination |
+| Алгоритм | Назначение | Польза | Ограничения и совместное использование |
 |---|---|---|---|
-| Immutable Git SHA pin | Requires the workspace HEAD and GUI profile to name the same full commit SHA. | Reproducible input; prevents accidentally testing a different revision. | Does not detect a modified builder binary or missing output, so it is combined with hashes and output checks. |
-| SHA-256 builder verification | Compares the executed `drmbuildmanager.exe` with the hash recorded when CI staged it and binds that hash to the delivery manifest. | Detects replacement, corruption, or accidental mismatch of the builder being accepted. | Does not prove that source inputs or outputs are correct, so it is combined with the Git pin and output validation. |
-| Output and NSIS validation | Requires non-empty desktop/worker executables and exactly one non-empty NSIS installer; delivery copies are hashed again. | Prevents a false PASS when build products are absent or ambiguous. | File existence alone does not prove a native launch, so G5 retains launch evidence. |
-| Native launch evidence | Requires the real GUI event stream to contain the native application launch event. | Connects the acceptance result to an observed application action rather than only files on disk. | Does not measure physical GPU inference; the report keeps product acceptance `PARTIAL`. |
-| External HEAD polling | Compared a live external PR HEAD with the local profile pin. | Useful for tracking the latest state of a separate project. | Network-dependent and a moving target; it did not prove builder integrity and made builder acceptance fail when the external project advanced. Removed from builder acceptance. |
-| Advertised refs + direct-SHA fallback | Fetches normal refs and tags, checks whether the pinned commit exists locally, then fetches the exact SHA only if needed. | Removes a hard-coded external PR number while retaining an exact immutable checkout. | A server must allow the exact-SHA fetch when the commit is not present in advertised refs; failure remains explicit. |
-| Suspended spawn + Windows Job Object | Starts a child suspended, assigns it to a kill-on-close Job Object, then resumes its initial thread. | Closes the spawn/assign race and lets Stop terminate the whole process tree. | Windows-specific and unrelated to artifact correctness, so it is combined with output and hash checks. |
-| Bounded polling + heartbeats | Checks child state and cancellation on a bounded interval and emits periodic progress. | Keeps Stop responsive without blocking the UI thread. | Polling adds small cancellation latency; Job Object supplies the actual tree termination. |
-| Dirty-checkout worktree isolation | Builds a different detached worktree when local changes exist instead of resetting or stashing them. | Preserves user work while providing a clean source for a pinned build. | Uses additional disk space and still requires expected-SHA and dirty-state validation. |
-| Content-based copy | Compares file contents before copying and leaves identical files untouched. | Avoids needless timestamp changes and helps native build caches remain useful. | Reading large files costs I/O; it does not replace cryptographic hashes for acceptance evidence. |
+| Фиксация неизменяемого SHA | Требует одинаковый полный SHA коммита в HEAD рабочей копии и GUI-профиле. | Обеспечивает воспроизводимый вход и предотвращает проверку другой ревизии. | Не обнаруживает изменённый EXE сборщика или отсутствующий результат, поэтому дополняется хешами и проверками результатов. |
+| Проверка SHA-256 сборщика | Сравнивает запускаемый `drmbuildmanager.exe` с хешом, сохранённым при подготовке CI, и записывает его в итоговый манифест. | Обнаруживает замену, повреждение или несовпадение принимаемого сборщика. | Не доказывает правильность исходников и результатов, поэтому дополняется SHA источника и их проверкой. |
+| Проверка результатов и NSIS | Требует непустые desktop/worker EXE и ровно один непустой NSIS-установщик; копии для передачи хешируются повторно. | Предотвращает ложный `PASS` при отсутствующих или неоднозначных результатах сборки. | Наличие файлов не доказывает запуск, поэтому G5 сохраняет проверку события запуска. |
+| Подтверждение нативного запуска | Требует событие запуска приложения в реальном потоке событий GUI. | Связывает приёмку с наблюдаемым действием приложения, а не только с файлами. | Не измеряет вывод на физическом GPU; в отчёте приёмка продукта остаётся `PARTIAL`. |
+| Опрос внешнего HEAD | Раньше сравнивал актуальный HEAD внешнего PR с SHA профиля. | Полезен для наблюдения за отдельным проектом. | Зависит от сети и движущейся цели, не доказывает целостность сборщика и ломал приёмку при обновлении внешнего проекта. Удалён. |
+| Обычные ссылки Git + запасной вариант по SHA | Получает обычные ссылки Git и теги, проверяет наличие закреплённого коммита локально и только затем запрашивает точный SHA. | Убирает жёстко заданный номер внешнего PR и сохраняет точное извлечение ревизии. | Если коммита нет в объявленных ссылках Git, сервер должен разрешить получение по SHA; ошибка остаётся явной. |
+| Приостановленный запуск + Windows Job Object | Создаёт дочерний процесс приостановленным, назначает Job Object с флагом `kill-on-close` и затем возобновляет основной поток. | Закрывает гонку между созданием и назначением процесса; Stop завершает всё дерево процессов. | Работает только в Windows и не проверяет артефакты, поэтому дополняется проверками результатов и хешей. |
+| Ограниченный опрос + периодические сигналы | Через фиксированный интервал проверяет процесс и отмену, периодически сообщает прогресс. | Сохраняет отзывчивость Stop без блокировки UI-потока. | Добавляет небольшую задержку отмены; само дерево завершает Job Object. |
+| Изоляция изменённой рабочей копии | При локальных изменениях собирает другой detached worktree вместо `reset` или `stash`. | Сохраняет работу пользователя и предоставляет чистый источник для сборки. | Требует дополнительного места и проверок ожидаемого SHA и состояния рабочей копии. |
+| Копирование по содержимому | Сравнивает файлы перед копированием и не изменяет идентичные файлы. | Убирает лишние изменения времени модификации и помогает сохранить native build caches. | Чтение больших файлов требует ввода-вывода; не заменяет криптографические хеши для доказательств. |
 
-## Resulting acceptance gates
+## Итоговые контрольные точки приёмки
 
-1. **G1:** full lowercase SHA and exact workspace HEAD match.
-2. **G2:** real GUI completion and GUI profile SHA match the pin.
-3. **G3:** live compiler log, build screen, elapsed time, and result event exist.
-4. **G4:** desktop, worker, and one NSIS installer exist and meet size requirements.
-5. **G5:** native launch evidence exists and the builder EXE matches its staged SHA-256.
+1. **G1:** полный SHA в нижнем регистре точно совпадает с HEAD рабочей копии.
+2. **G2:** GUI действительно завершил работу, а SHA GUI-профиля совпадает с закреплённым SHA.
+3. **G3:** существуют живой журнал компилятора, экран сборки, прошедшее время и событие результата.
+4. **G4:** существуют desktop, worker и один NSIS-установщик требуемого размера.
+5. **G5:** существует подтверждение нативного запуска, а EXE сборщика совпадает с SHA-256, сохранённым при подготовке.
 
-The delivery manifest records the source SHA, builder SHA-256, output sizes, and output hashes. Contract tests cover valid evidence, a modified builder EXE, missing launch evidence, and forbid external API access during acceptance.
+Итоговый манифест записывает SHA источника и сборщика, размеры и хеши результатов. Контрактные тесты проверяют корректные доказательства, изменённый EXE сборщика и отсутствующее событие запуска; внешний API во время приёмки запрещён.
+
+Эти тесты прошли в [прогоне Windows fast 50362278361](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50362278361) для HEAD кода `3e0a735cb91d25f2643d65044bd27a02b69092bb`.
