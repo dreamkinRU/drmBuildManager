@@ -13,8 +13,11 @@ if ($LASTEXITCODE) { throw "Pinned Studio checkout failed: $pin" }
 $resolvedSha=(& git -C $studio rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $resolvedSha -ne $pin) { throw "Studio checkout drifted: expected $pin, actual $resolvedSha" }
 Write-Host "Pinned Studio source verified: $resolvedSha"
-rustup toolchain install 1.100.1 --profile minimal --component rustfmt
-if ($LASTEXITCODE) { throw 'Rust installation failed' }
+rustup run 1.100.1 rustfmt --version
+if ($LASTEXITCODE) {
+  rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+  if ($LASTEXITCODE) { throw 'Rust installation failed' }
+}
 $version='1.4.363.1'
 $sdk="C:\VulkanSDK\$version"
 if (!(Test-Path "$sdk\Bin\glslc.exe")) {

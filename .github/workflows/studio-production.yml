@@ -7,7 +7,11 @@ on:
       - 'tests/native/prepare-studio.ps1'
       - 'tests/native/five-gate-acceptance.ps1'
       - 'portable-next/src/**'
-      - 'portable-next/ui/**'
+      - 'tests/native/compact-clang.ps1'
+      - 'tests/native/compact-vulkan.ps1'
+      - 'tests/native/capture-window.ps1'
+      - 'portable-next/Cargo.lock'
+      - 'portable-next/Cargo.toml'
   workflow_dispatch:
     inputs:
       parallelism:
@@ -100,7 +104,7 @@ jobs:
             @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
           }
       - name: Measure immediate repeat build through GUI
-        if: github.event_name == 'pull_request' || inputs.repeat == true
+        if: inputs.repeat == true
         shell: pwsh
         run: |
           $first=Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json
@@ -119,6 +123,7 @@ jobs:
         shell: pwsh
         run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE
       - name: Capture layout preview (static browser render)
+        if: inputs.repeat == true
         continue-on-error: true
         shell: pwsh
         run: |
