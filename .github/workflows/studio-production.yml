@@ -29,6 +29,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: portable-next
+          shared-key: builder-release-v1
+          cache-on-failure: true
+          cache-all-crates: true
       - name: Validate frontend syntax
         shell: pwsh
         run: node --check portable-next/ui/app.js
