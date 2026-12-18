@@ -315,7 +315,7 @@ async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String
  if let Ok(build)=read_profile(&id){
   if !build.matches_repository(&project.origin){continue}
   let source_ref=build.source_ref.clone();
-  let (source_sha,resolution_error)=match build.resolve_source_sha(&project.workspace) {
+  let (source_sha,resolution_error)=match build.resolve_source_sha(Path::new(&project.workspace)) {
    Ok(sha)=>(sha,None),
    Err(e)=>(String::new(),Some(format!("Профиль {id}: {e}"))),
   };
