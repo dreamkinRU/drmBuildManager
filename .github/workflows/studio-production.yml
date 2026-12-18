@@ -70,7 +70,7 @@ jobs:
           path: |
             ${{ runner.temp }}/studio/.dbm-vk
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
-          key: studio-compiled-compact-v2-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+          key: studio-compiled-compact-vulkan-v3-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
       - name: Provision and verify compact LLVM from empty directory
         shell: pwsh
         run: |
@@ -78,6 +78,9 @@ jobs:
           New-Item -ItemType Directory -Force $env:DBM_DEPENDENCIES | Out-Null
           ./tests/native/compact-clang.ps1
           if (!(Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) { throw 'Compact DLL unavailable' }
+      - name: Package compact Vulkan SDK and select it for acceptance
+        shell: pwsh
+        run: ./tests/native/compact-vulkan.ps1
       - name: Select benchmark parallelism
         shell: pwsh
         run: |
