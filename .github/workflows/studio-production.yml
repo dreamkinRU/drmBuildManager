@@ -108,11 +108,16 @@ jobs:
         shell: pwsh
         run: ./tests/native/prepare-studio.ps1
       - uses: actions/cache@v4
+        id: studio-target
         with:
           path: |
             ${{ runner.temp }}/studio/.dbm-vk
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
           key: studio-compiled-compact-vulkan-v3-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+      - name: Restore tracked Rust timestamps on exact profile cache hit
+        if: steps.studio-target.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json
       - name: Restore or provision and verify compact LLVM
         shell: pwsh
         run: |
@@ -169,6 +174,7 @@ jobs:
         shell: pwsh
         env:
           NSIS_ROOT: ${{ steps.nsis.outputs.path }}
+          TARGET_HIT: ${{ steps.studio-target.outputs.cache-hit }}
           NSIS_HIT: ${{ steps.nsis-cache.outputs.cache-hit }}
         run: |
           $tools = foreach ($name in 'makensis.exe','Plugins/x86-unicode/additional/nsis_tauri_utils.dll') {
@@ -179,6 +185,8 @@ jobs:
           if (!$log) { throw 'Missing Studio build log' }
           $lines = Get-Content -LiteralPath $log.FullName
           $metrics = [ordered]@{
+            target_hit=($env:TARGET_HIT -eq 'true')
+            compile_steps=@($lines -match '\bCompiling\s')
             nsis_hit=($env:NSIS_HIT -eq 'true')
             nsis_downloads=@($lines -match 'Downloading .*nsis').Count
             cargo_downloaded=@($lines -match '\bDownloaded\s').Count
@@ -226,7 +234,9 @@ jobs:
         if: always()
         with:
           name: studio-production-evidence
-          path: portable-dist/
+          path: |
+            portable-dist/
+            !portable-dist/cache/**
           if-no-files-found: error
       - name: Publish accepted Portable ZIP
         if: success()
