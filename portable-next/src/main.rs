@@ -767,7 +767,7 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
     if let Some(pf)=std::env::var_os("ProgramFiles(x86)"){
         let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
         if vswhere.is_file(){
-            if let Ok(out)=Command::new(vswhere).args(["-latest","-products","*","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-property","installationPath"]).output(){
+            if let Ok(out)=Command::new(vswhere).args(["-latest","-prerelease","-products","*","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-property","installationPath"]).output(){
                 if out.status.success(){
                     let root=String::from_utf8_lossy(&out.stdout).trim().to_owned();
                     let vc=PathBuf::from(root).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
@@ -853,6 +853,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
                 let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
+                if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
+                    let jobs=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL").and_then(|v|v.parse::<usize>().ok()).unwrap_or(2).clamp(1,2).to_string();
+                    cmd.env("CARGO_BUILD_JOBS",&jobs).env("NUM_JOBS",&jobs).env("CMAKE_BUILD_PARALLEL_LEVEL",&jobs).env("CMAKE_BUILD_VERBOSE","1");
+                    cmd.env_remove("CARGO_MAKEFLAGS").env_remove("MAKEFLAGS").env_remove("MFLAGS");
+                    report("info",format!("Native build: Cargo / CMake jobs={jobs}"),i+1);
+                }
                 #[cfg(windows)]
                 if step.env.contains_key("LIBCLANG_PATH"){if let Some(p)=&clang{cmd.env("LIBCLANG_PATH",p);}}
                 #[cfg(windows)]
@@ -896,7 +902,29 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 #[cfg(windows)]
                 drop(job);
                 let _=out_thread.join();let _=err_thread.join();
-                if !status.success(){return Err(format!("Шаг {} завершился с кодом {:?}",i+1,status.code()))}
+                if !status.success(){
+                    if step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
+                        report("info","Native build failed; Cargo build-script diagnostics follow (cache preserved).".into(),i+1);
+                        if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                            if let Ok(dir)=safe_relative(&cwd,target){
+                                if let Ok(entries)=std::fs::read_dir(dir.join("release").join("build")){
+                                    for entry in entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("llama-cpp-sys-2-")){
+                                        for name in ["output","stderr"]{
+                                            let file=entry.path().join(name);
+                                            if let Ok(data)=std::fs::read(&file){
+                                                report("log",format!("Diagnostic: {}",file.display()),i+1);
+                                                let decoded=String::from_utf8_lossy(&data);
+                                                let lines:Vec<_>=decoded.lines().collect();
+                                                for line in lines.iter().skip(lines.len().saturating_sub(300)){report("log",(*line).to_owned(),i+1);}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Err(format!("Шаг {} завершился с кодом {:?}",i+1,status.code()))
+                }
             }
             "mkdir"=>std::fs::create_dir_all(safe_relative(&cwd,&step.to)?).map_err(|e|e.to_string())?,
             "copy"=>{
