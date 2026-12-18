@@ -133,7 +133,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force portable-dist/profiles/drmllmstudio | Out-Null
-          Copy-Item portable-next/target/release/drmbuildmanager.exe portable-dist/
+          Copy-Item builder-output/drmbuildmanager.exe portable-dist/
           Copy-Item profiles/drmllmstudio/profile.json portable-dist/profiles/drmllmstudio/profile.json
           $exe=Get-Item portable-dist/drmbuildmanager.exe
           $profile=Get-Item portable-dist/profiles/drmllmstudio/profile.json
