@@ -141,27 +141,30 @@ fn inspect(workspace:String)->Result<Project,String> {
     Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty:!git(&path,&["--no-optional-locks","status","--porcelain"])?.is_empty()})
 }
 #[tauri::command]
-async fn studio_remote_versions()->Result<serde_json::Value,String>{
- tauri::async_runtime::spawn_blocking(||{
-  let fetch=|path:&str|->Result<serde_json::Value,String>{
-   let url=format!("https://api.github.com/repos/dreamkinRU/drmLLMstudio/{path}");
-   let out=Command::new("curl.exe").args(["--fail","--silent","--show-error","--max-time","15","--proto","=https","-H","User-Agent: drmBuildManager",&url]).output().map_err(|e|e.to_string())?;
-   if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).into_owned())}
-   serde_json::from_slice(&out.stdout).map_err(|e|e.to_string())
-  };
-  let pr=fetch("pulls/193")?;
-  let sha=pr["head"]["sha"].as_str().ok_or("Missing PR SHA")?;
-  if sha.len()!=40||!sha.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Invalid SHA".into())}
-  let runs=fetch(&format!("actions/runs?head_sha={sha}&event=pull_request&per_page=100")).ok();
-  Ok(serde_json::json!({"pr":pr,"runs":runs}))
- }).await.map_err(|e|e.to_string())?
-}
-#[tauri::command]
 async fn git_revisions(workspace:String)->Result<Vec<String>,String>{
     tauri::async_runtime::spawn_blocking(move||{
         let p=inspect(workspace)?;let root=Path::new(&p.workspace);
         let refs=git(root,&["for-each-ref","--format=%(refname)","refs/heads","refs/remotes/origin","refs/tags"])?;
         Ok(refs.lines().filter(|s|!s.ends_with("/HEAD")).map(str::to_owned).collect())
+    }).await.map_err(|e|e.to_string())?
+}
+fn revision_is_sha(target:&str)->Result<bool,String>{
+    let is_sha=target.len()==40&&target.bytes().all(|b|b.is_ascii_hexdigit());
+    if !is_sha&&!["refs/heads/","refs/remotes/origin/","refs/tags/"].iter().any(|prefix|target.starts_with(prefix)){return Err("Недопустимая ревизия".into())}
+    Ok(is_sha)
+}
+fn resolve_revision(root:&Path,target:&str,is_sha:bool)->Result<String,String>{
+    if is_sha&&git(root,&["cat-file","-e",&format!("{target}^{{commit}}")]).is_err(){git(root,&["fetch","origin",target])?;}
+    git(root,&["rev-parse","--verify","--end-of-options",&format!("{target}^{{commit}}")])
+}
+#[tauri::command]
+async fn resolve_project_revision(workspace:String,target:String)->Result<String,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let project=inspect(workspace)?;
+        let root=Path::new(&project.workspace);
+        let is_sha=revision_is_sha(&target)?;
+        if !is_sha{git(root,&["fetch","origin"])?;}
+        resolve_revision(root,&target,is_sha)
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
@@ -174,11 +177,9 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         let p=inspect(workspace)?;
         if p.sha!=expected_sha{return Err("SHA устарел. Обновите сведения о проекте.".into())}
         let root=Path::new(&p.workspace);
-        let is_sha=target.len()==40&&target.bytes().all(|b|b.is_ascii_hexdigit());
-        if !is_sha && !["refs/heads/","refs/remotes/origin/","refs/tags/"].iter().any(|prefix|target.starts_with(prefix)){return Err("Недопустимая ревизия".into())}
-        git(root,&["fetch","origin"])?;
-        if is_sha && git(root,&["cat-file","-e",&format!("{target}^{{commit}}")]).is_err(){git(root,&["fetch","origin",&target])?;}
-        let resolved=git(root,&["rev-parse","--verify","--end-of-options",&format!("{target}^{{commit}}")])?;
+        let is_sha=revision_is_sha(&target)?;
+        if !is_sha{git(root,&["fetch","origin"])?;}
+        let resolved=resolve_revision(root,&target,is_sha)?;
         let current=inspect(p.workspace.clone())?;
         if current.dirty!=p.dirty||current.sha!=expected_sha{return Err("Рабочая копия изменилась во время получения данных".into())}
         let updated=if p.dirty {
@@ -207,7 +208,7 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
             if created.sha!=resolved||created.dirty{return Err("Отдельная рабочая копия не прошла проверку".into())}
             created
         }else{
-            git(root,&["switch","--detach","--no-overwrite-ignore",&resolved])?;
+            git(root,&["-c","core.hooksPath=/dev/null","switch","--detach","--no-overwrite-ignore",&resolved])?;
             inspect(p.workspace.clone())?
         };
         let mut list=list_projects()?;list.retain(|v|!v.workspace.eq_ignore_ascii_case(&updated.workspace));if p.dirty&&!list.iter().any(|v|v.workspace.eq_ignore_ascii_case(&p.workspace)){list.push(p.clone());}list.insert(0,updated.clone());write_json(&config_file("projects.json")?,&list)?;
@@ -294,7 +295,7 @@ async fn choose_workspace(app:tauri::AppHandle)->Result<Option<String>,String>{
 async fn choose_output(app:tauri::AppHandle)->Result<Option<String>,String>{choose_workspace(app).await}
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
-struct ProfileChoice { id:String,name:String,source_sha:String,steps:usize,compatible:bool }
+struct ProfileChoice { id:String,name:String,source_sha:String,#[serde(skip_serializing_if="Option::is_none")] source_ref:Option<String>,#[serde(skip_serializing_if="Option::is_none")] resolution_error:Option<String>,steps:usize,compatible:bool }
 fn profile_folder()->Result<PathBuf,String>{config_file("profiles")}
 fn profile_file(id:&str)->Result<PathBuf,String>{
  if id.is_empty() || id.len()>100 || !id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_'){return Err("Недопустимый ID профиля".into())}
@@ -311,14 +312,59 @@ async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String
  let entry=entry.map_err(|e|e.to_string())?;
  if !entry.file_type().map_err(|e|e.to_string())?.is_dir(){continue}
  let id=entry.file_name().to_string_lossy().to_string();
- if let Ok(build)=read_profile(&id){found.push(ProfileChoice{id:id.clone(),name:id,source_sha:build.source_sha.clone(),steps:build.steps.len(),compatible:build.source_sha.eq_ignore_ascii_case(&project.sha)})}
+ if let Ok(build)=read_profile(&id){
+  if !build.matches_repository(&project.origin){continue}
+  let source_ref=build.source_ref.clone();
+  let (source_sha,resolution_error)=match build.resolve_source_sha(&project.workspace) {
+   Ok(sha)=>(sha,None),
+   Err(e)=>(String::new(),Some(format!("Профиль {id}: {e}"))),
+  };
+  let compatible=!source_sha.is_empty()&&source_sha.eq_ignore_ascii_case(&project.sha);
+  found.push(ProfileChoice{id:id.clone(),name:id,source_sha,source_ref,resolution_error,steps:build.steps.len(),compatible})
+ }
  }
  found.sort_by(|a,b|b.compatible.cmp(&a.compatible).then(a.name.cmp(&b.name)));Ok(found)
  }).await.map_err(|e|e.to_string())?
 }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
-struct BuildProfile { source_sha:String, steps:Vec<BuildStep>, outputs:Vec<BuildOutput> }
+struct BuildProfile {
+    #[serde(default)] repository:Option<String>,
+    #[serde(default)] source_sha:Option<String>,
+    #[serde(default)] source_ref:Option<String>,
+    steps:Vec<BuildStep>,
+    outputs:Vec<BuildOutput>,
+}
+impl BuildProfile {
+    fn matches_repository(&self,origin:&str)->bool {
+        let Some(expected)=&self.repository else{return true};
+        let normalize=|value:&str|{
+            let normalized=value.trim().to_ascii_lowercase();
+            normalized.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/').to_string()
+        };
+        let expected=normalize(expected);
+        let actual=normalize(origin);
+        actual==expected
+            ||actual==format!("https://github.com/{expected}")
+            ||actual==format!("git@github.com:{expected}")
+            ||actual==format!("ssh://git@github.com/{expected}")
+    }
+    fn resolve_source_sha(&self,root:&Path)->Result<String,String> {
+        match (&self.source_sha,&self.source_ref) {
+            (Some(sha),None)=>{
+                if sha.len()!=40||!sha.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Некорректный sourceSha".into())}
+                Ok(sha.clone())
+            }
+            (None,Some(reference))=>{
+                if !["refs/heads/","refs/remotes/origin/","refs/tags/"].iter().any(|prefix|reference.starts_with(prefix)){return Err("Недопустимый sourceRef".into())}
+                let resolved=git(root,&["rev-parse","--verify","--end-of-options",&format!("{reference}^{{commit}}")])?;
+                if resolved.len()!=40||!resolved.bytes().all(|b|b.is_ascii_hexdigit()){return Err("sourceRef не разрешился в SHA коммита".into())}
+                Ok(resolved)
+            }
+            _=>Err("Профиль должен содержать ровно один sourceSha или sourceRef".into()),
+        }
+    }
+}
 #[derive(Deserialize)]
 struct BuildOutput {kind:String,path:String}
 #[derive(Deserialize)]
@@ -421,6 +467,38 @@ mod native_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    #[cfg(windows)]
+    fn profile_source_ref_resolves_and_rejects_invalid_sources(){
+        let root=std::env::temp_dir().join(format!("dbm-source-ref-test-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root,&["init","-b","main","."]).unwrap();
+        git(&root,&["config","user.email","builder-tests@localhost"]).unwrap();
+        git(&root,&["config","user.name","Builder Tests"]).unwrap();
+        std::fs::write(root.join("fixture.txt"),"fixture").unwrap();
+        git(&root,&["add","fixture.txt"]).unwrap();
+        git(&root,&["commit","-m","fixture"]).unwrap();
+        let sha=git(&root,&["rev-parse","HEAD"]).unwrap();
+        assert!(revision_is_sha(&sha).unwrap());
+        assert_eq!(resolve_revision(&root,&sha,true).unwrap(),sha);
+        assert!(revision_is_sha("main").is_err());
+        let profile:BuildProfile=serde_json::from_value(serde_json::json!({"sourceRef":"refs/heads/main","steps":[],"outputs":[]})).unwrap();
+        assert_eq!(profile.resolve_source_sha(&root).unwrap(),sha);
+        let ambiguous:BuildProfile=serde_json::from_value(serde_json::json!({"sourceSha":sha,"sourceRef":"refs/heads/main","steps":[],"outputs":[]})).unwrap();
+        assert!(ambiguous.resolve_source_sha(&root).is_err());
+        let missing:BuildProfile=serde_json::from_value(serde_json::json!({"steps":[],"outputs":[]})).unwrap();
+        assert!(missing.resolve_source_sha(&root).is_err());
+        let invalid:BuildProfile=serde_json::from_value(serde_json::json!({"sourceRef":"main","steps":[],"outputs":[]})).unwrap();
+        assert!(invalid.resolve_source_sha(&root).is_err());
+        let owned:BuildProfile=serde_json::from_value(serde_json::json!({"repository":"dreamkinRU/drmBuildManager","sourceRef":"refs/heads/main","steps":[],"outputs":[]})).unwrap();
+        assert!(owned.matches_repository("git@github.com:dreamkinRU/drmBuildManager.git"));
+        assert!(owned.matches_repository("https://github.com/dreamkinRU/drmBuildManager.git"));
+        assert!(owned.matches_repository("ssh://git@github.com/dreamkinRU/drmBuildManager.git"));
+        assert!(!owned.matches_repository("https://github.com/dreamkinRU/drmLLMstudio"));
+        assert!(!owned.matches_repository("https://example.com/dreamkinRU/drmBuildManager"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn unchanged_copy_preserves_file_and_changed_copy_replaces_it(){
         let root=std::env::temp_dir().join(format!("dbm-copy-test-{}",std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -504,6 +582,7 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
     let root=PathBuf::from(&project.workspace);
     emit(&app,"info",format!("Чтение профиля: {}",profile_id),0);
     let mut build=read_profile(&profile_id)?;
+    if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
     let jobs=load_settings()?.native_jobs;
     if ![0,1,2,4].contains(&jobs){return Err("Некорректное число задач в настройках".into())}
     for step in &mut build.steps {
@@ -512,7 +591,8 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
         }
         if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {emit(&app,"info",format!("Параллельность CMake: {value}"),0);}
     }
-    if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",build.source_sha,project.sha))}
+    let expected_sha=build.resolve_source_sha(&root)?;
+    if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",expected_sha,project.sha))}
     let log_dir=config_file("logs")?;
     std::fs::create_dir_all(&log_dir).map_err(|e|format!("Создание папки журналов: {e}"))?;
     let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
@@ -986,7 +1066,9 @@ fn build_state(state:tauri::State<'_,AppState>)->Result<bool,String>{
 fn output_location(workspace:String,profile_id:String)->Result<String,String>{
     let project=inspect(workspace)?;
     let build=read_profile(&profile_id)?;
-    if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
+    if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
+    let expected_sha=build.resolve_source_sha(Path::new(&project.workspace))?;
+    if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
     let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Не указан выходной EXE")?;
     let path=safe_relative(Path::new(&project.workspace),&output.path)?;
     Ok(path.parent().ok_or("Нет каталога результата")?.to_string_lossy().to_string())
@@ -1013,7 +1095,9 @@ fn folder_exists(workspace:String)->bool{Path::new(&workspace).is_dir()}
 fn existing_output(workspace:String,profile_id:String)->Result<(PathBuf,BuildProfile),String>{
  let project=inspect(workspace)?;
  let build=read_profile(&profile_id)?;
- if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
+ if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
+ let expected_sha=build.resolve_source_sha(Path::new(&project.workspace))?;
+ if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
  let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
  let exe=safe_relative(Path::new(&project.workspace),&output.path)?;
  Ok((exe,build))
@@ -1124,6 +1208,6 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![studio_remote_versions,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
+        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }

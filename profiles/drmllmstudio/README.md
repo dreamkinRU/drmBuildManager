@@ -1,41 +1,65 @@
-# Профиль сборки drmLLMstudio — DBM-002
+# Профиль сборки drmLLMstudio
 
-> **Исторический снимок.** Ссылки ниже относятся к SHA `54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1`. В `profile.json` для HEAD кода `3e0a735cb91d25f2643d65044bd27a02b69092bb` указан другой SHA — `35eaf44441634af0877b64b81b8250d063b704e5`. Перед слиянием документ, команды и экземпляр профиля нужно повторно проверить и синхронизировать.
+## Назначение и источник
 
-Снимок источника: [54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/../), Windows x64 MSVC. `VERIFIED` тогда означало подтверждение по источнику, а не выполнение WORKER-02. Все состояния выполнения на момент снимка были `NOT RUN`. При изменении SHA источника требуется повторная проверка. Снимок относился только к тогдашнему `main`, а не к незалитым веткам.
+Этот профиль предназначен только для репозитория `dreamkinRU/drmLLMstudio` и является одной из двух поддерживаемых целей сборщика наряду с `dreamkinRU/drmBuildManager`.
 
-## Набор инструментов
+- **Repository:** `dreamkinRU/drmLLMstudio`.
+- **Source SHA:** [`35eaf44441634af0877b64b81b8250d063b704e5`](https://github.com/dreamkinRU/drmLLMstudio/tree/35eaf44441634af0877b64b81b8250d063b704e5).
+- **Target:** `x86_64-pc-windows-msvc`.
+- **Источник команд:** [desktop-candidate.yml](https://github.com/dreamkinRU/drmLLMstudio/blob/35eaf44441634af0877b64b81b8250d063b704e5/.github/workflows/desktop-candidate.yml) и [environment.json](https://github.com/dreamkinRU/drmLLMstudio/blob/35eaf44441634af0877b64b81b8250d063b704e5/.github/ci/environment.json) для закреплённой ревизии.
 
-[Манифест окружения](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/ci/environment.json): Node 22.23.5, Rust для desktop/native 1.100.1, целевая платформа `x86_64-pc-windows-msvc`. Требуются Git, npm, rustup, Cargo, MSVC x64 и Windows SDK, Python, CMake, LLVM/libclang, среда выполнения WebView2 (desktop README) и PowerShell для подготовки и приёмки. Следует записывать фактические версии; минимальные версии и совместимость Windows 10 нельзя выводить предположением. Tauri CLI 2.8.4 указан в workflow на строке 143. Подготовка NSIS на локальном хосте — `NOT VERIFIED`. Требуется инициализированное окружение MSVC.
+Поле `sourceSha` неизменяемое: обновление рабочей копии не меняет профиль и не позволяет незаметно подменить источник при том же ключе кэша. Для другой ревизии нужен отдельно проверенный профиль.
 
-Окружение native-сборки: `LLAMA_BUILD_SHARED_LIBS=0`, `GGML_CCACHE=OFF`, `GGML_NATIVE=OFF`, `CMAKE_BUILD_PARALLEL_LEVEL=4`, `LIBCLANG_PATH=C:\Program Files\LLVM\bin`. Последний путь относится к CI; локально его нужно разрешить и проверить.
+## Предварительные требования
 
-## Упорядоченные команды исторического снимка
+| Требование | Значение из профиля |
+|---|---|
+| Rust | `1.100.1` |
+| Vulkan SDK | `1.4.363.1` |
+| Генератор CMake | `Ninja` |
+| Файл версии Node | `.github/ci/node-version` |
+| SHA-256 SDK | `c02932bd9a968b22d404536108adaacac908c081cd6b0113f5bfefc523dd0a6a` |
 
-| Каталог относительно репозитория | Executable и аргументы | Доказательство |
+Дополнительно требуются Git, npm, Python, MSVC x64/Windows SDK, LLVM/libclang, WebView2 runtime и PowerShell для сценариев приёмки. Фактические версии и доступность на чистой Windows 10 ещё нужно проверить.
+
+## Шаги профиля
+
+| # | Каталог | Команда или операция |
 |---|---|---|
-| `apps/desktop/src-tauri` | `cargo +1.100.1 metadata --locked --format-version 1 --no-deps` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L75) |
-| `apps/desktop` | `npm ci --prefer-offline` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L81) |
-| `apps/desktop` | `npm run build` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L82) |
-| `apps/desktop` | `python scripts/make_icon.py` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L83) |
-| `apps/desktop/src-tauri` | `cargo +1.100.1 fetch --locked --target x86_64-pc-windows-msvc` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L99) |
-| `.` | `cargo +1.100.1 fetch --manifest-path tools/llama-native/Cargo.toml --locked --target x86_64-pc-windows-msvc` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L125) |
-| `.` | `cargo +1.100.1 build --manifest-path tools/llama-native/Cargo.toml --release --locked --offline --features local-worker --bin drm-stdio-local-worker` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L126) |
-| `apps/desktop/src-tauri` | `cargo +1.100.1 test --release --locked` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L131) |
-| `apps/desktop/src-tauri` | `cargo +1.100.1 build --release --locked` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L134) |
-| `apps/desktop` | `npm exec --yes --package=@tauri-apps/cli@2.8.4 -- tauri build --bundles nsis` | [проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L143) |
+| 1 | `apps/desktop/src-tauri` | `cargo +1.100.1 metadata --locked --format-version 1 --no-deps` |
+| 2 | `apps/desktop` | `npm ci --prefer-offline` |
+| 3 | `apps/desktop` | `npm run build` |
+| 4 | `apps/desktop` | `python scripts/make_icon.py` |
+| 5 | `apps/desktop/src-tauri` | `cargo +1.100.1 fetch --locked --target x86_64-pc-windows-msvc` |
+| 6 | `.` | `cargo +1.100.1 fetch --manifest-path tools/llama-native/Cargo.toml --locked --target x86_64-pc-windows-msvc` |
+| 7 | `.` | `cargo +1.100.1 build --manifest-path tools/llama-native/Cargo.toml --release --locked --offline --features local-worker,vulkan --bin drm-stdio-local-worker` |
+| 8 | `apps/desktop/src-tauri` | Создать каталог `binaries` |
+| 9 | `.` | Скопировать `.dbm-vk/release/drm-stdio-local-worker.exe` в `apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe` |
+| 10 | `apps/desktop/src-tauri` | `cargo +1.100.1 test --release --locked` |
+| 11 | `apps/desktop/src-tauri` | `cargo +1.100.1 build --release --locked` |
+| 12 | `apps/desktop` | `npm exec --yes --package=@tauri-apps/cli@2.8.4 -- tauri build --bundles nsis` |
 
-После сборки нативного worker и перед тестами и сборкой desktop нужно создать `apps/desktop/src-tauri/binaries` и скопировать `tools/llama-native/target/release/drm-stdio-local-worker.exe` в `apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe` ([проверенные строки 127–128](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L127-L128)). Использовать файловые операции, а не shell-конкатенацию. Команды fetch выше непосредственно используют онлайн-запасной вариант workflow; режим offline-first необязателен. Не запускать сборку offline, пока зависимости из lockfile не получены. Frontend-сборка вызывает визуальную проверку, `tsc --noEmit` и `build.mjs` ([package.json](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/apps/desktop/package.json#L6-L9)).
+Для шага 7 профиль задаёт `LLAMA_BUILD_SHARED_LIBS=0`, `GGML_CCACHE=OFF`, `GGML_NATIVE=OFF`, `CMAKE_BUILD_PARALLEL_LEVEL=1`, `CMAKE_GENERATOR=Ninja`, `CARGO_TARGET_DIR=.dbm-vk` и `LIBCLANG_PATH`.
 
-## Результаты и приёмка исторического снимка
+Статус шагов в JSON — `UPDATED FROM PINNED WORKFLOW; NOT EXECUTED`, состояние `execution` — `NOT RUN`. Эти декларативные поля нельзя принимать за доказательство текущего production-прогона.
 
-- Desktop EXE: `apps/desktop/src-tauri/target/release/drmLLMstudio.exe`. Требовалось запустить с аргументом `--self-check` и кодом выхода 0 ([проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L135-L139)). Это не GUI- и не inference-тест.
-- Worker: пути выше. Подготовка portable-дистрибутива и полнота среды выполнения — `NOT VERIFIED`; отдельный desktop EXE нельзя выдавать за Portable-продукт. Portable-запуск блокировался до проверки размещения sidecar-файлов и приёмки среды выполнения.
-- NSIS: `apps/desktop/src-tauri/target/release/bundle/nsis/*.exe`; ровно один свежий установщик с SHA-256 ([проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L144-L154)). Имя файла не угадывается. Tauri config объявляет `externalBin` и цель NSIS ([источник](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/apps/desktop/src-tauri/tauri.conf.json#L26-L36)).
-- Workflow приёмки установленной CPU-версии использует изолированный каталог, фиксированные размер и хеш GGUF, установленные desktop и worker, `--product-acceptance`, отчёт модели, код 0 и префикс отчёта `PASS installed_cpu_gguf=1` ([проверено](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/desktop-candidate.yml#L155-L189)). Фактические установка, удаление, сохранность данных, GPU и локальная приёмка Windows 10 на момент снимка были `NOT RUN`. Изолированный набор проверки делегирован DBM-003.
-- Vulkan: [workflow](https://github.com/dreamkinRU/drmLLMstudio/blob/54a8246e9f14c7b99a2fcf0c8b59dcca8b240ec1/.github/workflows/vulkan-candidate.yml#L102-L129) проверяет только link-only-пробу `cargo +1.100.1 build --release --locked --offline --features vulkan --example vulkan_probe` в `tools/llama-native` после подготовки закреплённого SDK и MSVC/Ninja. Это не проверенный рецепт Vulkan desktop/NSIS; выполнение на GPU — `NOT RUN`.
-- Кэш был отключён в начальном движке; повторное использование скомпилированных результатов между ревизиями запрещено. Нельзя слепо наследовать пути или кэш исполнителя CI. Старый desktop README описывает диагностическую оболочку и устарел относительно workflow; приоритет у workflow.
+## Ожидаемые результаты
 
-## Схема
+| Тип | Путь |
+|---|---|
+| Desktop | `apps/desktop/src-tauri/target/release/drmLLMstudio.exe` |
+| Worker | `apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe` |
+| NSIS | `apps/desktop/src-tauri/target/release/bundle/nsis/*.exe`, ровно один установщик |
 
-`profile.schema.json` определяет декларативные доказательства команд и результаты, а не исполняемый экземпляр профиля. MASTER должен предоставить экземпляр и проверить его, разрешать пути внутри извлечённой рабочей копии, запрещать shell-строки и отклонять шаги `NOT VERIFIED`. Для npm на Windows требуется доверенная стратегия разрешения launcher (локально `NOT VERIFIED`). Автоматического выполнения из этого документа нет.
+## Обновление версии одной кнопкой
+
+В интерфейсе drmBuildManager кнопка **«Обновить версию»** получает точный SHA, показывает текущую и целевую ревизии и после одного подтверждения вызывает безопасное Git-обновление. Для этого профиля цель всегда равна указанному выше `sourceSha`.
+
+- Чистая рабочая копия переключается в detached HEAD без удаления локальной ветки.
+- При локальных изменениях создаётся отдельный worktree; исходные файлы и ветка сохраняются.
+- После обновления интерфейс заново проверяет совместимость профиля. Сборка запускается отдельной кнопкой или combined update/build.
+
+## Ограничения
+
+Текущий candidate использует нативный Rust-движок. Legacy .NET parser не поддерживает `repository`, `prerequisites`, `sourceRef` и текущий статус шагов; его `BuildEngine` дополнительно требует `VERIFIED` и не является путем выполнения текущего профиля. Полный production-прогон текущего HEAD, чистая Windows 10/11 и изолированная приёмка NSIS остаются отдельными release gates.

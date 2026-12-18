@@ -35,8 +35,10 @@ if($LASTEXITCODE) {throw 'new commit failed'}
 $target=(& git -C $source rev-parse HEAD).Trim()
 & git -C $source push origin main
 if($LASTEXITCODE) {throw 'target push failed'}
+& git -C $workspace update-ref -d refs/remotes/origin/main
+if($LASTEXITCODE) {throw 'bootstrap tracking ref cleanup failed'}
 $profile=@{
- sourceSha=$target
+ sourceRef='refs/remotes/origin/main'
  steps=@(@{operation='process';cwd='.';executable='rustc';args=@('main.rs','-o','fixture.exe')})
  outputs=@(@{kind='desktop';path='fixture.exe'})
 }|ConvertTo-Json -Depth 8
@@ -53,6 +55,7 @@ if($Dirty){
 # Isolate this scenario from the earlier fixture and persisted UI state.
 Remove-Item (Join-Path $root 'profiles/gui-fixture') -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $root 'profiles/drmllmstudio') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $root 'profiles/drmbuildmanager') -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $root 'projects.json') -Force -ErrorAction SilentlyContinue
 $proof=Join-Path $root "version-gui-acceptance$suffix.json"
 "DBM_CI_GUI_WORKSPACE=$workspace" >> $env:GITHUB_ENV

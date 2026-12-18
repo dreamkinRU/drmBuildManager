@@ -1,10 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "drmLLMstudio source-pinned build profile",
+  "title": "Source-pinned build profile for drmBuildManager and drmLLMstudio",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "sourceSha",
     "target",
     "steps",
     "outputs"
@@ -67,7 +66,8 @@
           "verification": {
             "enum": [
               "VERIFIED",
-              "NOT VERIFIED"
+              "NOT VERIFIED",
+              "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED"
             ]
           },
           "source": {
@@ -163,6 +163,52 @@
           }
         }
       }
+    },
+    "repository": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sourceRef": {
+      "type": "string",
+      "pattern": "^refs/(heads|remotes/origin|tags)/[A-Za-z0-9._/-]+$"
+    },
+    "prerequisites": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rust": {
+          "type": "string",
+          "minLength": 1
+        },
+        "vulkanSdk": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cmakeGenerator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nodeVersionFile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sdkSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
     }
-  }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "sourceSha"
+      ]
+    },
+    {
+      "required": [
+        "sourceRef"
+      ]
+    }
+  ]
 }
