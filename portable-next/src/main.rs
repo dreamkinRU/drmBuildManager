@@ -337,14 +337,15 @@ fn safe_relative(root:&Path,rel:&str)->Result<PathBuf,String>{
     use std::path::Component;
     let path=Path::new(rel);
     if path.is_absolute()||path.components().any(|c|!matches!(c,Component::Normal(_)|Component::CurDir)){return Err("Некорректный относительный путь в профиле".into())}
-    let full=root.join(path);
+    let canonical_root=root.canonicalize().map_err(|e|format!("Путь проекта {}: {e}",root.display()))?;
+    let full=canonical_root.join(path);
     // Resolve the closest existing ancestor too, including a symlink/junction
     // above a not-yet-created output file.
     for ancestor in full.ancestors(){
         match std::fs::symlink_metadata(ancestor){
             Ok(_)=>{
                 let canonical=ancestor.canonicalize().map_err(|e|e.to_string())?;
-                if !canonical.starts_with(root){return Err("Выход за пределы проекта".into())}
+                if !canonical.starts_with(&canonical_root){return Err(format!("Выход за пределы проекта: {} (root {})",canonical.display(),canonical_root.display()))}
                 break;
             }
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
@@ -354,6 +355,13 @@ fn safe_relative(root:&Path,rel:&str)->Result<PathBuf,String>{
     Ok(full)
 }
 
+#[test]
+fn safe_relative_accepts_external_root(){
+    let root=std::env::temp_dir().canonicalize().unwrap();
+    let plain=external_path(&root);
+    assert_eq!(safe_relative(&plain,"not-yet-created").unwrap(),root.join("not-yet-created"));
+    assert!(safe_relative(&plain,"../escape").is_err());
+}
 fn verify_outputs(root:&Path, outputs:&[BuildOutput])->Result<Vec<(PathBuf,u64)>,String>{
     if outputs.is_empty(){return Err("Профиль не содержит выходных файлов".into())}
     let mut result=Vec::new();
