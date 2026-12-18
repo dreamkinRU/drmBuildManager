@@ -635,6 +635,37 @@ function Ensure-Tool($exe,$folder,$relative,$url,$sha,$nested){
   Move-Item -LiteralPath $source -Destination $dest
  } finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
 }
+$rust=Join-Path $env:DBM_DEPENDENCIES 'rust'
+if(!(Test-Path (Join-Path $rust 'bin\cargo.exe')) -and !(Get-Command cargo.exe -ErrorAction SilentlyContinue)){
+ $stage=Join-Path $env:DBM_DEPENDENCIES ([guid]::NewGuid().ToString())
+ New-Item -ItemType Directory -Path $stage | Out-Null
+ try {
+  $url='https://static.rust-lang.org/dist/rust-1.100.1-x86_64-pc-windows-msvc.tar.xz'
+  $archive=Join-Path $stage 'rust.tar.xz'
+  Invoke-WebRequest -UseBasicParsing -Uri ($url+'.sha256') -OutFile ($archive+'.sha256')
+  $sha=((Get-Content -LiteralPath ($archive+'.sha256') -Raw).Trim() -split '\s+')[0]
+  if($sha -notmatch '^[a-fA-F0-9]{64}$'){throw 'Invalid Rust checksum'}
+  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
+  if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $sha){throw 'Rust SHA256 mismatch'}
+  & tar.exe -xf $archive -C $stage
+  if($LASTEXITCODE -ne 0){throw 'Rust extraction failed'}
+  $source=Join-Path $stage 'rust-1.100.1-x86_64-pc-windows-msvc'
+  $prefix=Join-Path $stage 'prefix'
+  New-Item -ItemType Directory -Path $prefix | Out-Null
+  foreach($component in @('rustc','cargo','rust-std-x86_64-pc-windows-msvc')){
+   $part=Join-Path $source $component
+   if(!(Test-Path $part)){throw "Rust component missing: $component"}
+   foreach($entry in Get-ChildItem -LiteralPath $part -Directory){
+    Copy-Item -LiteralPath $entry.FullName -Destination $prefix -Recurse -Force
+   }
+  }
+  if(!(Test-Path (Join-Path $prefix 'bin\cargo.exe')) -or !(Test-Path (Join-Path $prefix 'bin\rustc.exe'))){throw 'Rust toolchain incomplete'}
+  & (Join-Path $prefix 'bin\rustc.exe') --version
+  if($LASTEXITCODE -ne 0){throw 'Rust compiler failed'}
+  if(Test-Path $rust){throw 'Existing Rust directory incomplete'}
+  Move-Item -LiteralPath $prefix -Destination $rust
+ } finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
+}
 Ensure-Tool 'cmake.exe' 'cmake' 'bin\cmake.exe' 'https://github.com/Kitware/CMake/releases/download/v4.1.3/cmake-4.1.3-windows-x86_64.zip' '010d496453fdc5d11f88dbbcc0a5e54c5db7d9e04e008f516087d9d163301d89' 'cmake-4.1.3-windows-x86_64'
 Ensure-Tool 'ninja.exe' 'ninja' 'ninja.exe' 'https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-win.zip' '26a40fa8595694dec2fad4911e62d29e10525d2133c9a4230b66397774ae25bf' ''
 "#;
