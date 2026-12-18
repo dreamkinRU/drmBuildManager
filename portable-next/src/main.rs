@@ -734,6 +734,30 @@ Ensure-Tool 'ninja.exe' 'ninja' 'ninja.exe' 'https://github.com/ninja-build/ninj
     Ok(())
 }
 #[cfg(windows)]
+fn valid_vulkan_sdk(p:&Path)->bool{
+    p.join("Include/vulkan/vulkan.h").is_file() && p.join("Lib/vulkan-1.lib").is_file() && p.join("Bin/glslc.exe").is_file()
+}
+#[cfg(windows)]
+fn discover_vulkan_sdk()->Option<PathBuf>{
+    let mut candidates=Vec::new();
+    if let Some(p)=std::env::var_os("VULKAN_SDK"){candidates.push(PathBuf::from(p));}
+    if let Ok(p)=config_file("dependencies"){candidates.push(p.join("vulkan"));candidates.push(p.join("vulkan").join("1.4.363.1"));}
+    for drive in 'C'..='Z'{
+        let root=PathBuf::from(format!("{drive}:\\VulkanSDK"));
+        if let Ok(entries)=std::fs::read_dir(root){
+            let mut versions:Vec<_>=entries.flatten().map(|e|e.path()).collect();
+            versions.sort();versions.reverse();candidates.extend(versions);
+        }
+    }
+    candidates.into_iter().find(|p|valid_vulkan_sdk(p))
+}
+#[cfg(windows)]
+fn prepare_vulkan_sdk(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<PathBuf,String>{
+    if let Some(p)=discover_vulkan_sdk(){return Ok(p)}
+    let _=(state,report);
+    Err("Vulkan SDK не найден: необходимы Include/vulkan/vulkan.h, Lib/vulkan-1.lib и Bin/glslc.exe. Автоматическая компактная загрузка пока недоступна.".into())
+}
+#[cfg(windows)]
 fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString)>,String>{
     let deps=config_file("dependencies")?;
     let cache=config_file("cache")?;
@@ -796,7 +820,17 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
         None=>None
     };
     #[cfg(windows)]
-    let portable_env=portable_environment(&report)?;
+    let mut portable_env=portable_environment(&report)?;
+    #[cfg(windows)]
+    if build.steps.iter().any(|s|s.args.iter().any(|a|a.split(',').any(|f|f=="vulkan"))){
+        let sdk=prepare_vulkan_sdk(&state,&report)?;
+        report("info",format!("VULKAN_SDK: {}",sdk.display()),0);
+        if let Some((_,path))=portable_env.iter_mut().find(|(k,_)|k=="PATH"){
+            let paths=std::iter::once(sdk.join("Bin")).chain(std::env::split_paths(path));
+            *path=std::env::join_paths(paths).map_err(|e|e.to_string())?;
+        }
+        portable_env.push(("VULKAN_SDK".into(),sdk.into_os_string()));
+    }
     let total=build.steps.len();
     let build_started=std::time::Instant::now();
     report("info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
