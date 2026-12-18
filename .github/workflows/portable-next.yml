@@ -18,8 +18,26 @@ jobs:
   portable:
     runs-on: windows-latest
     timeout-minutes: 25
+    outputs:
+      production: ${{ steps.scope.outputs.production }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select production scope
+        id: scope
+        shell: pwsh
+        run: |
+          $required=$true
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $event=Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+            $base=$event.pull_request.base.sha
+            $head=$event.pull_request.head.sha
+            $changed=@(git diff --name-only "$base...$head")
+            if ($LASTEXITCODE) { throw 'Cannot determine changed paths' }
+            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|Cargo\.(toml|lock)$)|^profiles/drmllmstudio/|^tests/native/|^\.github/workflows/' })
+          }
+          "production=$($required.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -55,6 +73,17 @@ jobs:
           @{bytes=$exe.Length;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILE INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
           Copy-Item native-fixture/build.log portable-dist/fixture-build.log
           Get-Content portable-dist/evidence.json
+      - name: Publish exact Builder input for Production
+        if: steps.scope.outputs.production == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: builder-production-input
+          path: |
+            portable-dist/drmbuildmanager.exe
+            portable-dist/profiles/drmllmstudio/profile.json
+            portable-dist/drmBuildManager-Portable-win-x64.zip
+            portable-dist/evidence.json
+          if-no-files-found: error
       - name: Prepare source-pinned Git fixture and GUI profile
         shell: pwsh
         run: ./tests/native/prepare-gui-fixture.ps1 -Evidence portable-dist
@@ -90,3 +119,10 @@ jobs:
           name: native-portable-preview
           path: portable-dist/
           if-no-files-found: error
+
+  production:
+    needs: portable
+    if: needs.portable.outputs.production == 'true'
+    uses: ./.github/workflows/studio-production.yml
+    with:
+      reuse_builder: true

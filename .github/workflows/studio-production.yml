@@ -1,17 +1,16 @@
 name: Studio production acceptance
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/studio-production.yml'
-      - 'profiles/drmllmstudio/profile.json'
-      - 'tests/native/prepare-studio.ps1'
-      - 'tests/native/five-gate-acceptance.ps1'
-      - 'portable-next/src/**'
-      - 'tests/native/compact-clang.ps1'
-      - 'tests/native/compact-vulkan.ps1'
-      - 'tests/native/capture-window.ps1'
-      - 'portable-next/Cargo.lock'
-      - 'portable-next/Cargo.toml'
+  workflow_call:
+    inputs:
+      parallelism:
+        type: string
+        default: '1'
+      repeat:
+        type: boolean
+        default: false
+      reuse_builder:
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       parallelism:
@@ -36,14 +35,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: inputs.reuse_builder != true
         with:
           workspaces: portable-next
       - name: Validate frontend syntax
         shell: pwsh
         run: node --check portable-next/ui/app.js
       - name: Compile native desktop
+        if: inputs.reuse_builder != true
         run: cargo build --release --manifest-path portable-next/Cargo.toml
       - name: Stage portable EXE, profile, ZIP and size evidence
+        if: inputs.reuse_builder != true
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force portable-dist/profiles/drmllmstudio | Out-Null
@@ -57,6 +59,18 @@ jobs:
           $hash=(Get-FileHash $exe.FullName).Hash
           @{bytes=$exe.Length;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILE INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
           Get-Content portable-dist/evidence.json
+      - name: Reuse exact native Builder executable
+        if: inputs.reuse_builder == true
+        uses: actions/download-artifact@v4
+        with:
+          name: builder-production-input
+          path: portable-dist
+      - name: Verify reused Builder hash
+        if: inputs.reuse_builder == true
+        shell: pwsh
+        run: |
+          $e=Get-Content portable-dist/evidence.json -Raw | ConvertFrom-Json
+          if ((Get-FileHash portable-dist/drmbuildmanager.exe).Hash -ne $e.sha256) { throw 'Builder hash mismatch' }
       - uses: actions/cache@v4
         with:
           path: |
