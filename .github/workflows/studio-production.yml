@@ -28,6 +28,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: Test pinned Studio cache invalidation
+        run: python tests/native/test-studio-times.py
       - name: Validate frontend syntax
         run: node --check portable-next/ui/app.js
       - name: Find successful Fast artifact for this revision
@@ -107,15 +109,29 @@ jobs:
       - name: Prepare pinned Studio and compiler tools
         shell: pwsh
         run: ./tests/native/prepare-studio.ps1
+      - name: Identify runner image for native outputs
+        shell: pwsh
+        run: |
+          if (!$env:ImageVersion) { throw 'Missing Windows runner image version' }
+          "STUDIO_IMAGE=$env:ImageVersion" >> $env:GITHUB_ENV
       - uses: actions/cache@v4
         id: studio-target
         with:
           path: |
             ${{ runner.temp }}/studio/.dbm-vk
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
-          key: studio-compiled-compact-vulkan-v3-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
-      - name: Restore tracked Rust timestamps on exact profile cache hit
-        if: steps.studio-target.outputs.cache-hit == 'true'
+          key: studio-compiled-compact-vulkan-v4-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+      - name: Seed from the previous pinned target on the original runner image
+        if: steps.studio-target.outputs.cache-hit != 'true' && env.STUDIO_IMAGE == '20261213.340.1'
+        uses: actions/cache/restore@v4
+        id: seed
+        with:
+          path: |
+            ${{ runner.temp }}/studio/.dbm-vk
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
+          key: studio-compiled-compact-vulkan-v3-${{ runner.os }}--${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+      - name: Restore clean tracked inputs on an exact target hit
+        if: steps.studio-target.outputs.cache-hit == 'true' || steps.seed.outputs.cache-hit == 'true'
         shell: pwsh
         run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json
       - name: Restore or provision and verify compact LLVM
@@ -152,7 +168,9 @@ jobs:
         with:
           path: ${{ steps.nsis.outputs.path }}
           key: studio-nsis-v1-${{ runner.os }}-${{ runner.arch }}-tauri-${{ steps.nsis.outputs.version }}
-      - name: Select benchmark parallelism
+      - name: Prepare CI profile and require a freshly bundled installer
+        env:
+          MATCHED_TARGET: ${{ steps.studio-target.outputs.cache-hit }}
         shell: pwsh
         run: |
           $path='portable-dist/profiles/drmllmstudio/profile.json'
@@ -160,8 +178,23 @@ jobs:
           foreach($step in $profile.steps) {
             if ($step.env -and $step.env.CMAKE_BUILD_PARALLEL_LEVEL) { $step.env.CMAKE_BUILD_PARALLEL_LEVEL='${{ env.BUILD_PARALLELISM }}' }
           }
+          $tauri=Join-Path $env:DBM_CI_GUI_WORKSPACE 'apps/desktop/src-tauri'
+          $bundle=Join-Path $tauri 'target/release/bundle/nsis'
+          if (Test-Path $bundle) { Get-ChildItem $bundle -File -Filter '*.exe' | Remove-Item -Force }
+          if ($env:MATCHED_TARGET -eq 'true') {
+            # Only the disposable CI profile gets this check, after frontend/icon/worker generation.
+            $script=(Resolve-Path tests/native/restore-studio-times.py).Path
+            $guard=@{operation='process';cwd='.';executable='python';args=@($script,'.',(Resolve-Path $path).Path,'check')}
+            $profile.steps=@(foreach ($step in $profile.steps) {
+              if ($step.executable -eq 'cargo' -and $step.args -contains 'test') { $guard }
+              $step
+            })
+          }
           [IO.File]::WriteAllText((Resolve-Path $path).Path,($profile | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
       - name: Build and launch actual Studio through GUI
+        env:
+          CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true' || steps.seed.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
+          npm_config_prefer_offline: 'true'
         shell: pwsh
         run: |
           $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -175,6 +208,7 @@ jobs:
         env:
           NSIS_ROOT: ${{ steps.nsis.outputs.path }}
           TARGET_HIT: ${{ steps.studio-target.outputs.cache-hit }}
+          SEED_HIT: ${{ steps.seed.outputs.cache-hit }}
           NSIS_HIT: ${{ steps.nsis-cache.outputs.cache-hit }}
         run: |
           $tools = foreach ($name in 'makensis.exe','Plugins/x86-unicode/additional/nsis_tauri_utils.dll') {
@@ -186,6 +220,10 @@ jobs:
           $lines = Get-Content -LiteralPath $log.FullName
           $metrics = [ordered]@{
             target_hit=($env:TARGET_HIT -eq 'true')
+            seed_hit=($env:SEED_HIT -eq 'true')
+            input_checks=@($lines -match 'generated inputs')
+            timings=@($lines -match '^\[timing\]')
+            dirty=@($lines -match 'stale:|dirty for|fingerprint error' | Select-Object -First 30)
             compile_steps=@($lines -match '\bCompiling\s')
             nsis_hit=($env:NSIS_HIT -eq 'true')
             nsis_downloads=@($lines -match 'Downloading .*nsis').Count
@@ -215,6 +253,10 @@ jobs:
       - name: Verify five sequential production acceptance gates
         shell: pwsh
         run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE
+      - name: Pair generated input hashes with the validated target cache
+        if: steps.studio-target.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json record
       - name: Capture layout preview (static browser render)
         if: inputs.repeat == true
         continue-on-error: true

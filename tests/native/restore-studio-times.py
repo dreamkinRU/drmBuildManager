@@ -1,4 +1,5 @@
-"""Restore timestamps only for clean Rust inputs of the exact cached Studio pin."""
+"""Preserve Cargo freshness in the disposable, pinned Studio CI checkout."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,27 +7,80 @@ import subprocess
 import sys
 
 
-def restore(root, pin):
-    def git(*args):
-        return subprocess.check_output(["git", "-C", str(root), *args])
+DESKTOP = Path("apps/desktop")
+TAURI = DESKTOP / "src-tauri"
+MANIFEST = TAURI / "target/dbm-generated-v1.json"
 
-    if git("rev-parse", "HEAD").decode().strip() != pin:
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", str(root), *args])
+
+
+def verify(root, pin):
+    if git(root, "rev-parse", "HEAD").decode().strip() != pin:
         raise ValueError("Studio checkout does not match the cached profile")
-    git("diff", "--quiet", "HEAD", "--")
-    stamp = int(git("show", "-s", "--format=%ct", "HEAD"))
+    git(root, "diff", "--quiet", "HEAD", "--")
+    return int(git(root, "show", "-s", "--format=%ct", "HEAD"))
+
+
+def set_time(path, stamp):
+    os.utime(path, (path.stat().st_atime, stamp))
+
+
+def restore(root, pin):
+    stamp = verify(root, pin)
     count = 0
-    for name in git("ls-files", "-z", "--", "*.rs", "Cargo.toml", "*/Cargo.toml",
-                    "Cargo.lock", "*/Cargo.lock").split(b"\0"):
+    # Cargo also tracks include_str!("schema.sql") and Tauri configuration.
+    for name in git(root, "ls-files", "-z", "--", "*.rs", "Cargo.toml", "*/Cargo.toml",
+                    "Cargo.lock", "*/Cargo.lock", "crates/", TAURI.as_posix() + "/",
+                    "apps/desktop/launch-trust/").split(b"\0"):
         if not name:
             continue
         path = root / name.decode("utf-8")
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
             continue
-        os.utime(path, (path.stat().st_atime, stamp))
+        set_time(path, stamp)
         count += 1
-    print(f"Restored {count} tracked Rust input timestamps for {pin}")
+    print(f"Restored {count} tracked build input timestamps for {pin}")
+
+
+def generated(root, pin, record):
+    """Match the entire generated input set against the same target archive."""
+    stamp = verify(root, pin)
+    dist = root / DESKTOP / "dist"
+    paths = [root / TAURI / "icons/icon.ico",
+             root / TAURI / "binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"]
+    if not (dist / "index.html").is_file():
+        raise ValueError("Desktop distribution missing")
+    paths.extend(dist.rglob("*"))
+    paths.append(dist)
+    files = {}
+    for path in paths:
+        if path.is_symlink() or not path.resolve(strict=True).is_relative_to(root):
+            raise ValueError(f"Unexpected generated input: {path}")
+        key = path.relative_to(root).as_posix()
+        if path.is_dir():
+            files[key] = None
+        else:
+            with path.open("rb") as stream:
+                files[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+    current = {"pin": pin, "files": files}
+    manifest = root / MANIFEST
+    if record:
+        manifest.write_text(json.dumps(current, sort_keys=True), encoding="utf-8")
+        print(f"Recorded {len(files)} generated inputs with the Studio target")
+    elif not manifest.is_file() or json.loads(manifest.read_text(encoding="utf-8")) != current:
+        print("Generated inputs changed or unknown, leaving timestamps fresh")
+    else:
+        for path in paths:
+            set_time(path, stamp)
+        print(f"Verified {len(files)} generated inputs against cached SHA256 manifest")
 
 
 if __name__ == "__main__":
-    profile = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8-sig"))
-    restore(Path(sys.argv[1]).resolve(), profile["sourceSha"])
+    root = Path(sys.argv[1]).resolve()
+    pin = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8-sig"))["sourceSha"]
+    if len(sys.argv) == 3:
+        restore(root, pin)
+    else:
+        generated(root, pin, {"record": True, "check": False}[sys.argv[3]])
