@@ -608,7 +608,15 @@ try {
  if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb'){throw 'libclang SHA256 mismatch'}
  $source=Join-Path $stage 'out'
  Expand-Archive -LiteralPath $archive -DestinationPath $source
- if(!(Test-Path (Join-Path $source 'clang\native\libclang.dll'))){throw 'Compact archive missing libclang.dll'}
+ $dll=Get-ChildItem -LiteralPath $source -Recurse -File | Where-Object {$_.Name -in @('libclang.dll','clang.dll')} | Select-Object -First 1
+ if(!$dll){throw ('Compact archive missing clang DLL; files: '+((Get-ChildItem -LiteralPath $source -Recurse -File | Select-Object -ExpandProperty Name) -join ', '))}
+ Write-Output ("Found clang library: "+$dll.FullName)
+ $normalized=Join-Path $stage 'normalized'
+ $native=Join-Path $normalized 'clang\native'
+ New-Item -ItemType Directory -Path $native -Force | Out-Null
+ Copy-Item -Path (Join-Path $dll.DirectoryName '*') -Destination $native -Recurse -Force
+ if($dll.Name -eq 'clang.dll'){Copy-Item -LiteralPath (Join-Path $native 'clang.dll') -Destination (Join-Path $native 'libclang.dll')}
+ $source=$normalized
  if(Test-Path $dest){Move-Item -LiteralPath $dest -Destination ($dest+'.incomplete-'+[guid]::NewGuid().ToString())}
  Move-Item -LiteralPath $source -Destination $dest
  Write-Output 'Compact libclang ready'
