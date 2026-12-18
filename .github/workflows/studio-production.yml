@@ -1,16 +1,5 @@
 name: Studio production acceptance
 on:
-  workflow_call:
-    inputs:
-      parallelism:
-        type: string
-        default: '1'
-      repeat:
-        type: boolean
-        default: false
-      reuse_builder:
-        type: boolean
-        default: true
   workflow_dispatch:
     inputs:
       parallelism:
@@ -35,17 +24,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        if: inputs.reuse_builder != true
         with:
           workspaces: portable-next
       - name: Validate frontend syntax
         shell: pwsh
         run: node --check portable-next/ui/app.js
       - name: Compile native desktop
-        if: inputs.reuse_builder != true
         run: cargo build --release --manifest-path portable-next/Cargo.toml
       - name: Stage portable EXE, profile, ZIP and size evidence
-        if: inputs.reuse_builder != true
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force portable-dist/profiles/drmllmstudio | Out-Null
@@ -59,18 +45,6 @@ jobs:
           $hash=(Get-FileHash $exe.FullName).Hash
           @{bytes=$exe.Length;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILE INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
           Get-Content portable-dist/evidence.json
-      - name: Reuse exact native Builder executable
-        if: inputs.reuse_builder == true
-        uses: actions/download-artifact@v4
-        with:
-          name: builder-production-input
-          path: portable-dist
-      - name: Verify reused Builder hash
-        if: inputs.reuse_builder == true
-        shell: pwsh
-        run: |
-          $e=Get-Content portable-dist/evidence.json -Raw | ConvertFrom-Json
-          if ((Get-FileHash portable-dist/drmbuildmanager.exe).Hash -ne $e.sha256) { throw 'Builder hash mismatch' }
       - uses: actions/cache@v4
         with:
           path: |
@@ -97,7 +71,7 @@ jobs:
             ${{ runner.temp }}/studio/.dbm-vk
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
           key: studio-compiled-compact-vulkan-v3-${{ runner.os }}-${{ env.ImageVersion }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
-      - name: Provision and verify compact LLVM from empty directory
+      - name: Restore or provision and verify compact LLVM
         shell: pwsh
         run: |
           $env:DBM_DEPENDENCIES=(Join-Path (Resolve-Path portable-dist).Path 'dependencies')
@@ -173,4 +147,11 @@ jobs:
         with:
           name: studio-production-evidence
           path: portable-dist/
+          if-no-files-found: error
+      - name: Publish accepted Portable ZIP
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accepted-builder-portable
+          path: portable-dist/drmBuildManager-Portable-win-x64.zip
           if-no-files-found: error

@@ -1,12 +1,11 @@
-name: Native Portable fast
+name: Builder fast checks and regression
 on:
   pull_request:
     paths:
-      - 'tests/native/**'
       - 'portable-next/**'
       - 'profiles/**'
+      - 'tests/native/**'
       - '.github/workflows/**'
-      - '.github/workflows/portable-next.yml'
   push:
     branches: [main]
     paths:
@@ -14,39 +13,62 @@ on:
       - 'profiles/**'
       - '.github/workflows/**'
   workflow_dispatch:
+    inputs:
+      regression:
+        description: Run full native regression suite
+        type: boolean
+        default: true
+concurrency:
+  group: builder-fast-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
-  portable:
+  fast:
     runs-on: windows-latest
     timeout-minutes: 25
     outputs:
-      production: ${{ steps.scope.outputs.production }}
+      regression: ${{ steps.scope.outputs.regression }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Select production scope
+      - name: Select regression scope
         id: scope
         shell: pwsh
         run: |
           $required=$true
           if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
             $event=Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
-            $base=$event.pull_request.base.sha
+            $before=$event.before
+            if (!$before) { $before=$event.pull_request.base.sha }
             $head=$event.pull_request.head.sha
-            $changed=@(git diff --name-only "$base...$head")
+            $changed=@(git diff --name-only $before $head)
             if ($LASTEXITCODE) { throw 'Cannot determine changed paths' }
-            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|Cargo\.(toml|lock)$)|^profiles/drmllmstudio/|^tests/native/|^\.github/workflows/' })
+            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/native/|^\.github/workflows/' })
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $required=[bool](ConvertFrom-Json '${{ inputs.regression }}')
           }
-          "production=$($required.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "regression=$($required.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: portable-next
       - name: Validate frontend syntax
-        shell: pwsh
         run: node --check portable-next/ui/app.js
+      - name: Check Rust compilation
+        run: cargo check --locked --manifest-path portable-next/Cargo.toml
+  regression:
+    needs: fast
+    if: needs.fast.outputs.regression == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: portable-next
       - name: Test native build engine and process supervisor
-        run: cargo test --release --manifest-path portable-next/Cargo.toml -- --nocapture
+        run: cargo test --release --locked --manifest-path portable-next/Cargo.toml -- --nocapture
       - name: Build and execute Rust fixture
         shell: pwsh
         run: |
@@ -57,7 +79,7 @@ jobs:
           & native-fixture/target/release/dbm_fixture.exe
           if ($LASTEXITCODE -ne 0) { throw 'Fixture launch failed' }
       - name: Compile native desktop
-        run: cargo build --release --manifest-path portable-next/Cargo.toml
+        run: cargo build --release --locked --manifest-path portable-next/Cargo.toml
       - name: Stage portable EXE, profile, ZIP and size evidence
         shell: pwsh
         run: |
@@ -71,19 +93,7 @@ jobs:
           Compress-Archive -Path portable-dist/drmbuildmanager.exe,portable-dist/profiles -DestinationPath portable-dist/drmBuildManager-Portable-win-x64.zip
           $hash=(Get-FileHash $exe.FullName).Hash
           @{bytes=$exe.Length;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILE INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
-          Copy-Item native-fixture/build.log portable-dist/fixture-build.log
           Get-Content portable-dist/evidence.json
-      - name: Publish exact Builder input for Production
-        if: steps.scope.outputs.production == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: builder-production-input
-          path: |
-            portable-dist/drmbuildmanager.exe
-            portable-dist/profiles/drmllmstudio/profile.json
-            portable-dist/drmBuildManager-Portable-win-x64.zip
-            portable-dist/evidence.json
-          if-no-files-found: error
       - name: Prepare source-pinned Git fixture and GUI profile
         shell: pwsh
         run: ./tests/native/prepare-gui-fixture.ps1 -Evidence portable-dist
@@ -116,13 +126,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-portable-preview
+          name: native-regression-evidence
           path: portable-dist/
           if-no-files-found: error
-
-  production:
-    needs: portable
-    if: needs.portable.outputs.production == 'true'
-    uses: ./.github/workflows/studio-production.yml
-    with:
-      reuse_builder: true
