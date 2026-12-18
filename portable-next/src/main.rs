@@ -662,13 +662,41 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
     let cache=config_file("cache")?;
     let temp=cache.join("temp");
     for p in [&deps,&cache,&temp]{std::fs::create_dir_all(p).map_err(|e|e.to_string())?;}
+    let mut compiler_env=Vec::new();
+    if let Some(pf)=std::env::var_os("ProgramFiles(x86)"){
+        let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
+        if vswhere.is_file(){
+            if let Ok(out)=Command::new(vswhere).args(["-latest","-products","*","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-property","installationPath"]).output(){
+                if out.status.success(){
+                    let root=String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    let vc=PathBuf::from(root).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
+                    if vc.is_file(){
+                        let command=format!("call \"{}\" >nul && set",vc.display());
+                        if let Ok(out)=Command::new("cmd.exe").args(["/d","/c",&command]).output(){
+                            if out.status.success(){
+                                for line in String::from_utf8_lossy(&out.stdout).lines(){
+                                    if let Some((key,value))=line.split_once('='){
+                                        if ["PATH","INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion","VCINSTALLDIR","VSINSTALLDIR","UniversalCRTSdkDir","UCRTVersion"].iter().any(|k|k.eq_ignore_ascii_case(key)){
+                                            compiler_env.push((key.to_owned(),std::ffi::OsString::from(value)));
+                                        }
+                                    }
+                                }
+                                report("info",format!("MSVC: {}",vc.display()),0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut paths=Vec::new();
     for p in [deps.join("rust").join("bin"),deps.join("cmake").join("bin"),deps.join("ninja"),deps.join("node"),deps.join("python")]{
         if p.is_dir(){paths.push(p);}
     }
-    if let Some(p)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&p));}
+    if let Some(p)=compiler_env.iter().find(|(k,_)|k.eq_ignore_ascii_case("PATH")).map(|(_,v)|v.clone()).or_else(||std::env::var_os("PATH")){paths.extend(std::env::split_paths(&p));}
     let path=std::env::join_paths(paths).map_err(|e|e.to_string())?;
     let mut env=vec![("PATH".into(),path.clone()),("TEMP".into(),temp.clone().into_os_string()),("TMP".into(),temp.into_os_string()),("CMAKE_BUILD_PARALLEL_LEVEL".into(),"1".into())];
+    env.extend(compiler_env.into_iter().filter(|(k,_)|!k.eq_ignore_ascii_case("PATH")));
     // Preserve existing rustup toolchains unless a complete portable toolchain is present.
     let rust=deps.join("rust");
     if rust.join("bin").join("cargo.exe").is_file()&&rust.join("bin").join("rustc.exe").is_file(){
