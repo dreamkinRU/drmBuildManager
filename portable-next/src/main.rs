@@ -596,6 +596,7 @@ try {
         std::thread::sleep(Duration::from_millis(200));
     };
     for t in readers{let _=t.join();}
+    if !status.success(){return Err(format!("Portable LLVM: {status}"))}
     discover_clang(hint).ok_or_else(||format!("LLVM libclang не найден после распаковки ({status})."))
 }
 #[cfg(test)]
@@ -607,12 +608,42 @@ fn clang_resolver_skips_missing_directory(){
     assert_eq!(clang_directory([root.join("missing"),root.clone()]),Some(root.clone()));
     std::fs::remove_dir_all(root).unwrap();
 }
+#[cfg(windows)]
+fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString)>,String>{
+    let deps=config_file("dependencies")?;
+    let cache=config_file("cache")?;
+    let temp=cache.join("temp");
+    for p in [&deps,&cache,&temp]{std::fs::create_dir_all(p).map_err(|e|e.to_string())?;}
+    let mut paths=Vec::new();
+    for p in [deps.join("rust").join("bin"),deps.join("cmake").join("bin"),deps.join("ninja"),deps.join("node"),deps.join("python")]{
+        if p.is_dir(){paths.push(p);}
+    }
+    if let Some(p)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&p));}
+    let path=std::env::join_paths(paths).map_err(|e|e.to_string())?;
+    let mut env=vec![("PATH".into(),path.clone()),("TEMP".into(),temp.clone().into_os_string()),("TMP".into(),temp.into_os_string()),("CMAKE_BUILD_PARALLEL_LEVEL".into(),"1".into())];
+    // Preserve existing rustup toolchains unless a complete portable toolchain is present.
+    let rust=deps.join("rust");
+    if rust.join("bin").join("cargo.exe").is_file()&&rust.join("bin").join("rustc.exe").is_file(){
+        let cargo=cache.join("cargo");std::fs::create_dir_all(&cargo).map_err(|e|e.to_string())?;
+        env.push(("CARGO_HOME".into(),cargo.into_os_string()));
+    }
+    for tool in ["cargo.exe","rustc.exe","cmake.exe","ninja.exe","cl.exe"]{
+        let found=std::env::split_paths(&path).any(|p|p.join(tool).is_file());
+        report("info",format!("Environment Doctor: {tool}: {}",if found{"PATH OK"}else{"не найден в PATH"}),0);
+    }
+    let sdk=std::env::var_os("WindowsSdkDir").map(PathBuf::from).or_else(||std::env::var_os("ProgramFiles(x86)").map(|p|PathBuf::from(p).join("Windows Kits").join("10")));
+    report("info",format!("Windows SDK: {}",sdk.filter(|p|p.join("Include").is_dir()).map(|p|p.display().to_string()).unwrap_or_else(||"не обнаружен".into())),0);
+    report("info",format!("Portable cache: {}",cache.display()),0);
+    Ok(env)
+}
 fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,launch:bool,report:Reporter)->Result<(),String>{
     #[cfg(windows)]
     let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
         Some(hint)=>{let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
         None=>None
     };
+    #[cfg(windows)]
+    let portable_env=portable_environment(&report)?;
     let total=build.steps.len();
     let build_started=std::time::Instant::now();
     report("info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
@@ -628,6 +659,8 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 let executable=if step.executable=="npm"{"npm.cmd"}else{step.executable.as_str()};
                 let mut cmd=Command::new(executable);
                 cmd.args(&step.args).current_dir(&cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
+                #[cfg(windows)]
+                cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
                 let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
                 #[cfg(windows)]
