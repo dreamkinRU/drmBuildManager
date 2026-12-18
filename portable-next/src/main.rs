@@ -521,7 +521,62 @@ fn copy_if_changed(from:&Path,to:&Path)->std::io::Result<bool>{
     std::fs::copy(from,to)?;
     Ok(true)
 }
+// Resolve the actual DLL, not a CI-specific directory.
+fn clang_directory(candidates: impl IntoIterator<Item=PathBuf>)->Option<PathBuf>{
+    candidates.into_iter().find(|p|p.join("libclang.dll").is_file()||p.join("clang.dll").is_file())
+}
+#[cfg(windows)]
+fn discover_clang(hint:&str)->Option<PathBuf>{
+    let mut paths=Vec::new();
+    if let Some(p)=std::env::var_os("LIBCLANG_PATH"){paths.push(PathBuf::from(p));}
+    if !hint.is_empty(){paths.push(PathBuf::from(hint));}
+    if let Some(p)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&p));}
+    for key in ["ProgramFiles","ProgramW6432","LOCALAPPDATA"]{
+        if let Some(p)=std::env::var_os(key){
+            let root=PathBuf::from(p);
+            paths.push(root.join("LLVM").join("bin"));
+            paths.push(root.join("Programs").join("LLVM").join("bin"));
+        }
+    }
+    clang_directory(paths)
+}
+#[cfg(windows)]
+fn prepare_clang(hint:&str,state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<PathBuf,String>{
+    if let Some(p)=discover_clang(hint){return Ok(p)}
+    report("info","LLVM libclang отсутствует. Установка LLVM через Windows Package Manager.".into(),0);
+    let mut cmd=Command::new("winget.exe");
+    cmd.args(["install","--id","LLVM.LLVM","--exact","--source","winget","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|format!("Не удалось запустить winget для LLVM: {e}"))?;
+    let mut readers=Vec::new();
+    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    let start=std::time::Instant::now();
+    let status=loop{
+        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(900){
+            job.terminate()?;let _=child.wait();for t in readers{let _=t.join();}
+            return Err("Установка LLVM остановлена или истекло время ожидания".into())
+        }
+        if let Some(s)=child.try_wait().map_err(|e|e.to_string())?{break s}
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    for t in readers{let _=t.join();}
+    discover_clang(hint).ok_or_else(||format!("LLVM libclang не найден после установки (winget: {status}). Проверьте разрешение установки и путь LLVM."))
+}
+#[cfg(test)]
+#[test]
+fn clang_resolver_skips_missing_directory(){
+    let root=std::env::temp_dir().join(format!("dbm-clang-test-{}",std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("libclang.dll"),b"fixture").unwrap();
+    assert_eq!(clang_directory([root.join("missing"),root.clone()]),Some(root.clone()));
+    std::fs::remove_dir_all(root).unwrap();
+}
 fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,launch:bool,report:Reporter)->Result<(),String>{
+    #[cfg(windows)]
+    let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
+        Some(hint)=>{let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
+        None=>None
+    };
     let total=build.steps.len();
     let build_started=std::time::Instant::now();
     report("info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
@@ -539,6 +594,8 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 cmd.args(&step.args).current_dir(&cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
                 let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
+                #[cfg(windows)]
+                if step.env.contains_key("LIBCLANG_PATH"){if let Some(p)=&clang{cmd.env("LIBCLANG_PATH",p);}}
                 #[cfg(windows)]
                 let (mut child,job)=process_tree::Job::spawn(&mut cmd)
                     .map_err(|e|format!("Windows Job Object / {}: {e}",step.executable))?;
