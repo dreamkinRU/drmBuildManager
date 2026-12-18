@@ -25,12 +25,41 @@ jobs:
   fast:
     runs-on: windows-latest
     timeout-minutes: 25
+    permissions:
+      contents: write
+      actions: read
     outputs:
       regression: ${{ steps.scope.outputs.regression }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Restore exact previously resolved lockfile
+        uses: actions/download-artifact@v4
+        with:
+          name: builder-cargo-lock
+          run-id: 50324334462
+          github-token: ${{ github.token }}
+          path: portable-next
+      - name: Pin verified lockfile on draft branch
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/mvp-foundation-20261215'
+        shell: pwsh
+        run: |
+          $head='${{ github.event.pull_request.head.sha }}'
+          $branch='feat/mvp-foundation-20261215'
+          git fetch origin $branch
+          if ($LASTEXITCODE) { throw 'Fetch failed' }
+          if ((git rev-parse FETCH_HEAD) -ne $head) { throw 'CAS mismatch' }
+          $lock=Get-Content portable-next/Cargo.lock -Raw
+          git switch --detach $head
+          if ($LASTEXITCODE) { throw 'Checkout failed' }
+          if (git ls-files portable-next/Cargo.lock) { exit 0 }
+          [IO.File]::WriteAllText((Join-Path $PWD 'portable-next/Cargo.lock'),$lock,[Text.UTF8Encoding]::new($false))
+          git add -f portable-next/Cargo.lock
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'build: pin resolved Builder Cargo.lock from CI 50324334462'
+          if ($LASTEXITCODE) { throw 'Commit failed' }
+          git push origin "HEAD:refs/heads/$branch"
+          if ($LASTEXITCODE) { throw 'Non-force push failed' }
       - name: Select regression scope
         id: scope
         shell: pwsh
@@ -58,7 +87,7 @@ jobs:
       - name: Validate frontend syntax
         run: node --check portable-next/ui/app.js
       - name: Check Rust compilation
-        run: cargo check --release --manifest-path portable-next/Cargo.toml
+        run: cargo check --release --locked --manifest-path portable-next/Cargo.toml
       - name: Export resolved Cargo lockfile
         uses: actions/upload-artifact@v4
         with:
