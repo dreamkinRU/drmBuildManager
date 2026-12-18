@@ -172,7 +172,7 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         let guard=shared.lock().map_err(|e|e.to_string())?;
         if guard.running{return Err("Сборка выполняется".into())}
         let p=inspect(workspace)?;
-        if p.dirty||p.sha!=expected_sha{return Err("Рабочая копия изменена или SHA устарел. Обновление отменено.".into())}
+        if p.sha!=expected_sha{return Err("SHA устарел. Обновите сведения о проекте.".into())}
         let root=Path::new(&p.workspace);
         let is_sha=target.len()==40&&target.bytes().all(|b|b.is_ascii_hexdigit());
         if !is_sha && !["refs/heads/","refs/remotes/origin/","refs/tags/"].iter().any(|prefix|target.starts_with(prefix)){return Err("Недопустимая ревизия".into())}
@@ -180,10 +180,25 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         if is_sha && git(root,&["cat-file","-e",&format!("{target}^{{commit}}")]).is_err(){git(root,&["fetch","origin",&target])?;}
         let resolved=git(root,&["rev-parse","--verify","--end-of-options",&format!("{target}^{{commit}}")])?;
         let current=inspect(p.workspace.clone())?;
-        if current.dirty||current.sha!=expected_sha{return Err("Рабочая копия изменилась во время получения данных".into())}
-        git(root,&["switch","--detach","--no-overwrite-ignore",&resolved])?;
-        let updated=inspect(p.workspace.clone())?;
-        let mut list=list_projects()?;list.retain(|v|!v.workspace.eq_ignore_ascii_case(&updated.workspace));list.insert(0,updated.clone());write_json(&config_file("projects.json")?,&list)?;
+        if current.dirty!=p.dirty||current.sha!=expected_sha{return Err("Рабочая копия изменилась во время получения данных".into())}
+        let updated=if p.dirty {
+            // Never stash, reset, clean or switch a checkout containing local work.
+            let parent=root.parent().ok_or("Нет родительской папки для отдельной сборки")?;
+            let name=root.file_name().and_then(|v|v.to_str()).ok_or("Некорректное имя проекта")?;
+            let short=resolved.get(..12).ok_or("Некорректный SHA")?;
+            let target=(0..100).map(|i|parent.join(if i==0{format!("{name}-build-{short}")}else{format!("{name}-build-{short}-{i}")}))
+                .find(|path|matches!(std::fs::symlink_metadata(path),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound))
+                .ok_or("Не найдена свободная папка для отдельной сборки")?;
+            let relative=format!("../{}",target.file_name().and_then(|v|v.to_str()).ok_or("Некорректный путь отдельной сборки")?);
+            git(root,&["-c","core.hooksPath=/dev/null","worktree","add","--detach","--",&relative,&resolved])?;
+            let created=inspect(target.to_string_lossy().into_owned())?;
+            if created.sha!=resolved||created.dirty{return Err("Отдельная рабочая копия не прошла проверку".into())}
+            created
+        }else{
+            git(root,&["switch","--detach","--no-overwrite-ignore",&resolved])?;
+            inspect(p.workspace.clone())?
+        };
+        let mut list=list_projects()?;list.retain(|v|!v.workspace.eq_ignore_ascii_case(&updated.workspace));if p.dirty&&!list.iter().any(|v|v.workspace.eq_ignore_ascii_case(&p.workspace)){list.push(p.clone());}list.insert(0,updated.clone());write_json(&config_file("projects.json")?,&list)?;
         drop(guard);Ok(updated)
     }).await.map_err(|e|e.to_string())?
 }

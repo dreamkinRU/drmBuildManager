@@ -1,6 +1,6 @@
 param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Evidence)
 $ErrorActionPreference='Stop'
-$stem=if ($env:DBM_CI_VERSION_CASE -eq 'true') {'version-manager-native'} else {'native-window'}
+$stem=if ($env:DBM_CI_DIRTY_CASE -eq 'true') {'dirty-worktree-native'} elseif ($env:DBM_CI_VERSION_CASE -eq 'true') {'version-manager-native'} else {'native-window'}
 $png=Join-Path (Resolve-Path $Evidence).Path "$stem.png"
 $meta=Join-Path $Evidence "$stem-evidence.json"
 $old=$env:DBM_CI_CAPTURE
@@ -30,7 +30,8 @@ try {
       if (!$studio) { throw 'Studio process not running after GUI launch' }
       $studio | Stop-Process -Force
     } else {
-    $marker=Join-Path $env:DBM_CI_GUI_WORKSPACE 'gui-fixture-launched.txt'
+    $buildRoot=if($env:DBM_CI_DIRTY_CASE -eq 'true'){$gui.buildWorkspace}else{$env:DBM_CI_GUI_WORKSPACE}
+    $marker=Join-Path $buildRoot 'gui-fixture-launched.txt'
     $launchDeadline=(Get-Date).AddSeconds(15)
     while (!(Test-Path $marker) -and (Get-Date) -lt $launchDeadline) { Start-Sleep -Milliseconds 150 }
     if (!(Test-Path $marker)) { throw 'Compiled GUI fixture EXE did not run' }
@@ -40,7 +41,15 @@ try {
       if ($gui.scenario -ne 'native-version-manager-git-update-build' -or !$gui.initialMismatch -or !$gui.postUpdateCompatible -or $gui.confirmations -ne 1 -or !$gui.technicalRefsCollapsed) { throw 'Version manager acceptance fields missing' }
       if ($gui.before.sha -eq $gui.after.sha) { throw 'SHA was not updated' }
       $sha=(& git -C $env:DBM_CI_GUI_WORKSPACE rev-parse HEAD).Trim()
-      if ($sha -ne $gui.after.sha) { throw 'Git HEAD does not match GUI evidence' }
+      if($env:DBM_CI_DIRTY_CASE -eq 'true'){
+        $original=$env:DBM_CI_GUI_WORKSPACE
+        if(!$gui.before.dirty -or !$gui.originalAfter.dirty -or $sha -ne $gui.before.sha -or $gui.originalAfter.branch -ne $gui.before.branch){throw 'Original HEAD/branch/dirty state changed'}
+        if($gui.buildWorkspace -eq $original -or (& git -C $gui.buildWorkspace rev-parse HEAD).Trim() -ne $gui.after.sha){throw 'Separate checkout missing or wrong SHA'}
+        if((Get-Content (Join-Path $original 'main.rs') -Raw) -ne 'unstaged original'){throw 'Unstaged bytes changed'}
+        if((& git -C $original show :main.rs) -ne 'staged original'){throw 'Staged bytes changed'}
+        if((Get-Content (Join-Path $original 'notes.txt') -Raw) -ne 'untracked original'){throw 'Untracked bytes changed'}
+        if(Test-Path (Join-Path $original 'gui-fixture-launched.txt')){throw 'Build touched original checkout'}
+      }elseif ($sha -ne $gui.after.sha) { throw 'Git HEAD does not match GUI evidence' }
     }
     Write-Host "GUI acceptance PASS: $($gui.project.name) / profile $($gui.profile.id) / $($gui.progress)"
   }

@@ -68,6 +68,12 @@ jobs:
         shell: pwsh
         run: |
           ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Prepare dirty checkout with staged, unstaged and untracked changes
+        shell: pwsh
+        run: ./tests/native/prepare-version-fixture.ps1 -Evidence portable-dist -Dirty
+      - name: Capture separate worktree build and verify original files unchanged
+        shell: pwsh
+        run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Capture layout preview (static browser render)
         continue-on-error: true
         shell: pwsh

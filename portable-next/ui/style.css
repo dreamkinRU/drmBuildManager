@@ -72,3 +72,7 @@ button:disabled{opacity:.42}
 .build-clock{font:12px/1.5 Consolas,monospace;color:var(--muted);margin:3px 0 10px}
 .build-live-log{height:clamp(170px,28vh,330px);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:#080f16;color:#bfd0d9;border:1px solid var(--border);border-radius:8px;font:12px/1.5 Consolas,monospace;tab-size:2}
 #view-build .build-layout .panel{min-width:0}
+
+#view-projects #versionCards{align-items:start}
+#view-projects .version-card details summary{cursor:pointer;color:var(--muted);margin-top:5px}
+#view-projects .version-card p{overflow-wrap:anywhere}

@@ -1,9 +1,10 @@
-param([Parameter(Mandatory=$true)][string]$Evidence)
+param([Parameter(Mandatory=$true)][string]$Evidence,[switch]$Dirty)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path $Evidence).Path
-$origin=Join-Path $root 'version-origin.git'
-$workspace=Join-Path $root 'version-workspace'
-$source=Join-Path $root 'version-source'
+$suffix=if($Dirty){'-dirty'}else{''}
+$origin=Join-Path $root "version-origin$suffix.git"
+$workspace=Join-Path $root "version-workspace$suffix"
+$source=Join-Path $root "version-source$suffix"
 $profiles=Join-Path $root 'profiles/version-fixture'
 New-Item -ItemType Directory -Force $source,$profiles | Out-Null
 & git init --bare --initial-branch=main $origin
@@ -41,12 +42,21 @@ $profile=@{
 }|ConvertTo-Json -Depth 8
 [IO.File]::WriteAllText((Join-Path $profiles 'profile.json'),$profile,[Text.UTF8Encoding]::new($false))
 if((& git -C $workspace rev-parse HEAD).Trim() -ne $old) {throw 'initial workspace SHA mismatch'}
+if($Dirty){
+  [IO.File]::WriteAllText((Join-Path $workspace 'main.rs'),'staged original')
+  & git -C $workspace add main.rs
+  if($LASTEXITCODE){throw 'stage local edit failed'}
+  [IO.File]::WriteAllText((Join-Path $workspace 'main.rs'),'unstaged original')
+  [IO.File]::WriteAllText((Join-Path $workspace 'notes.txt'),'untracked original')
+  if ((& git -C $workspace status --porcelain) -notcontains 'MM main.rs'){throw 'dirty staged/unstaged fixture not prepared'}
+}
 # Isolate this scenario from the earlier fixture and persisted UI state.
-Remove-Item (Join-Path $root 'profiles/gui-fixture') -Recurse -Force
-Remove-Item (Join-Path $root 'profiles/drmllmstudio') -Recurse -Force
+Remove-Item (Join-Path $root 'profiles/gui-fixture') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $root 'profiles/drmllmstudio') -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $root 'projects.json') -Force -ErrorAction SilentlyContinue
-$proof=Join-Path $root 'version-gui-acceptance.json'
+$proof=Join-Path $root "version-gui-acceptance$suffix.json"
 "DBM_CI_GUI_WORKSPACE=$workspace" >> $env:GITHUB_ENV
 "DBM_CI_GUI_EVIDENCE=$proof" >> $env:GITHUB_ENV
 "DBM_CI_VERSION_CASE=true" >> $env:GITHUB_ENV
+"DBM_CI_DIRTY_CASE=$($Dirty.IsPresent.ToString().ToLowerInvariant())" >> $env:GITHUB_ENV
 Write-Host "Version fixture: $old -> $target; origin $origin"
