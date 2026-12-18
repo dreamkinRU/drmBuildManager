@@ -528,6 +528,56 @@ mod native_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn manifest_steps_cover_pass_fail_and_cancellation(){
+        let build:BuildProfile=serde_json::from_value(serde_json::json!({"steps":[
+            {"operation":"process","cwd":".","executable":"cargo","args":["build"]},
+            {"operation":"mkdir","cwd":".","to":"output"}
+        ],"outputs":[]})).unwrap();
+        let passed=vec![
+            serde_json::json!({"kind":"step","step":1,"message":"1/2","elapsedMs":10}),
+            serde_json::json!({"kind":"timing","step":1,"message":"Шаг 1/2: 5 мс","elapsedMs":15}),
+            serde_json::json!({"kind":"step","step":2,"message":"2/2","elapsedMs":20}),
+            serde_json::json!({"kind":"timing","step":2,"message":"Шаг 2/2: 7 мс","elapsedMs":27}),
+            serde_json::json!({"kind":"timing","step":2,"message":"Все шаги профиля: 20 мс","elapsedMs":30})
+        ];
+        let steps=manifest_steps(&build,&passed,&Ok(()));
+        assert_eq!(steps[0]["status"],"PASS");
+        assert_eq!(steps[0]["exitCode"].as_i64(),Some(0));
+        assert_eq!(steps[0]["durationMs"].as_u64(),Some(5));
+        assert_eq!(steps[1]["status"],"PASS");
+        assert!(steps[1]["exitCode"].is_null());
+        assert_eq!(steps[1]["durationMs"].as_u64(),Some(7));
+        let interrupted=vec![
+            serde_json::json!({"kind":"step","step":1,"message":"1/2","elapsedMs":10}),
+            serde_json::json!({"kind":"log","step":1,"message":"compiler output","elapsedMs":25})
+        ];
+        let failed=Err("Шаг 1 завершился с кодом Some(7)".to_string());
+        let steps=manifest_steps(&build,&interrupted,&failed);
+        assert_eq!(run_status(&failed),"FAIL");
+        assert_eq!(steps[0]["status"],"FAIL");
+        assert_eq!(steps[0]["exitCode"].as_i64(),Some(7));
+        assert_eq!(steps[0]["durationMs"].as_u64(),Some(15));
+        assert_eq!(steps[1]["status"],"NOT RUN");
+        assert!(steps[1]["durationMs"].is_null());
+        let cancelled=Err("Сборка остановлена".to_string());
+        let steps=manifest_steps(&build,&interrupted,&cancelled);
+        assert_eq!(run_status(&cancelled),"CANCELLED");
+        assert_eq!(steps[0]["status"],"CANCELLED");
+        assert!(steps[0]["exitCode"].is_null());
+        assert_eq!(steps[1]["status"],"NOT RUN");
+    }
+    #[test]
+    #[cfg(windows)]
+    fn hashes_file_with_windows_powershell(){
+        let root=std::env::temp_dir().join(format!("dbm hash test {}",std::process::id()));
+        let _=std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path=root.join("profile data.json");
+        std::fs::write(&path,b"abc").unwrap();
+        assert_eq!(file_sha256(&path).unwrap(),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     #[cfg(windows)]
     fn job_terminates_descendant(){
         let mut command=Command::new("powershell.exe");
@@ -583,6 +633,8 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
     emit(&app,"info",format!("Чтение профиля: {}",profile_id),0);
     let mut build=read_profile(&profile_id)?;
     if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
+    let profile_path=profile_file(&profile_id)?;
+    let profile_sha256=file_sha256(&profile_path)?;
     let jobs=load_settings()?.native_jobs;
     if ![0,1,2,4].contains(&jobs){return Err("Некорректное число задач в настройках".into())}
     for step in &mut build.steps {
@@ -596,13 +648,22 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
     let log_dir=config_file("logs")?;
     std::fs::create_dir_all(&log_dir).map_err(|e|format!("Создание папки журналов: {e}"))?;
     let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
-    let log_path=log_dir.join(format!("build-{timestamp}-{}.log",std::process::id()));
+    let run_id=format!("{timestamp}-{}",std::process::id());
+    let log_path=log_dir.join(format!("build-{run_id}.log"));
+    let manifest_path=log_dir.join(format!("build-{run_id}.manifest.json"));
     let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&log_path)
         .map_err(|e|format!("Открытие журнала: {e}"))?;
     let file=Arc::new(Mutex::new(file));
     let write_error:Arc<Mutex<Option<String>>>=Arc::new(Mutex::new(None));
+    let events:Arc<Mutex<Vec<serde_json::Value>>>=Arc::new(Mutex::new(Vec::new()));
+    let run_started=std::time::Instant::now();
     let failure=write_error.clone();
+    let recorded=events.clone();
     let reporter:Reporter=Arc::new(move|kind,message,step|{
+        match recorded.lock(){
+            Ok(mut values)=>values.push(serde_json::json!({"kind":kind,"message":message,"step":step,"elapsedMs":run_started.elapsed().as_millis() as u64})),
+            Err(_)=>if let Ok(mut slot)=failure.lock(){*slot=Some("Build event lock poisoned".into())}
+        }
         let write_result=(||->std::io::Result<()>{
             let mut target=file.lock().map_err(|_|std::io::Error::other("Build log lock poisoned"))?;
             writeln!(target,"[{kind}] [step {step}] {message}")?;
@@ -612,17 +673,113 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
         emit(&app,kind,message,step);
     });
     reporter("info",format!("Профиль {} · Журнал сборки: {}",profile_id,log_path.display()),0);
-    let result=execute_profile(&root,&build,state,launch,reporter.clone());
+    let mut result=execute_profile(&root,&build,state,launch,reporter.clone());
+    if result.is_ok(){
+        match file_sha256(&profile_path){
+            Ok(current) if current==profile_sha256=>{},
+            Ok(_)=>result=Err("Профиль изменился во время сборки; результаты не приняты".into()),
+            Err(error)=>result=Err(error)
+        }
+    }
+    let mut artifacts=Vec::new();
+    if result.is_ok(){
+        match verify_outputs(&root,&build.outputs){
+            Ok(outputs)=>match collect_artifacts(outputs){
+                Ok(values)=>artifacts=values,
+                Err(error)=>result=Err(error)
+            },
+            Err(error)=>result=Err(error)
+        }
+    }
+    if let Some(error)=write_error.lock().map_err(|e|e.to_string())?.take(){
+        result=merge_run_error(result,format!("Ошибка сохранения журнала: {error}"));
+    }
+    let write_manifest=|result:&Result<(),String>,snapshot:&[serde_json::Value]|{
+        let status=run_status(result);
+        let error=result.as_ref().err().map(|value|serde_json::json!(value)).unwrap_or(serde_json::Value::Null);
+        let manifest=serde_json::json!({
+            "schemaVersion":1,
+            "runId":run_id,
+            "status":status,
+            "source":{"workspace":project.workspace.clone(),"origin":project.origin.clone(),"branch":project.branch.clone(),"sha":project.sha.clone(),"dirty":project.dirty},
+            "profile":{"id":profile_id.clone(),"sha256":profile_sha256.clone()},
+            "steps":manifest_steps(&build,snapshot,result),
+            "artifacts":artifacts,
+            "log":log_path.to_string_lossy(),
+            "error":error,
+            "toolVersionsStatus":"NOT RUN",
+            "productAcceptance":"NOT RUN"
+        });
+        write_json(&manifest_path,&manifest).map_err(|error|format!("Запись манифеста запуска {}: {error}",manifest_path.display()))
+    };
+    let snapshot=events.lock().map(|values|values.clone()).unwrap_or_else(|error|error.into_inner().clone());
+    let mut manifest_written=false;
+    if let Err(error)=write_manifest(&result,&snapshot){
+        let _=std::fs::remove_file(&manifest_path);
+        result=merge_run_error(result,error);
+    }else{manifest_written=true;}
     reporter(if result.is_ok(){"info"}else{"error"},match &result{
-        Ok(())=>"Build finished successfully".to_string(),
-        Err(e)=>format!("Build failed: {e}")
+        Ok(())=>format!("Build finished successfully. Manifest: {}",manifest_path.display()),
+        Err(error)=>format!("Build failed: {error}")
     },build.steps.len());
-    if let Some(error)=write_error.lock().map_err(|e|e.to_string())?.as_ref(){
-        return Err(format!("Ошибка сохранения журнала: {error}"))
+    if let Some(error)=write_error.lock().map_err(|e|e.to_string())?.take(){
+        result=merge_run_error(result,format!("Ошибка сохранения журнала: {error}"));
+        if manifest_written{let _=std::fs::remove_file(&manifest_path);}
     }
     result
 }
 type Reporter=Arc<dyn Fn(&str,String,usize)+Send+Sync>;
+fn merge_run_error(result:Result<(),String>,error:String)->Result<(),String>{
+    match result{Ok(())=>Err(error),Err(original)=>Err(format!("{original}; {error}"))}
+}
+fn run_status(result:&Result<(),String>)->&'static str{
+    if result.is_ok(){"PASS"}else if result.as_ref().err().map(|error|error.to_lowercase().contains("останов")).unwrap_or(false){"CANCELLED"}else{"FAIL"}
+}
+fn process_exit_code(error:Option<&str>,number:usize)->serde_json::Value{
+    let Some(error)=error else{return serde_json::Value::Null};
+    let prefix=format!("Шаг {number} завершился с кодом ");
+    let Some(rest)=error.strip_prefix(&prefix) else{return serde_json::Value::Null};
+    let rest=rest.split(';').next().unwrap_or(rest).trim();
+    rest.strip_prefix("Some(").and_then(|value|value.strip_suffix(')'))
+        .and_then(|value|value.parse::<i64>().ok()).map(|value|serde_json::json!(value)).unwrap_or(serde_json::Value::Null)
+}
+fn manifest_steps(build:&BuildProfile,events:&[serde_json::Value],result:&Result<(),String>)->Vec<serde_json::Value>{
+    let cancelled=run_status(result)=="CANCELLED";
+    let error=result.as_ref().err().map(String::as_str);
+    let start=|number:usize|events.iter().find(|event|event["kind"]=="step"&&event["step"].as_u64()==Some(number as u64));
+    let timing=|number:usize|events.iter().find(|event|event["kind"]=="timing"&&event["step"].as_u64()==Some(number as u64)&&event["message"].as_str().map(|message|message.starts_with("Шаг ")).unwrap_or(false));
+    let first_incomplete=(1..=build.steps.len()).find(|number|start(*number).is_some()&&timing(*number).is_none());
+    build.steps.iter().enumerate().map(|(index,step)|{
+        let number=index+1;
+        let started=start(number);
+        let finished=timing(number);
+        let last=events.iter().filter(|event|event["step"].as_u64()==Some(number as u64)).last();
+        let (status,duration)=match(started,finished){
+            (None,_)=>("NOT RUN",None),
+            (Some(_),Some(end))=>("PASS",Some(end["elapsedMs"].as_u64().unwrap_or(0).saturating_sub(started.unwrap()["elapsedMs"].as_u64().unwrap_or(0)))),
+            (Some(begin),None) if cancelled&&first_incomplete==Some(number)=>("CANCELLED",Some(last.and_then(|event|event["elapsedMs"].as_u64()).unwrap_or(0).saturating_sub(begin["elapsedMs"].as_u64().unwrap_or(0)))),
+            (Some(begin),None)=>("FAIL",Some(last.and_then(|event|event["elapsedMs"].as_u64()).unwrap_or(0).saturating_sub(begin["elapsedMs"].as_u64().unwrap_or(0))))
+        };
+        let exit_code=if step.operation=="process"{if status=="PASS"{serde_json::json!(0)}else{process_exit_code(error,number)}}else{serde_json::Value::Null};
+        serde_json::json!({"operation":step.operation.clone(),"executable":step.executable.clone(),"args":step.args.clone(),"cwd":step.cwd.clone(),"status":status,"exitCode":exit_code,"durationMs":duration})
+    }).collect()
+}
+fn file_sha256(path:&Path)->Result<String,String>{
+    let output=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",r#"$path=$env:DBM_HASH_PATH; if([string]::IsNullOrWhiteSpace($path)){exit 2}; (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()"#])
+        .env("DBM_HASH_PATH",path).output().map_err(|error|format!("SHA-256 {}: {error}",path.display()))?;
+    if !output.status.success(){return Err(format!("SHA-256 {}: {}",path.display(),String::from_utf8_lossy(&output.stderr).trim()))}
+    let hash=String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
+    if hash.len()!=64||!hash.bytes().all(|byte|byte.is_ascii_hexdigit()){return Err(format!("SHA-256 {}: некорректный ответ PowerShell",path.display()))}
+    Ok(hash)
+}
+fn collect_artifacts(outputs:Vec<(PathBuf,u64)>)->Result<Vec<serde_json::Value>,String>{
+    outputs.into_iter().map(|(path,bytes)|{
+        let sha256=file_sha256(&path)?;
+        let current=std::fs::metadata(&path).map_err(|error|format!("{}: {error}",path.display()))?;
+        if current.len()!=bytes{return Err(format!("Результат изменился во время хеширования: {}",path.display()))}
+        Ok(serde_json::json!({"path":path.to_string_lossy(),"bytes":bytes,"sha256":sha256}))
+    }).collect()
+}
 // Avoid touching identical sidecars: Cargo/Tauri can reuse unchanged build inputs.
 fn copy_if_changed(from:&Path,to:&Path)->std::io::Result<bool>{
     use std::io::Read;
@@ -919,8 +1076,8 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
     report("info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
     for (i,step) in build.steps.iter().enumerate(){
         if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Остановлено пользователем".into())}
-        let cwd=safe_relative(&root,&step.cwd)?;
         report("step",format!("{}/{} · {} {} {}",i+1,total,step.operation,step.executable,step.args.join(" ")),i+1);
+        let cwd=safe_relative(&root,&step.cwd)?;
         let step_started=std::time::Instant::now();
         match step.operation.as_str(){
             "process"=>{

@@ -37,6 +37,32 @@ try {
     if (!(Test-Path $marker)) { throw 'Compiled GUI fixture EXE did not run' }
     if ((Get-Content $marker -Raw).Trim() -ne 'launched') { throw 'Fixture launch marker differs' }
     }
+    $logDir=Join-Path (Split-Path $resolved) 'logs'
+    $manifestFile=@(Get-ChildItem $logDir -Filter 'build-*.manifest.json' -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1)
+    if ($manifestFile.Count -ne 1) { throw 'Per-run manifest was not generated' }
+    $manifest=Get-Content $manifestFile[0].FullName -Raw | ConvertFrom-Json
+    if ($manifest.schemaVersion -ne 1 -or !$manifest.runId -or $manifest.status -ne 'PASS' -or $null -ne $manifest.error) { throw 'Per-run manifest is not a successful PASS record' }
+    if ($manifest.source.workspace -ne $gui.project.workspace -or $manifest.source.origin -ne $gui.project.origin -or $manifest.source.branch -ne $gui.project.branch -or $manifest.source.sha -ne $gui.project.sha -or $manifest.source.dirty -ne $gui.project.dirty) { throw 'Per-run manifest source does not match GUI evidence' }
+    $profilePath=Join-Path (Split-Path $resolved) "profiles/$($gui.profile.id)/profile.json"
+    $profileHash=(Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($manifest.profile.id -ne $gui.profile.id -or $manifest.profile.sha256 -ne $profileHash) { throw 'Per-run manifest profile hash mismatch' }
+    $steps=@($manifest.steps)
+    if ($steps.Count -ne $gui.profile.steps) { throw 'Per-run manifest step count mismatch' }
+    foreach ($step in $steps) {
+      if ($step.status -ne 'PASS' -or $null -eq $step.durationMs -or $step.durationMs -lt 0) { throw 'Per-run manifest contains a non-PASS step' }
+      if ([string]::IsNullOrWhiteSpace($step.operation) -or [string]::IsNullOrWhiteSpace($step.cwd)) { throw 'Per-run manifest step metadata is incomplete' }
+      if ($step.operation -eq 'process' -and $step.exitCode -ne 0) { throw 'Per-run manifest process exit code is not zero' }
+    }
+    $artifacts=@($manifest.artifacts)
+    if ($artifacts.Count -eq 0) { throw 'Per-run manifest has no artifacts' }
+    foreach ($artifact in $artifacts) {
+      if (!(Test-Path -LiteralPath $artifact.path -PathType Leaf)) { throw "Manifest artifact is missing: $($artifact.path)" }
+      $file=Get-Item -LiteralPath $artifact.path
+      $hash=(Get-FileHash -LiteralPath $artifact.path -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($file.Length -ne $artifact.bytes -or $artifact.sha256 -notmatch '^[0-9a-f]{64}$' -or $artifact.sha256 -ne $hash) { throw "Manifest artifact hash mismatch: $($artifact.path)" }
+    }
+    if (!(Test-Path -LiteralPath $manifest.log -PathType Leaf)) { throw 'Per-run manifest log is missing' }
+    if ($manifest.toolVersionsStatus -ne 'NOT RUN' -or $manifest.productAcceptance -ne 'NOT RUN') { throw 'Per-run manifest overstates tool or product acceptance' }
     if ($env:DBM_CI_VERSION_CASE -eq 'true') {
       if ($gui.scenario -ne 'native-version-manager-git-update-build' -or !$gui.initialMismatch -or !$gui.postUpdateCompatible -or $gui.confirmations -ne 1 -or $gui.cancelConfirmations -ne 1 -or !$gui.cancelledWithoutChanges -or !$gui.staleShaRejected -or !$gui.technicalRefsCollapsed) { throw 'Version manager acceptance fields missing' }
       if ($gui.before.sha -eq $gui.after.sha) { throw 'SHA was not updated' }

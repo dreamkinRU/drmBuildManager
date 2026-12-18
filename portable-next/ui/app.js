@@ -232,7 +232,7 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   await until(()=>!busy&&active?.workspace&&selectedProfile,'Git connection and pinned profile');
   const choice=availableProfiles.find(p=>p.id===selectedProfile);
   if(!choice?.compatible)throw new Error('Pinned build profile was not selected');
-  proof.project={name:name(active.workspace),branch:active.branch,sha:active.sha,origin:active.origin,dirty:active.dirty};
+  proof.project={name:name(active.workspace),workspace:active.workspace,branch:active.branch,sha:active.sha,origin:active.origin,dirty:active.dirty};
   proof.profile={id:selectedProfile,sha:choice.sourceSha,steps:choice.steps,compatible:choice.compatible};
   proof.projectCount=$('projectCount').textContent;
   $('overviewBuild').click();
