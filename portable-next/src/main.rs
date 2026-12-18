@@ -573,7 +573,7 @@ fn clang_directory(candidates: impl IntoIterator<Item=PathBuf>)->Option<PathBuf>
 #[cfg(windows)]
 fn discover_clang(hint:&str)->Option<PathBuf>{
     let mut paths=Vec::new();
-    if let Ok(p)=config_file("dependencies"){paths.push(p.join("clang+llvm-23.1.7-x86_64-pc-windows-msvc").join("bin"));}
+    if let Ok(p)=config_file("dependencies"){paths.push(p.join("libclang-18.1.1").join("clang").join("native"));paths.push(p.join("clang+llvm-23.1.7-x86_64-pc-windows-msvc").join("bin"));}
     if let Some(p)=std::env::var_os("LIBCLANG_PATH"){paths.push(PathBuf::from(p));}
     if !hint.is_empty(){paths.push(PathBuf::from(hint));}
     if let Some(p)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&p));}
@@ -591,26 +591,27 @@ fn prepare_clang(hint:&str,state:&Arc<Mutex<JobState>>,report:&Reporter)->Result
     if let Some(p)=discover_clang(hint){return Ok(p)}
     let base=config_file("dependencies")?;
     std::fs::create_dir_all(&base).map_err(|e|e.to_string())?;
-    report("info","LLVM отсутствует. Загрузка portable LLVM 23.1.7 x64 без MSI.".into(),0);
+    report("info","LLVM отсутствует. Загрузка Compact libclang 18.1.1 x64 (26.4 MB).".into(),0);
     let script=r#"
 $ErrorActionPreference='Stop'
 $root=$env:DBM_DEPENDENCIES
-$name='clang+llvm-23.1.7-x86_64-pc-windows-msvc'
+$name='libclang-18.1.1'
 $dest=Join-Path $root $name
-if(Test-Path (Join-Path $dest 'bin\libclang.dll')){exit 0}
+if(Test-Path (Join-Path $dest 'clang\native\libclang.dll')){exit 0}
 $stage=Join-Path $root ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
- $archive=Join-Path $stage 'llvm.tar.xz'
+ $archive=Join-Path $stage 'libclang.zip'
  [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
- Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.xz' -OutFile $archive
- if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0'){throw 'LLVM SHA256 mismatch'}
- & tar.exe -xf $archive -C $stage
- if($LASTEXITCODE -ne 0){throw 'LLVM extraction failed'}
- $source=Join-Path $stage $name
- if(!(Test-Path (Join-Path $source 'bin\libclang.dll'))){throw 'LLVM archive missing libclang.dll'}
- if(!(Test-Path $dest)){Move-Item -LiteralPath $source -Destination $dest}
- if(!(Test-Path (Join-Path $dest 'bin\libclang.dll'))){throw 'LLVM destination incomplete'}
+ $ProgressPreference='SilentlyContinue'
+ Invoke-WebRequest -UseBasicParsing -Uri 'https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl' -OutFile $archive
+ if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb'){throw 'libclang SHA256 mismatch'}
+ $source=Join-Path $stage 'out'
+ Expand-Archive -LiteralPath $archive -DestinationPath $source
+ if(!(Test-Path (Join-Path $source 'clang\native\libclang.dll'))){throw 'Compact archive missing libclang.dll'}
+ if(Test-Path $dest){Move-Item -LiteralPath $dest -Destination ($dest+'.incomplete-'+[guid]::NewGuid().ToString())}
+ Move-Item -LiteralPath $source -Destination $dest
+ Write-Output 'Compact libclang ready'
 } finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
 "#;
     let mut cmd=Command::new("powershell.exe");
