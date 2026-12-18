@@ -773,9 +773,10 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
                     let vc=PathBuf::from(root).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
                     if vc.is_file(){
                         let command=format!("call \"{}\" >nul && set",vc.display());
-                        if let Ok(out)=Command::new("cmd.exe").args(["/d","/c",&command]).output(){
+                        if let Ok(out)=Command::new("cmd.exe").args(["/d","/u","/c",&command]).output(){
                             if out.status.success(){
-                                for line in String::from_utf8_lossy(&out.stdout).lines(){
+                                let decoded=String::from_utf16_lossy(&out.stdout.chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>());
+                                for line in decoded.lines(){
                                     if let Some((key,value))=line.split_once('='){
                                         if ["PATH","INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion","VCINSTALLDIR","VSINSTALLDIR","UniversalCRTSdkDir","UCRTVersion"].iter().any(|k|k.eq_ignore_ascii_case(key)){
                                             compiler_env.push((key.to_owned(),std::ffi::OsString::from(value)));
@@ -808,7 +809,7 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
         let found=std::env::split_paths(&path).any(|p|p.join(tool).is_file());
         report("info",format!("Environment Doctor: {tool}: {}",if found{"PATH OK"}else{"не найден в PATH"}),0);
     }
-    let sdk=std::env::var_os("WindowsSdkDir").map(PathBuf::from).or_else(||std::env::var_os("ProgramFiles(x86)").map(|p|PathBuf::from(p).join("Windows Kits").join("10")));
+    let sdk=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("WindowsSdkDir")).map(|(_,v)|PathBuf::from(v)).or_else(||std::env::var_os("WindowsSdkDir").map(PathBuf::from)).or_else(||std::env::var_os("ProgramFiles(x86)").map(|p|PathBuf::from(p).join("Windows Kits").join("10")));
     report("info",format!("Windows SDK: {}",sdk.filter(|p|p.join("Include").is_dir()).map(|p|p.display().to_string()).unwrap_or_else(||"не обнаружен".into())),0);
     report("info",format!("Portable cache: {}",cache.display()),0);
     Ok(env)
@@ -829,6 +830,8 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
             let paths=std::iter::once(sdk.join("Bin")).chain(std::env::split_paths(path));
             *path=std::env::join_paths(paths).map_err(|e|e.to_string())?;
         }
+        let prefix=std::iter::once(sdk.clone()).chain(std::env::var_os("CMAKE_PREFIX_PATH").iter().flat_map(|p|std::env::split_paths(p)).collect::<Vec<_>>());
+        portable_env.push(("CMAKE_PREFIX_PATH".into(),std::env::join_paths(prefix).map_err(|e|e.to_string())?));
         portable_env.push(("VULKAN_SDK".into(),sdk.into_os_string()));
     }
     let total=build.steps.len();
