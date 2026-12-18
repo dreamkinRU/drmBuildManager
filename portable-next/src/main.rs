@@ -129,16 +129,16 @@ struct AppState(Arc<Mutex<JobState>>);
 
 fn git(path:&Path,args:&[&str])->Result<String,String> {
     use std::os::windows::process::CommandExt;
-    let out=Command::new("git").creation_flags(0x08000000).current_dir(path).args(args).output().map_err(|e|e.to_string())?;
+    let out=Command::new("git").creation_flags(0x08000000).current_dir(external_path(path)).args(args).output().map_err(|e|e.to_string())?;
     if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())}
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 fn inspect(workspace:String)->Result<Project,String> {
-    let path=PathBuf::from(&workspace).canonicalize().map_err(|e|e.to_string())?;
+    let path=PathBuf::from(&workspace).canonicalize().map_err(|e|format!("Путь проекта {workspace}: {e}"))?;
     let root=PathBuf::from(git(&path,&["rev-parse","--show-toplevel"])?).canonicalize().map_err(|e|e.to_string())?;
     if path!=root{return Err("Выберите корневую папку Git-репозитория".into())}
     let origin=git(&path,&["remote","get-url","origin"]).unwrap_or_else(|_|"Локальный репозиторий".into());
-    Ok(Project{workspace:path.to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty:!git(&path,&["--no-optional-locks","status","--porcelain"])?.is_empty()})
+    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty:!git(&path,&["--no-optional-locks","status","--porcelain"])?.is_empty()})
 }
 #[tauri::command]
 async fn studio_remote_versions()->Result<serde_json::Value,String>{
@@ -218,8 +218,22 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
 async fn inspect_project(workspace:String)->Result<Project,String>{
     tauri::async_runtime::spawn_blocking(move||inspect(workspace)).await.map_err(|e|e.to_string())?
 }
+// Convert verbatim paths only at external-tool boundaries.
+fn external_path(path:&Path)->PathBuf{
+    let value=path.to_string_lossy();
+    if let Some(rest)=value.strip_prefix(r"\\?\UNC\"){return PathBuf::from(format!(r"\\{}",rest))}
+    if let Some(rest)=value.strip_prefix(r"\\?\"){
+        if rest.as_bytes().get(1)==Some(&b':'){return PathBuf::from(rest)}
+    }
+    path.to_path_buf()
+}
+#[test]
+fn external_windows_path_normalization(){
+    assert_eq!(external_path(Path::new(r"\\?\C:\Builder\dependencies")),PathBuf::from(r"C:\Builder\dependencies"));
+    assert_eq!(external_path(Path::new(r"\\?\UNC\server\share")),PathBuf::from(r"\\server\share"));
+}
 fn config_file(file:&str)->Result<PathBuf,String>{
-    Ok(std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Не найдена папка приложения")?.join(file))
+    Ok(external_path(std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Не найдена папка приложения")?).join(file))
 }
 fn write_json<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
     let bytes=serde_json::to_vec_pretty(value).map_err(|e|e.to_string())?;
@@ -627,13 +641,17 @@ function Ensure-Tool($exe,$folder,$relative,$url,$sha,$nested){
   Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
   if((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $sha){throw "$exe SHA256 mismatch"}
   $out=Join-Path $stage 'out'
-  Expand-Archive -LiteralPath $zip -DestinationPath $out
+  Write-Output "Verified $exe archive; extracting to $out"
+  New-Item -ItemType Directory -Path $out | Out-Null
+  & tar.exe -xf $zip -C $out
+  if($LASTEXITCODE -ne 0){throw "$exe extraction failed: $out"}
   $source=$out
   if($nested){$source=Join-Path $out $nested}
   if(!(Test-Path (Join-Path $source $relative))){throw "$exe missing from archive"}
-  if(Test-Path $dest){throw "Incomplete existing directory: $dest"}
+  if(Test-Path $dest){$backup=$dest+".incomplete-"+[guid]::NewGuid().ToString(); Move-Item -LiteralPath $dest -Destination $backup; Write-Output "Preserved incomplete dependency: $backup"}
   Move-Item -LiteralPath $source -Destination $dest
- } finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
+  Write-Output "Ready: $dest"
+ } catch {Write-Output ("Dependency failure: "+$_.ToString()+"; "+$_.ScriptStackTrace);throw} finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
 }
 $rust=Join-Path $env:DBM_DEPENDENCIES 'rust'
 if(!(Test-Path (Join-Path $rust 'bin\cargo.exe')) -and !(Get-Command cargo.exe -ErrorAction SilentlyContinue)){
@@ -765,7 +783,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 if !allowed.contains(&step.executable.as_str()){return Err(format!("Команда не разрешена: {}",step.executable))}
                 let executable=if step.executable=="npm"{"npm.cmd"}else{step.executable.as_str()};
                 let mut cmd=Command::new(executable);
-                cmd.args(&step.args).current_dir(&cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
+                cmd.args(&step.args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]
                 cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
                 let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
