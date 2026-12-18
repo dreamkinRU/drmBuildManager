@@ -528,6 +528,7 @@ fn clang_directory(candidates: impl IntoIterator<Item=PathBuf>)->Option<PathBuf>
 #[cfg(windows)]
 fn discover_clang(hint:&str)->Option<PathBuf>{
     let mut paths=Vec::new();
+    if let Ok(p)=config_file("dependencies"){paths.push(p.join("clang+llvm-23.1.7-x86_64-pc-windows-msvc").join("bin"));}
     if let Some(p)=std::env::var_os("LIBCLANG_PATH"){paths.push(PathBuf::from(p));}
     if !hint.is_empty(){paths.push(PathBuf::from(hint));}
     if let Some(p)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&p));}
@@ -543,16 +544,39 @@ fn discover_clang(hint:&str)->Option<PathBuf>{
 #[cfg(windows)]
 fn prepare_clang(hint:&str,state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<PathBuf,String>{
     if let Some(p)=discover_clang(hint){return Ok(p)}
-    report("info","LLVM libclang отсутствует. Установка LLVM через Windows Package Manager.".into(),0);
-    let mut cmd=Command::new("winget.exe");
-    cmd.args(["install","--id","LLVM.LLVM","--exact","--source","winget","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|format!("Не удалось запустить winget для LLVM: {e}"))?;
+    let base=config_file("dependencies")?;
+    std::fs::create_dir_all(&base).map_err(|e|e.to_string())?;
+    report("info","LLVM отсутствует. Загрузка portable LLVM 23.1.7 x64 без MSI.".into(),0);
+    let script=r#"
+$ErrorActionPreference='Stop'
+$root=$env:DBM_DEPENDENCIES
+$name='clang+llvm-23.1.7-x86_64-pc-windows-msvc'
+$dest=Join-Path $root $name
+if(Test-Path (Join-Path $dest 'bin\libclang.dll')){exit 0}
+$stage=Join-Path $root ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $stage | Out-Null
+try {
+ $archive=Join-Path $stage 'llvm.tar.xz'
+ [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+ Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.xz' -OutFile $archive
+ if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0'){throw 'LLVM SHA256 mismatch'}
+ & tar.exe -xf $archive -C $stage
+ if($LASTEXITCODE -ne 0){throw 'LLVM extraction failed'}
+ $source=Join-Path $stage $name
+ if(!(Test-Path (Join-Path $source 'bin\libclang.dll'))){throw 'LLVM archive missing libclang.dll'}
+ if(!(Test-Path $dest)){Move-Item -LiteralPath $source -Destination $dest}
+ if(!(Test-Path (Join-Path $dest 'bin\libclang.dll'))){throw 'LLVM destination incomplete'}
+} finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
+"#;
+    let mut cmd=Command::new("powershell.exe");
+    cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&base).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|format!("Не удалось запустить portable LLVM: {e}"))?;
     let mut readers=Vec::new();
     if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
     if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
     let start=std::time::Instant::now();
     let status=loop{
-        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(900){
+        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(1800){
             job.terminate()?;let _=child.wait();for t in readers{let _=t.join();}
             return Err("Установка LLVM остановлена или истекло время ожидания".into())
         }
@@ -560,7 +584,7 @@ fn prepare_clang(hint:&str,state:&Arc<Mutex<JobState>>,report:&Reporter)->Result
         std::thread::sleep(Duration::from_millis(200));
     };
     for t in readers{let _=t.join();}
-    discover_clang(hint).ok_or_else(||format!("LLVM libclang не найден после установки (winget: {status}). Проверьте разрешение установки и путь LLVM."))
+    discover_clang(hint).ok_or_else(||format!("LLVM libclang не найден после распаковки ({status})."))
 }
 #[cfg(test)]
 #[test]
