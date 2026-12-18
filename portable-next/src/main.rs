@@ -362,6 +362,15 @@ fn safe_relative_accepts_external_root(){
     assert_eq!(safe_relative(&plain,"not-yet-created").unwrap(),root.join("not-yet-created"));
     assert!(safe_relative(&plain,"../escape").is_err());
 }
+#[test]
+fn verify_wildcard_with_plain_root(){
+    let root=std::env::temp_dir().join(format!("dbm-wildcard-{}",std::process::id()));
+    std::fs::create_dir_all(root.join("bundle")).unwrap();
+    std::fs::write(root.join("bundle/setup.exe"),b"fixture").unwrap();
+    let outputs:Vec<BuildOutput>=serde_json::from_value(serde_json::json!([{"kind":"nsis","path":"bundle/*.exe"}])).unwrap();
+    assert_eq!(verify_outputs(&external_path(&root.canonicalize().unwrap()),&outputs).unwrap().len(),1);
+    std::fs::remove_dir_all(root).unwrap();
+}
 fn verify_outputs(root:&Path, outputs:&[BuildOutput])->Result<Vec<(PathBuf,u64)>,String>{
     if outputs.is_empty(){return Err("Профиль не содержит выходных файлов".into())}
     let mut result=Vec::new();
@@ -372,7 +381,9 @@ fn verify_outputs(root:&Path, outputs:&[BuildOutput])->Result<Vec<(PathBuf,u64)>
             for entry in std::fs::read_dir(dir).map_err(|e|e.to_string())? {
                 let p=entry.map_err(|e|e.to_string())?.path();
                 if p.extension().and_then(|x|x.to_str()).map(|x|x.eq_ignore_ascii_case("exe")).unwrap_or(false) {
-                    let rel=p.strip_prefix(root).map_err(|e|e.to_string())?;
+                    let canonical_root=root.canonicalize().map_err(|e|e.to_string())?;
+                    let canonical_file=p.canonicalize().map_err(|e|e.to_string())?;
+                    let rel=canonical_file.strip_prefix(&canonical_root).map_err(|e|format!("Output outside project: {}: {e}",p.display()))?;
                     found.push(safe_relative(root,&rel.to_string_lossy())?);
                 }
             }
