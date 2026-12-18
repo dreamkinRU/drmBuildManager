@@ -1,5 +1,7 @@
 name: Studio production acceptance
 on:
+  pull_request:
+    types: [labeled]
   workflow_dispatch:
     inputs:
       parallelism:
@@ -16,6 +18,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   portable:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'product-acceptance'
     runs-on: windows-latest
     env:
       BUILD_PARALLELISM: ${{ inputs.parallelism || '1' }}
