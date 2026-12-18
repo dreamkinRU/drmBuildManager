@@ -67,6 +67,7 @@ def generated(root, pin, record):
     current = {"pin": pin, "files": files}
     manifest = root / MANIFEST
     if record:
+        manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps(current, sort_keys=True), encoding="utf-8")
         print(f"Recorded {len(files)} generated inputs with the Studio target")
     elif not manifest.is_file() or json.loads(manifest.read_text(encoding="utf-8")) != current:

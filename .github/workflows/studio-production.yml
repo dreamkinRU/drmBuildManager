@@ -181,15 +181,15 @@ jobs:
           $tauri=Join-Path $env:DBM_CI_GUI_WORKSPACE 'apps/desktop/src-tauri'
           $bundle=Join-Path $tauri 'target/release/bundle/nsis'
           if (Test-Path $bundle) { Get-ChildItem $bundle -File -Filter '*.exe' | Remove-Item -Force }
-          if ($env:MATCHED_TARGET -eq 'true') {
-            # Only the disposable CI profile gets this check, after frontend/icon/worker generation.
-            $script=(Resolve-Path tests/native/restore-studio-times.py).Path
-            $guard=@{operation='process';cwd='.';executable='python';args=@($script,'.',(Resolve-Path $path).Path,'check')}
-            $profile.steps=@(foreach ($step in $profile.steps) {
-              if ($step.executable -eq 'cargo' -and $step.args -contains 'test') { $guard }
-              $step
-            })
-          }
+          # Capture the inputs before Cargo consumes them. The later Tauri CLI
+          # packaging step can rewrite Cargo.toml in this disposable checkout.
+          $mode=if ($env:MATCHED_TARGET -eq 'true') { 'check' } else { 'record' }
+          $script=(Resolve-Path tests/native/restore-studio-times.py).Path
+          $guard=@{operation='process';cwd='.';executable='python';args=@($script,'.',(Resolve-Path $path).Path,$mode)}
+          $profile.steps=@(foreach ($step in $profile.steps) {
+            if ($step.executable -eq 'cargo' -and $step.args -contains 'test') { $guard }
+            $step
+          })
           [IO.File]::WriteAllText((Resolve-Path $path).Path,($profile | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
       - name: Build and launch actual Studio through GUI
         env:
@@ -221,7 +221,7 @@ jobs:
           $metrics = [ordered]@{
             target_hit=($env:TARGET_HIT -eq 'true')
             seed_hit=($env:SEED_HIT -eq 'true')
-            input_checks=@($lines -match 'generated inputs')
+            input_checks=@($lines -match 'generated inputs|Generated inputs changed')
             timings=@($lines -match '^\[timing\]')
             dirty=@($lines -match 'stale:|dirty for|fingerprint error' | Select-Object -First 30)
             compile_steps=@($lines -match '\bCompiling\s')
@@ -253,10 +253,6 @@ jobs:
       - name: Verify five sequential production acceptance gates
         shell: pwsh
         run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE
-      - name: Pair generated input hashes with the validated target cache
-        if: steps.studio-target.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json record
       - name: Capture layout preview (static browser render)
         if: inputs.repeat == true
         continue-on-error: true

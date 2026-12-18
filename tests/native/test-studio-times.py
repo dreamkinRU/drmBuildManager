@@ -49,7 +49,6 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(extra.stat().st_mtime_ns, before)
 
     def test_generated_inputs_must_match_as_a_set(self):
-        (self.root / api["MANIFEST"]).parent.mkdir()
         self.write("apps/desktop/dist/index.html", "page")
         js = self.write("apps/desktop/dist/app.js", "bundle")
         self.write(api["TAURI"] / "icons/icon.ico", "icon")
