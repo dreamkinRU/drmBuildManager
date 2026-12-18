@@ -6,19 +6,19 @@
 
 Владелец зафиксировал **Rust/Tauri** как текущую архитектуру. .NET CLI в `src/drmbuildmanager`, legacy NSIS-script и отдельный CLI-контракт v1 переведены в исторический контур; они сохранены, но не являются текущим путем PR #1.
 
-Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. Базовое доказательство перед этим tracking-изменением: [Windows fast 50369922916](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50369922916) для `8ddbd6820fce7cfe542d74e54cbcf67d1f46e073` — `SUCCESS`.
+Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. Доказательство per-run manifest перед этим tracking-изменением: [Windows fast 50392975876](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50392975876) для code HEAD `173e253631e99ec1dca20f7fbf552d8929bc76db` — `SUCCESS`, 13 Rust tests и три GUI manifest со статусом `PASS`.
 
 ## Текущие статусы
 
 | Пакет | Статус deliverable | Доказательство | Что остаётся отдельно |
 |---|---|---|---|
-| DBM-002 / issue #2 — профиль drmLLMstudio | **Выполнен.** Профиль, схема и русское README синхронизированы; текущий pin — `35eaf44441634af0877b64b81b8250d063b704e5`. | Локально пройдена полная JSON Schema; в `fast 50369922916` пройден Windows contract для обоих профилей. | Production-сборка Studio, реальная Windows и NSIS-приёмка — `NOT RUN`. |
+| DBM-002 / issue #2 — профиль drmLLMstudio | **Выполнен.** Профиль, схема и русское README синхронизированы; текущий pin — `35eaf44441634af0877b64b81b8250d063b704e5`. | Локально пройдена полная JSON Schema; в `fast 50392975876` пройден Windows contract для обоих профилей. | Production-сборка Studio, реальная Windows и NSIS-приёмка — `NOT RUN`. |
 | DBM-003 / issue #3 — NSIS acceptance harness | **Выполнен как harness.** Dry-run, проверка SHA, изолированные пути, smoke/uninstall-контракт и сохранность user-data описаны и реализованы. | `tests/packaging/harness-contract-tests.ps1` добавлен в текущий `fast`; выполняются только dry-run-негативные контракты. | Фактические install/smoke/uninstall в одноразовой Windows VM — `NOT RUN`. |
 | DBM-004 / issue #4 — CLI/toolchain specification | **Выполнен как историческая спецификация.** Сравнение runtime и требования к обнаружению инструментов сохранены. | Владельческое решение и фактическая архитектура записаны в `docs/ARCHITECTURE.md`. | Текущий candidate не реализует отдельный CLI v1; не выдавать спецификацию за выполненный `doctor`. |
-| DBM-005 / issue #5 — executable engine и source manager | **OPEN, частично реализован в Rust/Tauri.** Update, build, output check, launch и supervisor существуют. | Native/GUI evidence в PR #1. | Отдельные CLI `doctor`/`plan`/`history`, полный run manifest и реальная Windows 10/11 acceptance не завершены. |
+| DBM-005 / issue #5 — executable engine и source manager | **OPEN, частично реализован в Rust/Tauri.** Update, build, output check, launch, supervisor и per-run manifest существуют. | `fast 50392975876`: 13 tests, clean/confirmed/dirty GUI PASS и три manifest с проверенными source/profile/artifact SHA. | Отдельные CLI `doctor`/`plan`/`history`, фактический tool doctor, полная failure matrix и реальная Windows 10/11 acceptance не завершены. |
 | Эксперименты PR #11–#13 | **DEFERRED по решению владельца, без merge.** | Это статические browser-прототипы и их собственные capture, не доказательства текущего Tauri UI. | Новое решение требуется только для явного возобновления эксперимента; в PR #1 они не интегрируются. |
 
-Владелец решил закрыть issues #2–#4 как выполненные deliverable со ссылками на evidence; issue #5 оставить open, а PR #11–#13 — открытыми отложенными Draft без merge. Закрытие deliverable не закрывает продуктовые release gates.
+Issues **#2–#4 закрыты как Done** со ссылками на evidence. Issue **#5 остаётся open**: per-run manifest добавлен, но doctor, полная failure matrix и продуктовая acceptance не закрыты. PR **#11–#13 остаются открытыми отложенными Draft без merge**. Закрытие deliverable не закрывает продуктовые release gates.
 
 ## Историческая справка
 

@@ -2,7 +2,7 @@
 
 ## Текущая доказательная база
 
-Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. Базовый [Windows fast 50369922916](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50369922916) для `8ddbd6820fce7cfe542d74e54cbcf67d1f46e073` завершился `SUCCESS`: release compile, native/Rust tests, deterministic G1–G5, schema contract, clean/dirty one-click update и реальные WebView-сценарии.
+Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. [Windows fast 50392975876](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50392975876) для code HEAD `173e253631e99ec1dca20f7fbf552d8929bc76db` завершился `SUCCESS`: release compile, 13 native/Rust tests, deterministic G1–G5, schema contract, clean/dirty one-click update, реальные WebView-сценарии и три проверенных per-run manifest.
 
 Обе конфигурации профилей проходят локальную проверку `Draft202012Validator` и Windows contract test. Эти результаты не заменяют реальную пользовательскую Windows или полный production-прогон.
 
@@ -34,13 +34,13 @@
 
 В candidate добавлены проверки stale `expectedSha`, отмены confirmation без изменения SHA/workspace/profile и tampering профиля/ZIP hash в release manifest. Их результат для текущего HEAD публикуется в PR #1; это не закрывает всю матрицу.
 
-Остаётся фактически доказать отсутствующий инструмент, обрыв сети, ошибку компилятора, нехватку диска, повреждённый кэш и прерванную упаковку на разных этапах. Для каждого случая требуются `FAILED`/`CANCELLED`, полезная диагностика, сохранённый журнал и отсутствие ложного `SUCCESS`.
+Per-run manifest теперь записывает `PASS`/`FAIL`/`CANCELLED`, а unit tests проверяют формирование этих статусов. Но end-to-end evidence для ошибок ещё неполный: остаётся фактически доказать отсутствующий инструмент, обрыв сети, ошибку компилятора, нехватку диска, повреждённый кэш и прерванную упаковку на разных этапах. Для каждого случая требуются `FAIL`/`CANCELLED`, полезная диагностика, сохранённый журнал и manifest, отсутствие ложного `SUCCESS`.
 
 ### 7. Подписание и полный состав поставки не подтверждены
 
 В candidate добавлены `stage-portable.ps1` и `verify-release-manifest.ps1`: Portable manifest связывает EXE, оба профиля, ZIP hashes и размеры, а contract test проверяет отклонение tampering. Текущий статус честно записан как `UNSIGNED` и `NOT RUN`; результат для текущего HEAD публикуется в PR #1.
 
-Остаются фактическое подписание или явный релиз без подписи, проверка SmartScreen, per-run manifest сборки и полный manifest инструментов/SDK/зависимостей. Метрика 20 000 000 байт по-прежнему покрывает только EXE и `profiles/`, а не полную release-поставку.
+Per-run manifest сборки реализован и проверен в Windows GUI-сценариях; он не заменяет release manifest. Остаются фактическое подписание или явный релиз без подписи, проверка SmartScreen и полный manifest инструментов/SDK/зависимостей. Метрика 20 000 000 байт по-прежнему покрывает только EXE и `profiles/`, а не полную release-поставку.
 
 ### 8. Предупреждения CI Actions требуют обновления
 
@@ -55,4 +55,5 @@
 - Studio остаётся на точном `sourceSha`; прежние 13 schema-ошибок устранены без ослабления проверок.
 - One-click update проверен в clean/dirty WebView-сценариях: одно подтверждение, no-op без повторного checkout, сохранность dirty-работы и повторная проверка профиля.
 - Suspended spawn, Job Object и завершение дочерних процессов прошли нативные тесты.
+- Per-run manifest записывает источник, профиль, шаги, exit codes, длительности, артефакты и `PASS`/`FAIL`/`CANCELLED`; Windows GUI evidence независимо сверяет SHA и не повышает `NOT RUN` gates.
 - Детерминированные контракты отклоняют изменённый EXE builder и отсутствующий нативный launch; внешний API в приёмке не используется.
