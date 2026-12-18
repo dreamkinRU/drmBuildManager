@@ -75,20 +75,11 @@ jobs:
           $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
           if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
           "Reused Builder from Fast ${{ steps.producer.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
-      - name: Stage portable EXE, profiles, ZIP and size evidence
+      - name: Stage portable EXE, profiles, ZIP and release manifest
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force portable-dist/profiles/drmllmstudio,portable-dist/profiles/drmbuildmanager | Out-Null
-          Copy-Item builder-output/drmbuildmanager.exe portable-dist/
-          Copy-Item profiles/drmllmstudio/profile.json portable-dist/profiles/drmllmstudio/profile.json
-          Copy-Item profiles/drmbuildmanager/profile.json portable-dist/profiles/drmbuildmanager/profile.json
-          $exe=Get-Item portable-dist/drmbuildmanager.exe
-          $profileBytes=(Get-ChildItem portable-dist/profiles -Recurse -File | Measure-Object -Property Length -Sum).Sum
-          $payloadBytes=$exe.Length+$profileBytes
-          if ($payloadBytes -gt 20000000) { throw "Portable payload exceeds 20 MB: $payloadBytes" }
-          Compress-Archive -Path portable-dist/drmbuildmanager.exe,portable-dist/profiles -DestinationPath portable-dist/drmBuildManager-Portable-win-x64.zip
-          $hash=(Get-FileHash $exe.FullName).Hash
-          @{bytes=$exe.Length;profile_bytes=$profileBytes;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILES INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
+          ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha '${{ github.event.pull_request.head.sha || github.sha }}'
+          ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
           Get-Content portable-dist/evidence.json
       - uses: actions/cache@v4
         with:

@@ -18,7 +18,7 @@ try {
         throw "Dry-run contract failed: exit=$exit output=$($output | Out-String)"
     }
 
-    $output = & pwsh -NoProfile -File $harness -Installer $installer -ExpectedSha256 ('0' * 64) -SmokeExecutable 'bin/app.exe' -Uninstaller 'uninstall.exe' -UserData $userData
+    $output = & pwsh -NoProfile -File $harness -Installer $installer -ExpectedSha256 (('0' * 64) -join '') -SmokeExecutable 'bin/app.exe' -Uninstaller 'uninstall.exe' -UserData $userData
     $exit = $LASTEXITCODE
     $json = ($output | Out-String).Trim() | ConvertFrom-Json
     if ($exit -ne 1 -or $json.status -ne 'FAIL') { throw 'Wrong installer hash was not rejected.' }

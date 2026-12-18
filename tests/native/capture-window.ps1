@@ -38,7 +38,7 @@ try {
     if ((Get-Content $marker -Raw).Trim() -ne 'launched') { throw 'Fixture launch marker differs' }
     }
     if ($env:DBM_CI_VERSION_CASE -eq 'true') {
-      if ($gui.scenario -ne 'native-version-manager-git-update-build' -or !$gui.initialMismatch -or !$gui.postUpdateCompatible -or $gui.confirmations -ne 1 -or !$gui.technicalRefsCollapsed) { throw 'Version manager acceptance fields missing' }
+      if ($gui.scenario -ne 'native-version-manager-git-update-build' -or !$gui.initialMismatch -or !$gui.postUpdateCompatible -or $gui.confirmations -ne 1 -or $gui.cancelConfirmations -ne 1 -or !$gui.cancelledWithoutChanges -or !$gui.staleShaRejected -or !$gui.technicalRefsCollapsed) { throw 'Version manager acceptance fields missing' }
       if ($gui.before.sha -eq $gui.after.sha) { throw 'SHA was not updated' }
       $sha=(& git -C $env:DBM_CI_GUI_WORKSPACE rev-parse HEAD).Trim()
       if($env:DBM_CI_DIRTY_CASE -eq 'true'){

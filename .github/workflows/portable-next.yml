@@ -126,6 +126,10 @@ jobs:
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/packaging/harness-contract-tests.ps1
+      - name: Test portable release manifest contracts
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/packaging/release-manifest-contract-tests.ps1
       - name: Validate build profile contracts
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
@@ -143,21 +147,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Fixture build failed' }
           & native-fixture/target/release/dbm_fixture.exe
           if ($LASTEXITCODE -ne 0) { throw 'Fixture launch failed' }
-      - name: Stage portable EXE, profiles, ZIP and size evidence
+      - name: Stage portable EXE, profiles, ZIP and release manifest
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force portable-dist/profiles/drmllmstudio,portable-dist/profiles/drmbuildmanager | Out-Null
-          Copy-Item builder-output/drmbuildmanager.exe portable-dist/
-          Copy-Item profiles/drmllmstudio/profile.json portable-dist/profiles/drmllmstudio/profile.json
-          Copy-Item profiles/drmbuildmanager/profile.json portable-dist/profiles/drmbuildmanager/profile.json
-          $exe=Get-Item portable-dist/drmbuildmanager.exe
-          $profileBytes=(Get-ChildItem portable-dist/profiles -Recurse -File | Measure-Object -Property Length -Sum).Sum
-          $payloadBytes=$exe.Length+$profileBytes
-          if ($payloadBytes -gt 20000000) { throw "Portable payload exceeds 20 MB: $payloadBytes" }
-          Compress-Archive -Path portable-dist/drmbuildmanager.exe,portable-dist/profiles -DestinationPath portable-dist/drmBuildManager-Portable-win-x64.zip
-          $hash=(Get-FileHash $exe.FullName).Hash
-          @{bytes=$exe.Length;profile_bytes=$profileBytes;payload_bytes=$payloadBytes;sha256=$hash;engine='BUILD PROFILES INCLUDED - NOT ACCEPTED';size_target_met=$true} | ConvertTo-Json | Set-Content portable-dist/evidence.json
+          ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha '${{ github.event.pull_request.head.sha || github.sha }}' -BuilderTree '${{ steps.source.outputs.tree }}'
+          ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
           Get-Content portable-dist/evidence.json
       - name: Prepare source-pinned Git fixture and GUI profile
         if: steps.scope.outputs.regression == 'true'

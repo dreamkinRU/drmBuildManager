@@ -196,14 +196,22 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
     proof.resolvedTarget=target;
     if(!proof.initialMismatch||active.sha===target)throw new Error('Initial SHA mismatch required');
     const before=active.sha;
+    let staleShaRejected=false;
+    try{await invoke('update_project',{workspace,expectedSha:'0'.repeat(40),target,confirmed:true});}catch(e){staleShaRejected=String(e).includes('SHA устарел');}
+    proof.staleShaRejected=staleShaRejected;
+    if(!staleShaRejected)throw new Error('Stale expected SHA was not rejected');
     const previousConfirm=window.confirm;
-    let confirms=0;
-    window.confirm=()=>{confirms++;return true;};
+    let confirms=0,cancelConfirmations=0;
     try{
       navigate('overview');
       proof.oneClickEnabled=!$('quickUpdate').disabled;
       proof.oneClickLabel=$('quickUpdate').textContent;
       if(!proof.oneClickEnabled||proof.oneClickLabel!=='Обновить версию')throw new Error('Dashboard update-version button unavailable');
+      window.confirm=()=>{cancelConfirmations++;return false;};
+      $('quickUpdate').click();
+      await until(()=>cancelConfirmations===1&&!busy&&!updating&&active?.sha===before,'cancelled update completion',70000);
+      proof.cancelledWithoutChanges=active.sha===before&&active.workspace===workspace&&!selectedProfile;
+      window.confirm=()=>{confirms++;return true;};
       $('quickUpdate').click();
       await until(()=>!busy&&!updating&&active?.sha===target&&selectedProfile,'confirmed Git revision change',70000);
       const settledSha=active.sha,settledWorkspace=active.workspace;
@@ -211,14 +219,14 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
       await until(()=>!busy&&!updating&&active?.sha===settledSha&&active?.workspace===settledWorkspace&&selectedProfile,'no-op update completion',70000);
       proof.noOpWithoutConfirmation=confirms===1;
     }finally{window.confirm=previousConfirm;}
-    proof.confirmations=confirms;
+    proof.confirmations=confirms;proof.cancelConfirmations=cancelConfirmations;
     proof.after={sha:active.sha,branch:active.branch,dirty:active.dirty};
     proof.buildWorkspace=displayPath(active.workspace);
     if(proof.before.dirty){const original=await invoke('inspect_project',{workspace});proof.originalAfter={sha:original.sha,branch:original.branch,dirty:original.dirty};if(original.sha!==before||original.branch!==proof.before.branch||!original.dirty||active.workspace===original.workspace)throw new Error('Original dirty workspace not preserved');}
     proof.profileAfter=selectedProfile;
     proof.postUpdateCompatible=availableProfiles.some(v=>v.compatible&&v.sourceSha===target);
     proof.cardsAfter=[...$('versionCards').querySelectorAll('.version-card strong')].map(e=>e.textContent);
-    if(confirms!==1||before===active.sha||!proof.postUpdateCompatible)throw new Error('Revision switch or profile unblocking failed');
+    if(confirms!==1||cancelConfirmations!==1||!proof.cancelledWithoutChanges||!proof.staleShaRejected||before===active.sha||!proof.postUpdateCompatible)throw new Error('Revision switch, cancellation, stale SHA rejection or profile unblocking failed');
     navigate('overview');
   }
   await until(()=>!busy&&active?.workspace&&selectedProfile,'Git connection and pinned profile');
@@ -245,7 +253,7 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
    eventLog.includes('Результат:')&&(proof.eventStepCount>=1||choice.id==='drmllmstudio')&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&
-   proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2));
+   proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2));
   if(!proof.pass)proof.error='GUI evidence assertions failed';
   if(versionCase){navigate('projects');document.querySelector('.content').scrollTop=0;proof.captureView='projects';}
  }catch(error){proof.error=String(error)}
