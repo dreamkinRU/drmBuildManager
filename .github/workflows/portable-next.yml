@@ -25,6 +25,10 @@ jobs:
   fast:
     runs-on: windows-latest
     timeout-minutes: 25
+    env:
+      DBM_RUST: 1.100.1-x86_64-pc-windows-msvc
+      SCCACHE_GHA_ENABLED: 'true'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,26 +50,74 @@ jobs:
             $required=[bool](ConvertFrom-Json '${{ inputs.regression }}')
           }
           "regression=$($required.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate frontend syntax
+        run: node --check portable-next/ui/app.js
+      - name: Identify tracked Builder inputs
+        id: source
+        shell: pwsh
+        run: |
+          $tree = git rev-parse HEAD:portable-next
+          if ($LASTEXITCODE -or $tree -notmatch '^[a-f0-9]{40}$') { throw 'Missing Builder tree' }
+          "tree=$tree" >> $env:GITHUB_OUTPUT
+      - name: Restore exact release binary
+        id: binary
+        uses: actions/cache/restore@v4
+        with:
+          path: builder-output
+          key: dbm-exe-v1-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}
+      - name: Install pinned Rust for build or regression
+        if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:DBM_RUST --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup default $env:DBM_RUST
+          if ($LASTEXITCODE) { throw 'Rust selection failed' }
+          rustc -Vv
       - uses: Swatinem/rust-cache@v2
+        if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
         with:
           workspaces: portable-next
           shared-key: builder-release-v2
-          cache-on-failure: true
           cache-all-crates: true
           cache-workspace-crates: true
-      - name: Validate frontend syntax
-        run: node --check portable-next/ui/app.js
-      - name: Compile release Builder
-        run: cargo build --release --locked --manifest-path portable-next/Cargo.toml
+      - uses: mozilla-actions/sccache-action@v0.0.9
+        if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
+      - name: Compile release Builder on miss
+        if: steps.binary.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          RUSTC_WRAPPER: sccache
+        run: |
+          cargo build --release --locked --manifest-path portable-next/Cargo.toml
+          if ($LASTEXITCODE) { throw 'Builder compilation failed' }
+          New-Item -ItemType Directory -Force builder-output | Out-Null
+          Copy-Item portable-next/target/release/drmbuildmanager.exe builder-output/
+          (Get-FileHash builder-output/drmbuildmanager.exe).Hash | Set-Content builder-output/sha256.txt
+      - name: Verify Builder before packaging
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
+          if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
+          "Builder cache hit=${{ steps.binary.outputs.cache-hit == 'true' }} tree=${{ steps.source.outputs.tree }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/cache/save@v4
+        if: steps.binary.outputs.cache-hit != 'true'
+        with:
+          path: builder-output
+          key: ${{ steps.binary.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         with:
-          name: builder-release-exe
-          path: portable-next/target/release/drmbuildmanager.exe
+          name: builder-release-exe-${{ steps.source.outputs.tree }}
+          path: builder-output/
           if-no-files-found: error
       - name: Test native build engine and process supervisor
         if: steps.scope.outputs.regression == 'true'
+        env:
+          RUSTC_WRAPPER: sccache
         run: cargo test --release --locked --manifest-path portable-next/Cargo.toml -- --nocapture
+      - name: Report compiler cache statistics
+        if: always() && (steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true')
+        run: sccache --show-stats
       - name: Build and execute Rust fixture
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh

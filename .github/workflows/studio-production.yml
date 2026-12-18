@@ -19,30 +19,65 @@ concurrency:
 jobs:
   portable:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'product-acceptance'
+    permissions:
+      contents: read
+      actions: read
     runs-on: windows-latest
     env:
       BUILD_PARALLELISM: ${{ inputs.parallelism || '1' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: portable-next
-          shared-key: builder-release-v2
-          cache-on-failure: true
-          cache-all-crates: true
-          cache-workspace-crates: true
       - name: Validate frontend syntax
-        shell: pwsh
         run: node --check portable-next/ui/app.js
-      - name: Compile native desktop
-        run: cargo build --release --locked --manifest-path portable-next/Cargo.toml
+      - name: Find successful Fast artifact for this revision
+        id: producer
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const repo = context.repo
+            const head = context.payload.pull_request?.head.sha || context.sha
+            const {stdout} = await exec.getExecOutput('git', ['rev-parse', 'HEAD:portable-next'])
+            const tree = stdout.trim()
+            if (!/^[a-f0-9]{40}$/.test(tree)) throw Error('Invalid Builder tree')
+            const name = 'builder-release-exe-' + tree
+            for (let attempt = 0; attempt < 61; attempt++) {
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({
+                ...repo, head_sha: head, per_page: 100
+              })
+              const runs = data.workflow_runs.filter(r =>
+                r.path.split('@')[0] === '.github/workflows/portable-next.yml' &&
+                r.head_sha === head && r.head_repository?.full_name === process.env.GITHUB_REPOSITORY &&
+                ['pull_request','push','workflow_dispatch'].includes(r.event))
+              for (const run of runs.filter(r => r.conclusion === 'success')) {
+                const {data} = await github.rest.actions.listWorkflowRunArtifacts({...repo, run_id: run.id, name})
+                if (!data.artifacts.some(a => a.name === name && !a.expired)) continue
+                core.setOutput('run', String(run.id))
+                core.setOutput('name', name)
+                core.info('Reusing ' + name + ' from ' + run.html_url)
+                return
+              }
+              if (!runs.some(r => r.status !== 'completed') || attempt === 60) break
+              await new Promise(resolve => setTimeout(resolve, 20000))
+            }
+            throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.producer.outputs.run }}
+          name: ${{ steps.producer.outputs.name }}
+          path: builder-output
+      - name: Verify Fast checksum before execution
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
+          if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
+          "Reused Builder from Fast ${{ steps.producer.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
       - name: Stage portable EXE, profile, ZIP and size evidence
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force portable-dist/profiles/drmllmstudio | Out-Null
-          Copy-Item portable-next/target/release/drmbuildmanager.exe portable-dist/
+          Copy-Item builder-output/drmbuildmanager.exe portable-dist/
           Copy-Item profiles/drmllmstudio/profile.json portable-dist/profiles/drmllmstudio/profile.json
           $exe=Get-Item portable-dist/drmbuildmanager.exe
           $profile=Get-Item portable-dist/profiles/drmllmstudio/profile.json
