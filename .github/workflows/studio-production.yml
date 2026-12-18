@@ -36,7 +36,7 @@ jobs:
         shell: pwsh
         run: node --check portable-next/ui/app.js
       - name: Compile native desktop
-        run: cargo build --release --manifest-path portable-next/Cargo.toml
+        run: cargo build --release --locked --manifest-path portable-next/Cargo.toml
       - name: Stage portable EXE, profile, ZIP and size evidence
         shell: pwsh
         run: |
