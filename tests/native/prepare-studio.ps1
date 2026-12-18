@@ -7,7 +7,13 @@ $pin=[string]((Get-Content $profilePath -Raw | ConvertFrom-Json).sourceSha)
 if ($pin -cnotmatch '^[0-9a-f]{40}$') { throw 'Pinned Studio sourceSha is not a full lowercase Git SHA' }
 git clone --no-checkout https://github.com/dreamkinRU/drmLLMstudio.git $studio
 if ($LASTEXITCODE) { throw 'Studio clone failed' }
-git -C $studio fetch origin refs/pull/193/head
+git -C $studio fetch origin --prune --tags
+if ($LASTEXITCODE) { throw 'Studio ref fetch failed' }
+& git -C $studio cat-file -e "${pin}^{commit}" 2>$null
+if ($LASTEXITCODE) {
+  git -C $studio fetch origin $pin
+  if ($LASTEXITCODE) { throw "Pinned Studio commit fetch failed: $pin" }
+}
 git -C $studio checkout --detach $pin
 if ($LASTEXITCODE) { throw "Pinned Studio checkout failed: $pin" }
 $resolvedSha=(& git -C $studio rev-parse HEAD).Trim()

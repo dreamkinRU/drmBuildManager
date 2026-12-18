@@ -6,7 +6,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=(Resolve-Path $Evidence).Path
 $report=Join-Path $root 'five-gate-acceptance.json'
-$results=[ordered]@{source='real Windows GUI and GitHub pinned PR';gates=@();product_acceptance='PARTIAL';reason='Physical RX 7800 XT Vulkan inference not measured by GitHub Actions'}
+$results=[ordered]@{source='real Windows GUI and immutable pinned source';gates=@();product_acceptance='PARTIAL';reason='Physical GPU inference is outside builder acceptance'}
 $pinned=''
 function Gate([string]$name,[scriptblock]$check) {
   try {
@@ -46,12 +46,16 @@ try {
     $results['nsisBytes']=$installers[0].Length
     $results['nsisSha256']=(Get-FileHash $installers[0].FullName).Hash
   }
-  Gate 'G5 Studio PR currency and native launch' {
-    $revisions=Invoke-RestMethod -Uri 'https://api.github.com/repos/dreamkinRU/drmLLMstudio/pulls/193' -Headers @{'User-Agent'='drmBuildManager-product-acceptance'} -TimeoutSec 25
-    $live=[string]$revisions.head.sha
-    $results['remoteStudioSha']=$live
-    if($live -ne $pinned){throw "STALE: PR193 HEAD $live differs from pinned profile $pinned"}
+  Gate 'G5 Native launch and builder integrity' {
     if(-not (($gui.events -join [Environment]::NewLine).Contains('Запущен '))){throw 'No native Studio launch event'}
+    $builder=Join-Path $root 'drmbuildmanager.exe'
+    if(!(Test-Path $builder -PathType Leaf)){throw 'Builder executable missing'}
+    $staged=Get-Content (Join-Path $root 'evidence.json') -Raw | ConvertFrom-Json
+    $expected=[string]$staged.sha256
+    if($expected -cnotmatch '^[0-9A-Fa-f]{64}$'){throw 'Invalid staged builder SHA256'}
+    $actual=(Get-FileHash -LiteralPath $builder -Algorithm SHA256).Hash
+    if($actual -ne $expected){throw "Builder checksum mismatch: expected $expected, actual $actual"}
+    $results['builderSha256']=$actual
   }
   # Export the exact binaries validated above, without rebuilding or modifying Studio.
   $delivery=Join-Path $root 'studio-delivery'
@@ -70,7 +74,7 @@ try {
     if((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $hash){throw "Delivery hash mismatch: $name"}
     @{name=$name;bytes=(Get-Item -LiteralPath $destination).Length;sha256=$hash}
   })
-  @{sourceSha=$pinned;files=$manifest;product_acceptance='PARTIAL'} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $delivery 'manifest.json') -Encoding UTF8
+  @{sourceSha=$pinned;builderSha256=$results['builderSha256'];files=$manifest;product_acceptance='PARTIAL'} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $delivery 'manifest.json') -Encoding UTF8
   $results['delivery']=$manifest
   $results['gate_result']='PASS'
 } catch {

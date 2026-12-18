@@ -115,6 +115,10 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
         run: cargo test --release --locked --manifest-path portable-next/Cargo.toml -- --nocapture
+      - name: Test deterministic acceptance contracts
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/acceptance-contract-tests.ps1
       - name: Report compiler cache statistics
         if: always() && (steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true')
         run: sccache --show-stats

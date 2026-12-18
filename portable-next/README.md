@@ -11,6 +11,10 @@ Native Windows 10/11 x64 desktop workspace, under development in Draft PR #1. Th
 - A **Build and Launch** action: after all profile steps pass, launch the configured desktop executable; if the executable is missing, show a failure instead of claiming acceptance.
 - A Windows CI artifact with the unpacked `drmbuildmanager.exe`, `profiles/drmllmstudio/profile.json`, `drmBuildManager-Portable-win-x64.zip` and `evidence.json`. Total uncompressed portable payload must be <=20,000,000 bytes.
 
+## Algorithm selection
+
+[Builder algorithm comparison](../docs/BUILDER_ALGORITHMS.md) explains what each algorithm does, its usefulness and limits, and why acceptance combines immutable source pins, SHA-256 integrity checks, output validation and native launch evidence instead of polling an external HEAD.
+
 ## Use
 
 Extract `drmBuildManager-Portable-win-x64.zip` preserving its `profiles/` folder, or take the unpacked EXE **together** with `profiles/`. Launch `drmbuildmanager.exe`. Select a Git folder in Projects. Save the project. Build only if the checkout HEAD matches the pinned profile sourceSha. The profile is external and editable: target specific revisions explicitly, never force-checkout or change the project's Git branch.
