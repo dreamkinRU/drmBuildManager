@@ -2,6 +2,16 @@ $ErrorActionPreference='Stop'
 $sdk=$env:VULKAN_SDK
 if(!$sdk){throw 'SDK missing'}
 $dest=Join-Path (Resolve-Path portable-dist).Path 'dependencies\vulkan'
+if ($sdk -eq $dest) {
+  & "$dest\Bin\glslc.exe" --version
+  if($LASTEXITCODE){throw 'Cached shader compiler failed'}
+  $config=Get-ChildItem $dest -Recurse -File | Where-Object Name -Match '^spirv-headers(-config|config)\.cmake$' | Select-Object -First 1
+  if(!$config){throw 'Cached SPIRV-Headers configuration missing'}
+  "VULKAN_SDK=$dest" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+  "CMAKE_PREFIX_PATH=$dest" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+  Write-Host 'Compact Vulkan cache verified'
+  exit 0
+}
 New-Item -ItemType Directory -Force "$dest\Bin","$dest\Lib","$dest\Include" | Out-Null
 Copy-Item "$sdk\Include\*" "$dest\Include" -Recurse -Force
 Copy-Item "$sdk\Lib\vulkan-1.lib" "$dest\Lib"

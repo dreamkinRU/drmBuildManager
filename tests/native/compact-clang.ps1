@@ -2,7 +2,7 @@ $ErrorActionPreference='Stop'
 $root=$env:DBM_DEPENDENCIES
 $name='libclang-18.1.1'
 $dest=Join-Path $root $name
-if(Test-Path (Join-Path $dest 'clang\native\libclang.dll')){exit 0}
+if(!(Test-Path (Join-Path $dest 'clang\native\libclang.dll'))){
 $stage=Join-Path $root ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
@@ -26,6 +26,7 @@ try {
  Move-Item -LiteralPath $source -Destination $dest
  Write-Output 'Compact libclang ready'
 } finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
+}
 $lib=Join-Path $dest 'clang\native\libclang.dll'
 if(!(Test-Path $lib)){throw 'Normalized DLL missing'}
 $env:LIBCLANG_PATH=Split-Path $lib

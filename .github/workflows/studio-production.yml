@@ -64,8 +64,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.npm
-            ${{ runner.temp }}/vulkan-sdk.exe
-          key: studio-tools-${{ runner.os }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
+          key: studio-tools-lean-v2-${{ runner.os }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
+      - name: Restore compact compiler packages
+        id: compact-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            portable-dist/dependencies
+            portable-dist/compact-vulkan-win-x64.zip
+            portable-dist/compact-vulkan-win-x64.zip.json
+          key: compact-tools-v1-${{ runner.os }}-${{ hashFiles('tests/native/compact-clang.ps1', 'tests/native/compact-vulkan.ps1', 'tests/native/prepare-studio.ps1', 'profiles/drmllmstudio/profile.json') }}
       - name: Prepare pinned Studio and compiler tools
         shell: pwsh
         run: ./tests/native/prepare-studio.ps1
@@ -85,6 +93,15 @@ jobs:
       - name: Package compact Vulkan SDK and select it for acceptance
         shell: pwsh
         run: ./tests/native/compact-vulkan.ps1
+      - name: Save validated compact compiler packages
+        if: steps.compact-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            portable-dist/dependencies
+            portable-dist/compact-vulkan-win-x64.zip
+            portable-dist/compact-vulkan-win-x64.zip.json
+          key: ${{ steps.compact-cache.outputs.cache-primary-key }}
       - name: Select benchmark parallelism
         shell: pwsh
         run: |

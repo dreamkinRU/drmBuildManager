@@ -20,6 +20,15 @@ if ($LASTEXITCODE) {
 }
 $version='1.4.363.1'
 $sdk="C:\VulkanSDK\$version"
+$compact=Join-Path $root 'dependencies\vulkan'
+$zip=Join-Path $root 'compact-vulkan-win-x64.zip'
+if ((Test-Path "$compact\Bin\glslc.exe") -and (Test-Path "$compact\Lib\vulkan-1.lib") -and (Test-Path "$compact\Include\vulkan\vulkan.h") -and (Test-Path $zip) -and (Test-Path "$zip.json")) {
+  $manifest=Get-Content "$zip.json" -Raw | ConvertFrom-Json
+  if ($manifest.version -eq $version -and (Get-FileHash $zip -Algorithm SHA256).Hash -eq $manifest.sha256) {
+    $sdk=$compact
+    Write-Host 'Using cached compact Vulkan SDK'
+  }
+}
 if (!(Test-Path "$sdk\Bin\glslc.exe")) {
   $installer=Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
   if (!(Test-Path $installer)) { Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer -TimeoutSec 300 }
