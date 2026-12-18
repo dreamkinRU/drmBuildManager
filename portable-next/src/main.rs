@@ -116,9 +116,9 @@ mod process_tree {
 struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool }
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
-struct Settings { theme:String, output_directory:String, close_on_success:bool }
+struct Settings { theme:String, output_directory:String, close_on_success:bool, #[serde(default)] native_jobs:u8 }
 impl Default for Settings {
-    fn default()->Self { Self{theme:"dark".into(),output_directory:String::new(),close_on_success:false} }
+    fn default()->Self { Self{theme:"dark".into(),output_directory:String::new(),close_on_success:false,native_jobs:0} }
 }
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
@@ -152,7 +152,7 @@ async fn studio_remote_versions()->Result<serde_json::Value,String>{
   let pr=fetch("pulls/193")?;
   let sha=pr["head"]["sha"].as_str().ok_or("Missing PR SHA")?;
   if sha.len()!=40||!sha.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Invalid SHA".into())}
-  let runs=fetch(&format!("actions/runs?head_sha={sha}&per_page=10")).ok();
+  let runs=fetch(&format!("actions/runs?head_sha={sha}&event=pull_request&per_page=100")).ok();
   Ok(serde_json::json!({"pr":pr,"runs":runs}))
  }).await.map_err(|e|e.to_string())?
 }
@@ -235,6 +235,7 @@ fn load_settings()->Result<Settings,String>{
 #[tauri::command]
 fn save_settings(settings:Settings)->Result<Settings,String>{
     if !["dark","light","system"].contains(&settings.theme.as_str()){return Err("Недопустимая тема".into())}
+    if ![0,1,2,4].contains(&settings.native_jobs){return Err("Допустимое число задач: профиль, 1, 2 или 4".into())}
     write_json(&config_file("settings.json")?,&settings)?;
     Ok(settings)
 }
@@ -296,9 +297,18 @@ fn safe_relative(root:&Path,rel:&str)->Result<PathBuf,String>{
     let path=Path::new(rel);
     if path.is_absolute()||path.components().any(|c|!matches!(c,Component::Normal(_)|Component::CurDir)){return Err("Некорректный относительный путь в профиле".into())}
     let full=root.join(path);
-    if full.exists(){
-        let canonical=full.canonicalize().map_err(|e|e.to_string())?;
-        if !canonical.starts_with(root){return Err("Выход за пределы проекта".into())}
+    // Resolve the closest existing ancestor too, including a symlink/junction
+    // above a not-yet-created output file.
+    for ancestor in full.ancestors(){
+        match std::fs::symlink_metadata(ancestor){
+            Ok(_)=>{
+                let canonical=ancestor.canonicalize().map_err(|e|e.to_string())?;
+                if !canonical.starts_with(root){return Err("Выход за пределы проекта".into())}
+                break;
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
+            Err(e)=>return Err(e.to_string()),
+        }
     }
     Ok(full)
 }
@@ -348,6 +358,22 @@ mod native_tests {
         assert!(Command::new(root.join("fixture.exe")).output().unwrap().status.success());
         assert!(log.lock().unwrap().iter().any(|line|line.contains("fixture.exe")));
         println!("{}",log.lock().unwrap().join("\n"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn unchanged_copy_preserves_file_and_changed_copy_replaces_it(){
+        let root=std::env::temp_dir().join(format!("dbm-copy-test-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let from=root.join("from");let to=root.join("to");
+        std::fs::write(&from,vec![42u8;70000]).unwrap();
+        assert!(copy_if_changed(&from,&to).unwrap());
+        let modified=std::fs::metadata(&to).unwrap().modified().unwrap();
+        assert!(!copy_if_changed(&from,&to).unwrap());
+        assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(),modified);
+        let mut changed=vec![42u8;70000];changed[69999]=43;
+        std::fs::write(&from,&changed).unwrap();
+        assert!(copy_if_changed(&from,&to).unwrap());
+        assert_eq!(std::fs::read(&to).unwrap(),changed);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -417,7 +443,15 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
     let project=inspect(workspace)?;
     let root=PathBuf::from(&project.workspace);
     emit(&app,"info",format!("Чтение профиля: {}",profile_id),0);
-    let build=read_profile(&profile_id)?;
+    let mut build=read_profile(&profile_id)?;
+    let jobs=load_settings()?.native_jobs;
+    if ![0,1,2,4].contains(&jobs){return Err("Некорректное число задач в настройках".into())}
+    for step in &mut build.steps {
+        if jobs!=0 && step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") {
+            step.env.insert("CMAKE_BUILD_PARALLEL_LEVEL".into(),jobs.to_string());
+        }
+        if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {emit(&app,"info",format!("Параллельность CMake: {value}"),0);}
+    }
     if !build.source_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",build.source_sha,project.sha))}
     let log_dir=config_file("logs")?;
     std::fs::create_dir_all(&log_dir).map_err(|e|format!("Создание папки журналов: {e}"))?;
@@ -449,13 +483,38 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
     result
 }
 type Reporter=Arc<dyn Fn(&str,String,usize)+Send+Sync>;
+// Avoid touching identical sidecars: Cargo/Tauri can reuse unchanged build inputs.
+fn copy_if_changed(from:&Path,to:&Path)->std::io::Result<bool>{
+    use std::io::Read;
+    let mut source=std::fs::File::open(from)?;
+    if let Ok(mut dest)=std::fs::File::open(to){
+        let size=source.metadata()?.len();
+        if size==dest.metadata()?.len(){
+            let mut a=[0u8;65536];let mut b=[0u8;65536];let mut left=size;
+            let mut equal=true;
+            while left>0{
+                let n=left.min(a.len() as u64) as usize;
+                source.read_exact(&mut a[..n])?;
+                dest.read_exact(&mut b[..n])?;
+                if a[..n]!=b[..n]{equal=false;break}
+                left-=n as u64;
+            }
+            if equal{return Ok(false)}
+        }
+    }
+    drop(source);
+    std::fs::copy(from,to)?;
+    Ok(true)
+}
 fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,launch:bool,report:Reporter)->Result<(),String>{
     let total=build.steps.len();
+    let build_started=std::time::Instant::now();
     report("info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
     for (i,step) in build.steps.iter().enumerate(){
         if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Остановлено пользователем".into())}
         let cwd=safe_relative(&root,&step.cwd)?;
         report("step",format!("{}/{} · {} {} {}",i+1,total,step.operation,step.executable,step.args.join(" ")),i+1);
+        let step_started=std::time::Instant::now();
         match step.operation.as_str(){
             "process"=>{
                 let allowed=["cargo","npm","python","dotnet","rustc"];
@@ -513,11 +572,13 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 let from=safe_relative(&root,&step.from)?;
                 let to=safe_relative(&root,&step.to)?;
                 if let Some(parent)=to.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?}
-                std::fs::copy(from,to).map_err(|e|e.to_string())?;
+                if !copy_if_changed(&from,&to).map_err(|e|e.to_string())?{report("info","Файл не изменился: повторное копирование не требуется".into(),i+1);}
             }
             _=>return Err(format!("Операция профиля не поддерживается: {}",step.operation))
         }
+        report("timing",format!("Шаг {}/{}: {} мс",i+1,total,step_started.elapsed().as_millis()),i+1);
     }
+    report("timing",format!("Все шаги профиля: {} мс",build_started.elapsed().as_millis()),total);
     for (path,bytes) in verify_outputs(&root,&build.outputs)? {
         report("info",format!("Результат: {} · {} bytes",path.display(),bytes),total);
     }

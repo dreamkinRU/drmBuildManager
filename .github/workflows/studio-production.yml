@@ -6,6 +6,8 @@ on:
       - 'profiles/drmllmstudio/profile.json'
       - 'tests/native/prepare-studio.ps1'
       - 'tests/native/five-gate-acceptance.ps1'
+      - 'portable-next/src/**'
+      - 'portable-next/ui/**'
   workflow_dispatch:
     inputs:
       parallelism:
@@ -13,6 +15,10 @@ on:
         type: choice
         options: ['1', '4']
         default: '1'
+      repeat:
+        description: 'Measure a second build in the same workspace'
+        type: boolean
+        default: false
 concurrency:
   group: studio-production-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
@@ -82,6 +88,22 @@ jobs:
           finally {
             $timer.Stop()
             @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
+          }
+      - name: Measure immediate repeat build through GUI
+        if: github.event_name == 'pull_request' || inputs.repeat == true
+        shell: pwsh
+        run: |
+          $first=Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json
+          $evidencePath=$env:DBM_CI_GUI_EVIDENCE
+          if (!$evidencePath -or !(Test-Path $evidencePath)) { throw 'First build GUI evidence missing' }
+          Copy-Item $evidencePath portable-dist/first-build-gui.json
+          Copy-Item portable-dist/native-window.png portable-dist/first-build.png
+          Remove-Item $evidencePath,portable-dist/native-window.png,portable-dist/native-window-evidence.json -Force
+          $timer=[Diagnostics.Stopwatch]::StartNew()
+          try { ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist }
+          finally {
+            $timer.Stop()
+            @{first_seconds=$first.seconds;repeat_seconds=$timer.Elapsed.TotalSeconds;parallelism=$first.parallelism;sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/repeat-benchmark.json
           }
       - name: Verify five sequential production acceptance gates
         shell: pwsh
