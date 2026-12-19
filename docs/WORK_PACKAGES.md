@@ -6,7 +6,7 @@
 
 Владелец зафиксировал **Rust/Tauri** как текущую архитектуру. .NET CLI в `src/drmbuildmanager`, legacy NSIS-script и отдельный CLI-контракт v1 переведены в исторический контур; они сохранены, но не являются текущим путем PR #1.
 
-Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. Доказательство per-run manifest перед этим tracking-изменением: [Windows fast 50392975876](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50392975876) для code HEAD `173e253631e99ec1dca20f7fbf552d8929bc76db` — `SUCCESS`, 13 Rust tests и три GUI manifest со статусом `PASS`.
+Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. Доказательство per-run manifest перед этим tracking-изменением: [Windows fast 50479917256](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50479917256) для code HEAD `554efec98be5ed88763ddd3f4760996e02f9d91f` — `SUCCESS`, 13 Rust tests, три GUI manifest со статусом `PASS` и Actions на Node.js 24 без Node 20 warnings.
 
 ## Текущие статусы
 

@@ -2,7 +2,7 @@
 
 ## Текущая доказательная база
 
-Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. [Windows fast 50392975876](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50392975876) для code HEAD `173e253631e99ec1dca20f7fbf552d8929bc76db` завершился `SUCCESS`: release compile, 13 native/Rust tests, deterministic G1–G5, schema contract, clean/dirty one-click update, реальные WebView-сценарии и три проверенных per-run manifest.
+Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. [Windows fast 50479917256](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50479917256) для code HEAD `554efec98be5ed88763ddd3f4760996e02f9d91f` завершился `SUCCESS` за 2 мин 53 с: 13 native/Rust tests, deterministic G1–G5, schema contract, clean/dirty one-click update, реальные WebView-сценарии, packaging и три per-run manifest. Actions выполнялись на Node.js 24 без Node 20 warnings; EXE/ZIP SHA-256, ZIP CRC и hashes артефактов в manifest независимо сверены. Payload: **7 187 527 / 20 000 000 байт**, ZIP: **2 330 438 байт**.
 
 Обе конфигурации профилей проходят локальную проверку `Draft202012Validator` и Windows contract test. Эти результаты не заменяют реальную пользовательскую Windows или полный production-прогон.
 
@@ -42,10 +42,6 @@ Per-run manifest теперь записывает `PASS`/`FAIL`/`CANCELLED`, а
 
 Per-run manifest сборки реализован и проверен в Windows GUI-сценариях; он не заменяет release manifest. Остаются фактическое подписание или явный релиз без подписи, проверка SmartScreen и полный manifest инструментов/SDK/зависимостей. Метрика 20 000 000 байт по-прежнему покрывает только EXE и `profiles/`, а не полную release-поставку.
 
-### 8. Предупреждения CI Actions требуют обновления
-
-Прогон Windows сообщает об устаревшем Node.js 20 у `actions/checkout@v4`, `actions/cache@v4`, `actions/upload-artifact@v4` и других actions. При проверке новых releases GitHub API дважды вернул `rate limit` для `actions/cache` (включая единственный разрешённый retry), поэтому major-обновления не выполнялись вслепую. Нужно сверить breaking changes поддерживаемых версий и повторить проверки.
-
 ## Закрытые решения и подтверждённые пункты
 
 - Scope ограничен двумя проектами: **drmBuildManager и drmLLMstudio**.
@@ -57,3 +53,4 @@ Per-run manifest сборки реализован и проверен в Window
 - Suspended spawn, Job Object и завершение дочерних процессов прошли нативные тесты.
 - Per-run manifest записывает источник, профиль, шаги, exit codes, длительности, артефакты и `PASS`/`FAIL`/`CANCELLED`; Windows GUI evidence независимо сверяет SHA и не повышает `NOT RUN` gates.
 - Детерминированные контракты отклоняют изменённый EXE builder и отсутствующий нативный launch; внешний API в приёмке не используется.
+- Actions переведены с Node.js 20 на Node.js 24: `actions/checkout@v5`, `actions/cache@v5`, `actions/upload-artifact@v6`, `actions/download-artifact@v7`, `actions/github-script@v8`, `mozilla-actions/sccache-action@v0.0.11`; `Swatinem/rust-cache@v2` уже использовал Node.js 24. Breaking changes и inputs сверены перед обновлением. В `fast 50479917256` все updated actions прошли и Node 20 warnings отсутствуют; отдельный production-прогон обновлённого workflow остаётся открытым gate #2.
