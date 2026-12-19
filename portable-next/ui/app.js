@@ -126,11 +126,12 @@ $('theme').onchange=()=>{settings.theme=$('theme').value;applyTheme();};
 async function init(){
  lock(true);
  try{
-  const loaded=await Promise.allSettled([invoke('list_projects'),invoke('load_settings'),invoke('runtime_info'),invoke('build_state')]);
+  const loaded=await Promise.allSettled([invoke('list_projects'),invoke('load_settings'),invoke('runtime_info'),invoke('build_state'),invoke('app_version')]);
   if(loaded[0].status==='fulfilled')profiles=loaded[0].value;else log('Проекты: '+loaded[0].reason);
   if(loaded[1].status==='fulfilled')settings=loaded[1].value;else log('Настройки: '+loaded[1].reason);
   if(loaded[2].status==='fulfilled')$('runtime').textContent='Portable · '+loaded[2].value;
   if(loaded[3].status==='fulfilled')building=loaded[3].value;
+  if(loaded[4].status==='fulfilled')$('footerVersion').textContent='v'+loaded[4].value;
   $('theme').value=settings.theme;$('output').value=settings.outputDirectory;$('closeOnSuccess').checked=settings.closeOnSuccess;$('nativeJobs').value=String(settings.nativeJobs||0);
   applyTheme();await refreshFolders();
   const listen=window.__TAURI__.event?.listen;

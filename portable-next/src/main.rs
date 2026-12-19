@@ -247,6 +247,8 @@ fn write_json<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
 #[tauri::command]
 fn runtime_info()->String { format!("{} / {}",std::env::consts::OS,std::env::consts::ARCH) }
 #[tauri::command]
+fn app_version(app:tauri::AppHandle)->String{app.package_info().version.to_string()}
+#[tauri::command]
 fn list_projects()->Result<Vec<Project>,String>{
     match std::fs::read_to_string(config_file("projects.json")?){
         Ok(s)=>serde_json::from_str(&s).map_err(|e|e.to_string()),
@@ -1514,7 +1516,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor])
+        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,app_version])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
