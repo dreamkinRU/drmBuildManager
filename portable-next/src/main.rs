@@ -234,6 +234,9 @@ fn external_windows_path_normalization(){
     assert_eq!(external_path(Path::new(r"\\?\UNC\server\share")),PathBuf::from(r"\\server\share"));
 }
 fn config_file(file:&str)->Result<PathBuf,String>{
+    if let Some(dir)=std::env::var_os("DBM_CONFIG_DIR"){
+        return Ok(external_path(Path::new(&dir)).join(file))
+    }
     Ok(external_path(std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Не найдена папка приложения")?).join(file))
 }
 fn write_json<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
@@ -627,10 +630,14 @@ mod native_tests {
 }
 
 fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
-    emit(&app,"info",format!("Проверка рабочей копии: {}",workspace),0);
+    let notify=Arc::new(move|kind:&str,message:String,step:usize|emit(&app,kind,message,step));
+    run_profile_with_notify(notify,workspace,profile_id,state,launch)
+}
+fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
+    notify("info",format!("Проверка рабочей копии: {}",workspace),0);
     let project=inspect(workspace)?;
     let root=PathBuf::from(&project.workspace);
-    emit(&app,"info",format!("Чтение профиля: {}",profile_id),0);
+    notify("info",format!("Чтение профиля: {}",profile_id),0);
     let mut build=read_profile(&profile_id)?;
     if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
     let profile_path=profile_file(&profile_id)?;
@@ -641,7 +648,7 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
         if jobs!=0 && step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") {
             step.env.insert("CMAKE_BUILD_PARALLEL_LEVEL".into(),jobs.to_string());
         }
-        if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {emit(&app,"info",format!("Параллельность CMake: {value}"),0);}
+        if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {notify("info",format!("Параллельность CMake: {value}"),0);}
     }
     let expected_sha=build.resolve_source_sha(&root)?;
     if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",expected_sha,project.sha))}
@@ -659,6 +666,7 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
     let run_started=std::time::Instant::now();
     let failure=write_error.clone();
     let recorded=events.clone();
+    let sink=notify.clone();
     let reporter:Reporter=Arc::new(move|kind,message,step|{
         match recorded.lock(){
             Ok(mut values)=>values.push(serde_json::json!({"kind":kind,"message":message,"step":step,"elapsedMs":run_started.elapsed().as_millis() as u64})),
@@ -670,7 +678,7 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
             target.flush()
         })();
         if let Err(error)=write_result{if let Ok(mut slot)=failure.lock(){*slot=Some(error.to_string())}}
-        emit(&app,kind,message,step);
+        sink(kind,message,step);
     });
     reporter("info",format!("Профиль {} · Журнал сборки: {}",profile_id,log_path.display()),0);
     let mut result=execute_profile(&root,&build,state,launch,reporter.clone());
@@ -1367,4 +1375,259 @@ fn main(){
         })
         .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
+}
+#[cfg(all(test,windows))]
+mod failure_injection_tests {
+    use super::*;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Fixture { base: PathBuf, root: PathBuf, config: PathBuf, sha: String }
+
+    fn fixture(name: &str) -> Fixture {
+        let base = std::env::temp_dir().join(format!("dbm-fi-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let config = base.join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        git(&root, &["init", "-b", "main", "."]).unwrap();
+        git(&root, &["config", "user.email", "builder-tests@localhost"]).unwrap();
+        git(&root, &["config", "user.name", "Builder Tests"]).unwrap();
+        std::fs::write(root.join("fixture.txt"), "fixture").unwrap();
+        git(&root, &["add", "fixture.txt"]).unwrap();
+        git(&root, &["commit", "-m", "fixture"]).unwrap();
+        let sha = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        Fixture { base, root: root.canonicalize().unwrap(), config: config.canonicalize().unwrap(), sha }
+    }
+
+    fn write_profile(f: &Fixture, id: &str, steps: serde_json::Value, outputs: serde_json::Value) {
+        let dir = f.config.join("profiles").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = serde_json::json!({ "sourceSha": f.sha.clone(), "steps": steps, "outputs": outputs });
+        std::fs::write(dir.join("profile.json"), serde_json::to_vec_pretty(&profile).unwrap()).unwrap();
+    }
+
+    fn notify_sink() -> Arc<dyn Fn(&str, String, usize) + Send + Sync> {
+        Arc::new(|_, _, _| {})
+    }
+
+    fn run(f: &Fixture, id: &str) -> (Result<(), String>, PathBuf) {
+        std::env::set_var("DBM_CONFIG_DIR", &f.config);
+        let state = Arc::new(Mutex::new(JobState { running: true, cancel: false }));
+        let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), id.to_string(), state, false);
+        std::env::remove_var("DBM_CONFIG_DIR");
+        (result, f.config.join("logs"))
+    }
+
+    fn journal_contains(logs: &Path, needle: &str) -> bool {
+        if let Ok(entries) = std::fs::read_dir(logs) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().map(|e| e == "log").unwrap_or(false) {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        if text.contains(needle) { return true; }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn manifest(logs: &Path) -> serde_json::Value {
+        let file = std::fs::read_dir(logs).unwrap().flatten().map(|e| e.path())
+            .find(|p| p.file_name().map(|n| n.to_string_lossy().contains(".manifest.")).unwrap_or(false))
+            .expect("manifest file must exist");
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+    }
+
+    fn log_text(logs: &Path) -> String {
+        let file = std::fs::read_dir(logs).unwrap().flatten().map(|e| e.path())
+            .find(|p| p.extension().map(|e| e == "log").unwrap_or(false))
+            .expect("journal file must exist");
+        std::fs::read_to_string(file).unwrap()
+    }
+
+    fn cleanup(f: &Fixture) {
+        let _ = std::fs::remove_dir_all(&f.base);
+    }
+
+    #[test]
+    fn fi_control_pass_writes_pass_manifest() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("control");
+        std::fs::write(f.root.join("main.rs"), "fn main(){println!(\"fixture\");}").unwrap();
+        write_profile(&f, "fi-control", serde_json::json!([
+            { "operation": "process", "cwd": ".", "executable": "rustc", "args": ["main.rs", "-o", "fixture.exe"] }
+        ]), serde_json::json!([{ "kind": "desktop", "path": "fixture.exe" }]));
+        let (result, logs) = run(&f, "fi-control");
+        assert!(result.is_ok(), "control run must pass: {:?}", result);
+        let m = manifest(&logs);
+        assert_eq!(m["status"], "PASS");
+        assert_eq!(m["steps"][0]["status"], "PASS");
+        assert_eq!(m["steps"][0]["exitCode"].as_i64(), Some(0));
+        assert_eq!(m["artifacts"].as_array().map(|a| a.len()), Some(1));
+        assert!(log_text(&logs).contains("Build finished successfully"));
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_compiler_error_fails_with_manifest_and_journal() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("compiler");
+        std::fs::write(f.root.join("broken.rs"), "fn main(){ let x = ; }").unwrap();
+        write_profile(&f, "fi-compiler", serde_json::json!([
+            { "operation": "process", "cwd": ".", "executable": "rustc", "args": ["broken.rs", "-o", "broken.exe"] }
+        ]), serde_json::json!([]));
+        let (result, logs) = run(&f, "fi-compiler");
+        let error = result.expect_err("compiler error must fail the run");
+        assert!(error.contains("Шаг 1 завершился с кодом"), "unexpected error: {error}");
+        let m = manifest(&logs);
+        assert_eq!(m["status"], "FAIL");
+        assert_eq!(m["steps"][0]["status"], "FAIL");
+        assert_eq!(m["steps"][0]["exitCode"].as_i64(), Some(1));
+        assert!(m["error"].is_string());
+        let journal = log_text(&logs);
+        assert!(journal.contains("error"), "journal must keep compiler diagnostics");
+        assert!(journal.contains("Build failed"));
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_not_allowed_tool_is_rejected() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("allowlist");
+        write_profile(&f, "fi-allowlist", serde_json::json!([
+            { "operation": "process", "cwd": ".", "executable": "curl", "args": ["https://example.com"] }
+        ]), serde_json::json!([]));
+        let (result, logs) = run(&f, "fi-allowlist");
+        let error = result.expect_err("not allowed tool must fail the run");
+        assert!(error.contains("Команда не разрешена"), "unexpected error: {error}");
+        let m = manifest(&logs);
+        assert_eq!(m["status"], "FAIL");
+        assert_eq!(m["steps"][0]["status"], "FAIL");
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_missing_script_fails_with_diagnostics() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("missing-script");
+        write_profile(&f, "fi-missing-script", serde_json::json!([
+            { "operation": "process", "cwd": ".", "executable": "python", "args": ["definitely-missing-script.py"] }
+        ]), serde_json::json!([]));
+        let (result, logs) = run(&f, "fi-missing-script");
+        let error = result.expect_err("missing script must fail the run");
+        assert!(error.contains("Шаг 1 завершился с кодом"), "unexpected error: {error}");
+        let m = manifest(&logs);
+        assert_eq!(m["status"], "FAIL");
+        assert_eq!(m["steps"][0]["exitCode"].as_i64(), Some(2));
+        assert!(log_text(&logs).contains("can't open file"), "journal must keep tool diagnostics");
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_network_break_fails_with_diagnostics() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("network");
+        write_profile(&f, "fi-network", serde_json::json!([
+            { "operation": "process", "cwd": ".", "executable": "python", "args": ["-c", "import socket; s=socket.socket(); s.settimeout(5); s.connect(('127.0.0.1',1))"] }
+        ]), serde_json::json!([]));
+        let (result, logs) = run(&f, "fi-network");
+        assert!(result.is_err(), "network break must fail the run");
+        let m = manifest(&logs);
+        assert_eq!(m["status"], "FAIL");
+        let journal = log_text(&logs);
+        assert!(journal.contains("Traceback"), "journal must keep network diagnostics");
+        assert!(journal.contains("ConnectionRefusedError"));
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_io_error_fails_run() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("io");
+        std::fs::write(f.root.join("blocker"), "file").unwrap();
+        write_profile(&f, "fi-io", serde_json::json!([
+            { "operation": "mkdir", "cwd": ".", "to": "blocker" }
+        ]), serde_json::json!([]));
+        let (result, logs) = run(&f, "fi-io");
+        assert!(result.is_err(), "I/O error must fail the run");
+        let m = manifest(&logs);
+        assert_eq!(m["status"], "FAIL");
+        assert_eq!(m["steps"][0]["status"], "FAIL");
+        assert!(m["error"].is_string());
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_profile_tamper_mid_run_is_rejected() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("tamper");
+        write_profile(&f, "fi-tamper", serde_json::json!([
+            { "operation": "process", "cwd": ".", "executable": "python", "args": ["-c", "import time; time.sleep(3)"] }
+        ]), serde_json::json!([]));
+        std::env::set_var("DBM_CONFIG_DIR", &f.config);
+        let logs = f.config.join("logs");
+        let profile_path = f.config.join("profiles").join("fi-tamper").join("profile.json");
+        let tamper_logs = logs.clone();
+        let tamper = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            loop {
+                if journal_contains(&tamper_logs, "1/1") {
+                    std::fs::write(&profile_path, b"{\"tampered\":true}").unwrap();
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(60), "step did not start");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let state = Arc::new(Mutex::new(JobState { running: true, cancel: false }));
+        let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), "fi-tamper".to_string(), state, false);
+        tamper.join().unwrap();
+        std::env::remove_var("DBM_CONFIG_DIR");
+        let error = result.expect_err("tampered profile must fail the run");
+        assert!(error.contains("Профиль изменился во время сборки"), "unexpected error: {error}");
+        let m = manifest(&logs);
+        assert_eq!(m["status"], "FAIL");
+        assert!(m["error"].as_str().map(|e| e.contains("Профиль изменился")).unwrap_or(false));
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_cancellation_writes_cancelled_manifest() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fixture("cancel");
+        write_profile(&f, "fi-cancel", serde_json::json!([
+            { "operation": "process", "cwd": ".", "executable": "python", "args": ["-c", "import time; time.sleep(60)"] }
+        ]), serde_json::json!([]));
+        std::env::set_var("DBM_CONFIG_DIR", &f.config);
+        let logs = f.config.join("logs");
+        let state = Arc::new(Mutex::new(JobState { running: true, cancel: false }));
+        let cancel_state = state.clone();
+        let cancel_logs = logs.clone();
+        let canceller = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            loop {
+                if journal_contains(&cancel_logs, "1/1") {
+                    cancel_state.lock().unwrap().cancel = true;
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(60), "step did not start");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), "fi-cancel".to_string(), state, false);
+        canceller.join().unwrap();
+        std::env::remove_var("DBM_CONFIG_DIR");
+        assert!(started.elapsed() < Duration::from_secs(30), "cancellation must be prompt");
+        let error = result.expect_err("cancelled run must not succeed");
+        assert!(error.to_lowercase().contains("останов"), "unexpected error: {error}");
+        let m = manifest(&logs);
+        assert_eq!(m["status"], "CANCELLED");
+        assert_eq!(m["steps"][0]["status"], "CANCELLED");
+        assert!(!log_text(&logs).is_empty(), "journal must be preserved");
+        cleanup(&f);
+    }
 }
