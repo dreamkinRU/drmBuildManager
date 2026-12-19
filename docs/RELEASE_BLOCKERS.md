@@ -22,9 +22,11 @@
 
 ## Обязательно решить перед публичным релизом
 
-### 4. Подготовка чистой машины неполная
+### 4. Подготовка чистой машины: doctor реализован и проверен, чистая машина открыта
 
-На чистой Windows 10 нужно проверить Git, MSVC/Windows SDK, WebView2, Rust, Node/npm, Python, CMake, Ninja, libclang, NSIS и Vulkan SDK. Автоматическая компактная загрузка Vulkan SDK явно недоступна (`portable-next/src/main.rs`, `prepare_vulkan_sdk`), а полноценная подготовка Node/Python не доказана. Нужен проверенный portable-набор инструментов либо точный список требований и фактически проверенный `doctor`; текущий Tauri-кандидат не заявляет исторический CLI `doctor` как реализованный.
+Команда `doctor` реализована в Tauri-кандидате (`portable-next/src/main.rs`, `run_doctor` + tauri-command `doctor`): read-only проверка Git, Rust (rustc/cargo), Node/npm, Python, CMake, Ninja, NSIS (makensis), MSVC (vswhere + cl.exe), Windows SDK, WebView2 Runtime (реестр), libclang и Vulkan SDK; для каждого инструмента сообщаются статус `OK`/`MISSING`, версия и путь, ничего не устанавливается и не создаётся. Покрыта e2e-тестами `doctor_*` в `fast`: все инструменты присутствуют в отчёте; git/rustc/cargo/python/node находятся на CI с версиями; отсутствующий инструмент деградирует в `MISSING` без паники; запуск не создаёт файлов в каталоге конфигурации. Точный список требований — этот перечень.
+
+Остаётся открыть: фактическая проверка на чистой Windows 10 (gate #1), проверенный portable-набор инструментов (автоматическая компактная загрузка Vulkan SDK по-прежнему недоступна, `prepare_vulkan_sdk`), полноценная подготовка Node/Python и проводка `toolVersionsStatus` в per-run manifest из фактического `doctor`.
 
 ### 5. Не выполнена изолированная приёмка NSIS
 

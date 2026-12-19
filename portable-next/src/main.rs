@@ -448,10 +448,13 @@ fn verify_outputs(root:&Path, outputs:&[BuildOutput])->Result<Vec<(PathBuf,u64)>
     Ok(result)
 }
 #[cfg(test)]
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
 mod native_tests {
     use super::*;
     #[test]
     fn builds_fixture_through_engine(){
+        let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
         let root=std::env::temp_dir().join(format!("dbm-engine-test-{}",std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let root=root.canonicalize().unwrap();
@@ -1297,6 +1300,119 @@ fn ci_gui_evidence(evidence:String)->Result<(),String>{
     let file=std::env::var_os("DBM_CI_GUI_EVIDENCE").ok_or("GUI evidence path missing")?;
     std::fs::write(PathBuf::from(file),evidence).map_err(|e|e.to_string())
 }
+#[derive(Clone,Serialize)]
+#[serde(rename_all="camelCase")]
+struct DoctorCheck {
+    tool:String,
+    status:String,
+    #[serde(skip_serializing_if="Option::is_none")]
+    version:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    path:Option<String>,
+    detail:String,
+}
+
+fn probe_version(executable:&str,args:&[&str])->Option<String>{
+    let output=Command::new(executable).args(args).output().ok()?;
+    if !output.status.success(){return None}
+    let line=String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or("").trim().to_string();
+    if line.is_empty(){None}else{Some(line)}
+}
+
+fn doctor_probe(tool:&str,executable:&str,args:&[&str])->DoctorCheck{
+    match probe_version(executable,args){
+        Some(version)=>DoctorCheck{tool:tool.into(),status:"OK".into(),version:Some(version),path:None,detail:String::new()},
+        None=>DoctorCheck{tool:tool.into(),status:"MISSING".into(),version:None,path:None,detail:format!("{executable}: команда версии не выполнена")}
+    }
+}
+
+#[cfg(windows)]
+fn doctor_msvc()->DoctorCheck{
+    let found=(||->Option<(String,PathBuf)>{
+        let pf=std::env::var_os("ProgramFiles(x86)")?;
+        let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
+        if !vswhere.is_file(){return None}
+        let out=Command::new(&vswhere).args(["-latest","-prerelease","-products","*","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-property","installationPath"]).output().ok()?;
+        if !out.status.success(){return None}
+        let root=String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if root.is_empty(){return None}
+        let msvc=PathBuf::from(&root).join("VC").join("Tools").join("MSVC");
+        let version=std::fs::read_dir(&msvc).ok()?.flatten().map(|e|e.file_name().to_string_lossy().into_owned()).max()?;
+        let cl=msvc.join(&version).join("bin").join("Hostx64").join("x64").join("cl.exe");
+        if !cl.is_file(){return None}
+        Some((version,cl))
+    })();
+    match found{
+        Some((version,cl))=>DoctorCheck{tool:"msvc".into(),status:"OK".into(),version:Some(version),path:Some(cl.to_string_lossy().into_owned()),detail:String::new()},
+        None=>DoctorCheck{tool:"msvc".into(),status:"MISSING".into(),version:None,path:None,detail:"MSVC cl.exe не найден через vswhere".into()}
+    }
+}
+
+#[cfg(windows)]
+fn doctor_windows_sdk()->DoctorCheck{
+    let root=std::env::var_os("WindowsSdkDir").map(PathBuf::from)
+        .or_else(||std::env::var_os("ProgramFiles(x86)").map(|p|PathBuf::from(p).join("Windows Kits").join("10")));
+    let version=std::env::var("WindowsSDKVersion").ok();
+    match root{
+        Some(r) if r.join("Include").is_dir()=>DoctorCheck{tool:"windows-sdk".into(),status:"OK".into(),version,path:Some(r.to_string_lossy().into_owned()),detail:String::new()},
+        _=>DoctorCheck{tool:"windows-sdk".into(),status:"MISSING".into(),version:None,path:None,detail:"Windows SDK Include не найден".into()}
+    }
+}
+
+#[cfg(windows)]
+fn doctor_webview2()->DoctorCheck{
+    let version=Command::new("reg.exe").args(["query",r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}","/v","pv"]).output().ok()
+        .filter(|o|o.status.success())
+        .and_then(|o|String::from_utf8_lossy(&o.stdout).lines().find(|l|l.contains("pv")).and_then(|l|l.split_whitespace().last().map(|v|v.to_string())))
+        .filter(|v|!v.is_empty());
+    match version{
+        Some(v)=>DoctorCheck{tool:"webview2".into(),status:"OK".into(),version:Some(v),path:None,detail:String::new()},
+        None=>DoctorCheck{tool:"webview2".into(),status:"MISSING".into(),version:None,path:None,detail:"WebView2 Runtime не найден в реестре".into()}
+    }
+}
+
+#[cfg(windows)]
+fn doctor_libclang()->DoctorCheck{
+    match discover_clang(""){
+        Some(p)=>DoctorCheck{tool:"libclang".into(),status:"OK".into(),version:None,path:Some(p.to_string_lossy().into_owned()),detail:String::new()},
+        None=>DoctorCheck{tool:"libclang".into(),status:"MISSING".into(),version:None,path:None,detail:"libclang.dll не найден".into()}
+    }
+}
+
+#[cfg(windows)]
+fn doctor_vulkan()->DoctorCheck{
+    match discover_vulkan_sdk(){
+        Some(p)=>DoctorCheck{tool:"vulkan-sdk".into(),status:"OK".into(),version:None,path:Some(p.to_string_lossy().into_owned()),detail:String::new()},
+        None=>DoctorCheck{tool:"vulkan-sdk".into(),status:"MISSING".into(),version:None,path:None,detail:"Vulkan SDK не найден (Include/vulkan/vulkan.h, Lib/vulkan-1.lib, Bin/glslc.exe)".into()}
+    }
+}
+
+fn run_doctor()->Vec<DoctorCheck>{
+    let mut checks=vec![
+        doctor_probe("git","git",&["--version"]),
+        doctor_probe("rustc","rustc",&["--version"]),
+        doctor_probe("cargo","cargo",&["--version"]),
+        doctor_probe("node","node",&["--version"]),
+        doctor_probe("npm","npm.cmd",&["--version"]),
+        doctor_probe("python","python",&["--version"]),
+        doctor_probe("cmake","cmake",&["--version"]),
+        doctor_probe("ninja","ninja",&["--version"]),
+        doctor_probe("nsis","makensis",&["-VERSION"]),
+    ];
+    #[cfg(windows)]
+    {
+        checks.push(doctor_msvc());
+        checks.push(doctor_windows_sdk());
+        checks.push(doctor_webview2());
+        checks.push(doctor_libclang());
+        checks.push(doctor_vulkan());
+    }
+    checks
+}
+
+#[tauri::command]
+fn doctor()->Vec<DoctorCheck>{run_doctor()}
+
 fn main(){
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
@@ -1373,14 +1489,12 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
+        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
 mod failure_injection_tests {
     use super::*;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct Fixture { base: PathBuf, root: PathBuf, config: PathBuf, sha: String }
 
@@ -1631,5 +1745,48 @@ mod failure_injection_tests {
         assert_eq!(m["steps"][0]["status"], "CANCELLED");
         assert!(!log_text(&logs).is_empty(), "journal must be preserved");
         cleanup(&f);
+    }
+
+    #[test]
+    fn doctor_reports_every_required_tool() {
+        let checks = run_doctor();
+        let tools: Vec<&str> = checks.iter().map(|c| c.tool.as_str()).collect();
+        for required in ["git","rustc","cargo","node","npm","python","cmake","ninja","nsis","msvc","windows-sdk","webview2","libclang","vulkan-sdk"] {
+            assert!(tools.contains(&required), "doctor must report {required}");
+        }
+        assert!(checks.iter().all(|c| c.status=="OK" || c.status=="MISSING"), "status must be OK or MISSING");
+    }
+
+    #[test]
+    fn doctor_finds_guaranteed_ci_tools() {
+        let checks = run_doctor();
+        for tool in ["git","rustc","cargo","python","node"] {
+            let check = checks.iter().find(|c| c.tool==tool).expect("tool must be reported");
+            assert_eq!(check.status, "OK", "{tool} must be OK on CI: {}", check.detail);
+            assert!(check.version.as_deref().map(|v| !v.is_empty()).unwrap_or(false), "{tool} must report a version");
+        }
+    }
+
+    #[test]
+    fn doctor_missing_probe_is_graceful() {
+        assert!(probe_version("definitely-missing-exe-xyz", &["--version"]).is_none());
+        let check = doctor_probe("phantom", "definitely-missing-exe-xyz", &["--version"]);
+        assert_eq!(check.status, "MISSING");
+        assert!(!check.detail.is_empty());
+    }
+
+    #[test]
+    fn doctor_is_read_only() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("dbm-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("DBM_CONFIG_DIR", &base);
+        let checks = run_doctor();
+        std::env::remove_var("DBM_CONFIG_DIR");
+        assert!(!checks.is_empty());
+        let remaining = std::fs::read_dir(&base).unwrap().count();
+        assert_eq!(remaining, 0, "doctor must not create files or directories");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
