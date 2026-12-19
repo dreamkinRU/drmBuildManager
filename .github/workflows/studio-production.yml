@@ -13,12 +13,16 @@ on:
         description: 'Measure a second build in the same workspace'
         type: boolean
         default: false
+      publish_update:
+        description: 'Publish the rolling latest app update after acceptance'
+        type: boolean
+        default: false
 concurrency:
   group: studio-production-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 jobs:
   portable:
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'product-acceptance'
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'product-acceptance' || github.event.label.name == 'publish-app-update'
     permissions:
       contents: write
       actions: read
@@ -310,7 +314,7 @@ jobs:
           path: portable-dist/drmBuildManager-Portable-win-x64.zip
           if-no-files-found: error
       - name: Publish rolling direct EXE update without ZIP
-        if: success()
+        if: success() && (inputs.publish_update == true || github.event.label.name == 'publish-app-update')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
