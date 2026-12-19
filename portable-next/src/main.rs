@@ -1,0 +1,1370 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use serde::{Serialize,Deserialize};
+use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Write},time::Duration,collections::HashMap};
+use tauri::{Emitter,Manager};
+
+
+#[cfg(windows)]
+mod process_tree {
+    use std::{ffi::c_void,os::windows::io::AsRawHandle,process::{Child,Command},ptr::null_mut};
+    type Handle=*mut c_void;
+    #[repr(C)] struct BasicLimits {
+        process_user_time:i64,job_user_time:i64,flags:u32,
+        min_working_set:usize,max_working_set:usize,active_limit:u32,
+        affinity:usize,priority:u32,scheduling:u32
+    }
+    #[repr(C)] struct IoCounters {read_ops:u64,write_ops:u64,other_ops:u64,read_bytes:u64,write_bytes:u64,other_bytes:u64}
+    #[repr(C)] struct ExtendedLimits {
+        basic:BasicLimits,io:IoCounters,process_memory:usize,
+        job_memory:usize,peak_process_memory:usize,peak_job_memory:usize
+    }
+    const CREATE_SUSPENDED:u32=0x00000004;
+    const CREATE_NO_WINDOW:u32=0x08000000;
+    const TH32CS_SNAPTHREAD:u32=0x00000004;
+    const THREAD_SUSPEND_RESUME:u32=0x0002;
+    #[repr(C)] struct ThreadEntry {size:u32,usage:u32,id:u32,owner:u32,base_priority:i32,delta_priority:i32,flags:u32}
+    #[link(name="kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags:u32,process_id:u32)->Handle;
+        fn Thread32First(snapshot:Handle,entry:*mut ThreadEntry)->i32;
+        fn Thread32Next(snapshot:Handle,entry:*mut ThreadEntry)->i32;
+        fn OpenThread(access:u32,inherit:i32,id:u32)->Handle;
+        fn ResumeThread(thread:Handle)->u32;
+        fn CreateJobObjectW(attributes:Handle,name:*const u16)->Handle;
+        fn SetInformationJobObject(job:Handle,class:i32,info:*const c_void,len:u32)->i32;
+        fn AssignProcessToJobObject(job:Handle,process:Handle)->i32;
+        fn TerminateJobObject(job:Handle,code:u32)->i32;
+        fn CloseHandle(handle:Handle)->i32;
+    }
+    pub struct Job(Handle);
+    impl Job {
+        pub fn spawn(cmd:&mut Command)->Result<(Child,Self),String>{
+            use std::os::windows::process::CommandExt;
+            // Keep the process suspended until it joins the Job Object.
+            cmd.creation_flags(CREATE_SUSPENDED|CREATE_NO_WINDOW);
+            let mut child=cmd.spawn().map_err(|e|format!("CreateProcess suspended: {e}"))?;
+            let job=match Self::attach(&child){
+                Ok(job)=>job,
+                Err(error)=>{let _=child.kill();let _=child.wait();return Err(error)}
+            };
+            if let Err(error)=resume_process_thread(child.id()){
+                let _=job.terminate();let _=child.kill();let _=child.wait();
+                return Err(error)
+            }
+            Ok((child,job))
+        }
+        fn attach(child:&Child)->Result<Self,String>{
+            unsafe {
+                let handle=CreateJobObjectW(null_mut(),std::ptr::null());
+                if handle.is_null(){return Err(format!("CreateJobObjectW: {}",std::io::Error::last_os_error()))}
+                let job=Self(handle);
+                let mut limits:ExtendedLimits=std::mem::zeroed();
+                limits.basic.flags=0x2000;
+                if SetInformationJobObject(handle,9,&limits as *const _ as *const c_void,std::mem::size_of::<ExtendedLimits>() as u32)==0 {
+                    return Err(format!("SetInformationJobObject: {}",std::io::Error::last_os_error()))
+                }
+                if AssignProcessToJobObject(handle,child.as_raw_handle() as Handle)==0 {
+                    return Err(format!("AssignProcessToJobObject: {}",std::io::Error::last_os_error()))
+                }
+                Ok(job)
+            }
+        }
+        pub fn terminate(&self)->Result<(),String>{
+            if unsafe{TerminateJobObject(self.0,1)}==0 {
+                Err(format!("TerminateJobObject: {}",std::io::Error::last_os_error()))
+            } else {Ok(())}
+        }
+    }
+    // std::process::Child does not expose the initial thread handle.
+    // The thread snapshot is taken before the suspended child can execute.
+    fn resume_process_thread(pid:u32)->Result<(),String>{
+        unsafe {
+            let snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+            if snapshot as isize == -1{return Err(format!("Thread snapshot: {}",std::io::Error::last_os_error()))}
+            let mut entry:ThreadEntry=std::mem::zeroed();
+            entry.size=std::mem::size_of::<ThreadEntry>() as u32;
+            let mut found=false;
+            let mut error=None;
+            if Thread32First(snapshot,&mut entry)!=0{
+                loop{
+                    if entry.owner==pid{
+                        found=true;
+                        let thread=OpenThread(THREAD_SUSPEND_RESUME,0,entry.id);
+                        if thread.is_null(){error=Some(format!("OpenThread: {}",std::io::Error::last_os_error()))}
+                        else{
+                            let previous=ResumeThread(thread);
+                            if previous==u32::MAX{error=Some(format!("ResumeThread: {}",std::io::Error::last_os_error()))}
+                            else if previous!=1{error=Some(format!("Unexpected suspend count: {previous}"))}
+                            CloseHandle(thread);
+                        }
+                        break
+                    }
+                    if Thread32Next(snapshot,&mut entry)==0{break}
+                }
+            }
+            CloseHandle(snapshot);
+            if let Some(error)=error{return Err(error)}
+            if !found{return Err(format!("Suspended main thread not found for PID {pid}"))}
+            Ok(())
+        }
+    }
+    impl Drop for Job {fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
+}
+
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool }
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+struct Settings { theme:String, output_directory:String, close_on_success:bool, #[serde(default)] native_jobs:u8 }
+impl Default for Settings {
+    fn default()->Self { Self{theme:"dark".into(),output_directory:String::new(),close_on_success:false,native_jobs:0} }
+}
+#[derive(Clone,Serialize)]
+#[serde(rename_all="camelCase")]
+struct BuildEvent { kind:String, message:String, step:usize }
+#[derive(Default)]
+struct JobState { running:bool, cancel:bool }
+struct AppState(Arc<Mutex<JobState>>);
+
+fn git(path:&Path,args:&[&str])->Result<String,String> {
+    use std::os::windows::process::CommandExt;
+    let out=Command::new("git").creation_flags(0x08000000).current_dir(external_path(path)).args(args).output().map_err(|e|e.to_string())?;
+    if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())}
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+fn inspect(workspace:String)->Result<Project,String> {
+    let path=PathBuf::from(&workspace).canonicalize().map_err(|e|format!("Путь проекта {workspace}: {e}"))?;
+    let root=PathBuf::from(git(&path,&["rev-parse","--show-toplevel"])?).canonicalize().map_err(|e|e.to_string())?;
+    if path!=root{return Err("Выберите корневую папку Git-репозитория".into())}
+    let origin=git(&path,&["remote","get-url","origin"]).unwrap_or_else(|_|"Локальный репозиторий".into());
+    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty:!git(&path,&["--no-optional-locks","status","--porcelain"])?.is_empty()})
+}
+#[tauri::command]
+async fn git_revisions(workspace:String)->Result<Vec<String>,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let p=inspect(workspace)?;let root=Path::new(&p.workspace);
+        let refs=git(root,&["for-each-ref","--format=%(refname)","refs/heads","refs/remotes/origin","refs/tags"])?;
+        Ok(refs.lines().filter(|s|!s.ends_with("/HEAD")).map(str::to_owned).collect())
+    }).await.map_err(|e|e.to_string())?
+}
+fn revision_is_sha(target:&str)->Result<bool,String>{
+    let is_sha=target.len()==40&&target.bytes().all(|b|b.is_ascii_hexdigit());
+    if !is_sha&&!["refs/heads/","refs/remotes/origin/","refs/tags/"].iter().any(|prefix|target.starts_with(prefix)){return Err("Недопустимая ревизия".into())}
+    Ok(is_sha)
+}
+fn resolve_revision(root:&Path,target:&str,is_sha:bool)->Result<String,String>{
+    if is_sha&&git(root,&["cat-file","-e",&format!("{target}^{{commit}}")]).is_err(){git(root,&["fetch","origin",target])?;}
+    git(root,&["rev-parse","--verify","--end-of-options",&format!("{target}^{{commit}}")])
+}
+#[tauri::command]
+async fn resolve_project_revision(workspace:String,target:String)->Result<String,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let project=inspect(workspace)?;
+        let root=Path::new(&project.workspace);
+        let is_sha=revision_is_sha(&target)?;
+        if !is_sha{git(root,&["fetch","origin"])?;}
+        resolve_revision(root,&target,is_sha)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn update_project(workspace:String,expected_sha:String,target:String,confirmed:bool,state:tauri::State<'_,AppState>)->Result<Project,String>{
+    if !confirmed{return Err("Требуется подтверждение обновления".into())}
+    let shared=state.0.clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        let guard=shared.lock().map_err(|e|e.to_string())?;
+        if guard.running{return Err("Сборка выполняется".into())}
+        let p=inspect(workspace)?;
+        if p.sha!=expected_sha{return Err("SHA устарел. Обновите сведения о проекте.".into())}
+        let root=Path::new(&p.workspace);
+        let is_sha=revision_is_sha(&target)?;
+        if !is_sha{git(root,&["fetch","origin"])?;}
+        let resolved=resolve_revision(root,&target,is_sha)?;
+        let current=inspect(p.workspace.clone())?;
+        if current.dirty!=p.dirty||current.sha!=expected_sha{return Err("Рабочая копия изменилась во время получения данных".into())}
+        let updated=if p.dirty {
+            // Never stash, reset, clean or switch a checkout containing local work.
+            let parent=config_file("worktrees")?;
+            std::fs::create_dir_all(&parent).map_err(|e|e.to_string())?;
+            let name=root.file_name().and_then(|v|v.to_str()).ok_or("Некорректное имя проекта")?;
+            let common=git(root,&["rev-parse","--path-format=absolute","--git-common-dir"])?;
+            let short=resolved.get(..12).ok_or("Некорректный SHA")?;
+            let mut selected=None;
+            for i in 0..100 {
+                let target=parent.join(if i==0{format!("{name}-build-{short}")}else{format!("{name}-build-{short}-{i}")});
+                if matches!(std::fs::symlink_metadata(&target),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound){
+                    let path=target.to_str().ok_or("Некорректный путь отдельной сборки")?;
+                    git(root,&["-c","core.hooksPath=/dev/null","worktree","add","--detach","--",path,&resolved])?;
+                    selected=Some(target);break;
+                }
+                if let Ok(candidate)=inspect(target.to_string_lossy().into_owned()){
+                    if candidate.sha==resolved&&!candidate.dirty&&git(&target,&["rev-parse","--path-format=absolute","--git-common-dir"]).ok().as_deref()==Some(common.as_str()){
+                        selected=Some(target);break;
+                    }
+                }
+            }
+            let target=selected.ok_or("Не найдена безопасная рабочая копия")?;
+            let created=inspect(target.to_string_lossy().into_owned())?;
+            if created.sha!=resolved||created.dirty{return Err("Отдельная рабочая копия не прошла проверку".into())}
+            created
+        }else{
+            git(root,&["-c","core.hooksPath=/dev/null","switch","--detach","--no-overwrite-ignore",&resolved])?;
+            inspect(p.workspace.clone())?
+        };
+        let mut list=list_projects()?;list.retain(|v|!v.workspace.eq_ignore_ascii_case(&updated.workspace));if p.dirty&&!list.iter().any(|v|v.workspace.eq_ignore_ascii_case(&p.workspace)){list.push(p.clone());}list.insert(0,updated.clone());write_json(&config_file("projects.json")?,&list)?;
+        drop(guard);Ok(updated)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn inspect_project(workspace:String)->Result<Project,String>{
+    tauri::async_runtime::spawn_blocking(move||inspect(workspace)).await.map_err(|e|e.to_string())?
+}
+// Convert verbatim paths only at external-tool boundaries.
+fn external_path(path:&Path)->PathBuf{
+    let value=path.to_string_lossy();
+    if let Some(rest)=value.strip_prefix(r"\\?\UNC\"){return PathBuf::from(format!(r"\\{}",rest))}
+    if let Some(rest)=value.strip_prefix(r"\\?\"){
+        if rest.as_bytes().get(1)==Some(&b':'){return PathBuf::from(rest)}
+    }
+    path.to_path_buf()
+}
+#[test]
+fn external_windows_path_normalization(){
+    assert_eq!(external_path(Path::new(r"\\?\C:\Builder\dependencies")),PathBuf::from(r"C:\Builder\dependencies"));
+    assert_eq!(external_path(Path::new(r"\\?\UNC\server\share")),PathBuf::from(r"\\server\share"));
+}
+fn config_file(file:&str)->Result<PathBuf,String>{
+    Ok(external_path(std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("Не найдена папка приложения")?).join(file))
+}
+fn write_json<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
+    let bytes=serde_json::to_vec_pretty(value).map_err(|e|e.to_string())?;
+    std::fs::write(path,bytes).map_err(|e|e.to_string())
+}
+#[tauri::command]
+fn runtime_info()->String { format!("{} / {}",std::env::consts::OS,std::env::consts::ARCH) }
+#[tauri::command]
+fn list_projects()->Result<Vec<Project>,String>{
+    match std::fs::read_to_string(config_file("projects.json")?){
+        Ok(s)=>serde_json::from_str(&s).map_err(|e|e.to_string()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(vec![]),
+        Err(e)=>Err(e.to_string())
+    }
+}
+#[tauri::command]
+async fn save_project(workspace:String)->Result<Vec<Project>,String>{
+    let p=inspect_project(workspace).await?;
+    let mut list=list_projects()?;
+    list.retain(|v|!v.workspace.eq_ignore_ascii_case(&p.workspace));
+    list.insert(0,p);
+    write_json(&config_file("projects.json")?,&list)?;
+    Ok(list)
+}
+#[tauri::command]
+fn remove_project(workspace:String)->Result<Vec<Project>,String>{
+    let mut list=list_projects()?;
+    list.retain(|p|!p.workspace.eq_ignore_ascii_case(&workspace));
+    write_json(&config_file("projects.json")?,&list)?;
+    Ok(list)
+}
+#[tauri::command]
+fn load_settings()->Result<Settings,String>{
+    match std::fs::read_to_string(config_file("settings.json")?){
+        Ok(s)=>serde_json::from_str(&s).map_err(|e|e.to_string()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Settings::default()),
+        Err(e)=>Err(e.to_string())
+    }
+}
+#[tauri::command]
+fn save_settings(settings:Settings)->Result<Settings,String>{
+    if !["dark","light","system"].contains(&settings.theme.as_str()){return Err("Недопустимая тема".into())}
+    if ![0,1,2,4].contains(&settings.native_jobs){return Err("Допустимое число задач: профиль, 1, 2 или 4".into())}
+    write_json(&config_file("settings.json")?,&settings)?;
+    Ok(settings)
+}
+#[tauri::command]
+async fn choose_workspace(app:tauri::AppHandle)->Result<Option<String>,String>{
+    use tauri_plugin_dialog::DialogExt;
+    let (tx,rx)=std::sync::mpsc::channel();
+    app.dialog().file().set_title("Выберите папку Git-проекта").pick_folder(move|folder|{let _=tx.send(folder);});
+    tauri::async_runtime::spawn_blocking(move||match rx.recv().map_err(|e|e.to_string())?{
+        Some(folder)=>Ok(Some(folder.into_path().map_err(|e|e.to_string())?.to_string_lossy().into_owned())),
+        None=>Ok(None)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn choose_output(app:tauri::AppHandle)->Result<Option<String>,String>{choose_workspace(app).await}
+#[derive(Clone,Serialize)]
+#[serde(rename_all="camelCase")]
+struct ProfileChoice { id:String,name:String,source_sha:String,#[serde(skip_serializing_if="Option::is_none")] source_ref:Option<String>,#[serde(skip_serializing_if="Option::is_none")] resolution_error:Option<String>,steps:usize,compatible:bool }
+fn profile_folder()->Result<PathBuf,String>{config_file("profiles")}
+fn profile_file(id:&str)->Result<PathBuf,String>{
+ if id.is_empty() || id.len()>100 || !id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_'){return Err("Недопустимый ID профиля".into())}
+ let file=profile_folder()?.join(id).join("profile.json");
+ if !file.is_file(){return Err(format!("Профиль не найден: {id}"))}Ok(file)
+}
+fn read_profile(id:&str)->Result<BuildProfile,String>{serde_json::from_str(&std::fs::read_to_string(profile_file(id)?).map_err(|e|e.to_string())?).map_err(|e|e.to_string())}
+#[tauri::command]
+async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String>{
+ tauri::async_runtime::spawn_blocking(move||{
+ let project=inspect(workspace)?;let mut found=Vec::new();let folder=profile_folder()?;
+ if !folder.exists(){return Ok(found)}
+ for entry in std::fs::read_dir(folder).map_err(|e|e.to_string())?{
+ let entry=entry.map_err(|e|e.to_string())?;
+ if !entry.file_type().map_err(|e|e.to_string())?.is_dir(){continue}
+ let id=entry.file_name().to_string_lossy().to_string();
+ if let Ok(build)=read_profile(&id){
+  if !build.matches_repository(&project.origin){continue}
+  let source_ref=build.source_ref.clone();
+  let (source_sha,resolution_error)=match build.resolve_source_sha(Path::new(&project.workspace)) {
+   Ok(sha)=>(sha,None),
+   Err(e)=>(String::new(),Some(format!("Профиль {id}: {e}"))),
+  };
+  let compatible=!source_sha.is_empty()&&source_sha.eq_ignore_ascii_case(&project.sha);
+  found.push(ProfileChoice{id:id.clone(),name:id,source_sha,source_ref,resolution_error,steps:build.steps.len(),compatible})
+ }
+ }
+ found.sort_by(|a,b|b.compatible.cmp(&a.compatible).then(a.name.cmp(&b.name)));Ok(found)
+ }).await.map_err(|e|e.to_string())?
+}
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct BuildProfile {
+    #[serde(default)] repository:Option<String>,
+    #[serde(default)] source_sha:Option<String>,
+    #[serde(default)] source_ref:Option<String>,
+    steps:Vec<BuildStep>,
+    outputs:Vec<BuildOutput>,
+}
+impl BuildProfile {
+    fn matches_repository(&self,origin:&str)->bool {
+        let Some(expected)=&self.repository else{return true};
+        let normalize=|value:&str|{
+            let normalized=value.trim().to_ascii_lowercase();
+            normalized.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/').to_string()
+        };
+        let expected=normalize(expected);
+        let actual=normalize(origin);
+        actual==expected
+            ||actual==format!("https://github.com/{expected}")
+            ||actual==format!("git@github.com:{expected}")
+            ||actual==format!("ssh://git@github.com/{expected}")
+    }
+    fn resolve_source_sha(&self,root:&Path)->Result<String,String> {
+        match (&self.source_sha,&self.source_ref) {
+            (Some(sha),None)=>{
+                if sha.len()!=40||!sha.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Некорректный sourceSha".into())}
+                Ok(sha.clone())
+            }
+            (None,Some(reference))=>{
+                if !["refs/heads/","refs/remotes/origin/","refs/tags/"].iter().any(|prefix|reference.starts_with(prefix)){return Err("Недопустимый sourceRef".into())}
+                let resolved=git(root,&["rev-parse","--verify","--end-of-options",&format!("{reference}^{{commit}}")])?;
+                if resolved.len()!=40||!resolved.bytes().all(|b|b.is_ascii_hexdigit()){return Err("sourceRef не разрешился в SHA коммита".into())}
+                Ok(resolved)
+            }
+            _=>Err("Профиль должен содержать ровно один sourceSha или sourceRef".into()),
+        }
+    }
+}
+#[derive(Deserialize)]
+struct BuildOutput {kind:String,path:String}
+#[derive(Deserialize)]
+struct BuildStep {
+    operation:String,cwd:String,
+    #[serde(default)] executable:String,
+    #[serde(default)] args:Vec<String>,
+    #[serde(default)] env:HashMap<String,String>,
+    #[serde(default)] to:String,
+    #[serde(default)] from:String,
+}
+fn emit(app:&tauri::AppHandle,kind:&str,message:String,step:usize){
+    let _=app.emit("builder-event",BuildEvent{kind:kind.to_string(),message,step});
+}
+fn safe_relative(root:&Path,rel:&str)->Result<PathBuf,String>{
+    use std::path::Component;
+    let path=Path::new(rel);
+    if path.is_absolute()||path.components().any(|c|!matches!(c,Component::Normal(_)|Component::CurDir)){return Err("Некорректный относительный путь в профиле".into())}
+    let canonical_root=root.canonicalize().map_err(|e|format!("Путь проекта {}: {e}",root.display()))?;
+    let full=canonical_root.join(path);
+    // Resolve the closest existing ancestor too, including a symlink/junction
+    // above a not-yet-created output file.
+    for ancestor in full.ancestors(){
+        match std::fs::symlink_metadata(ancestor){
+            Ok(_)=>{
+                let canonical=ancestor.canonicalize().map_err(|e|e.to_string())?;
+                if !canonical.starts_with(&canonical_root){return Err(format!("Выход за пределы проекта: {} (root {})",canonical.display(),canonical_root.display()))}
+                break;
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
+            Err(e)=>return Err(e.to_string()),
+        }
+    }
+    Ok(full)
+}
+
+#[test]
+fn safe_relative_accepts_external_root(){
+    let root=std::env::temp_dir().canonicalize().unwrap();
+    let plain=external_path(&root);
+    assert_eq!(safe_relative(&plain,"not-yet-created").unwrap(),root.join("not-yet-created"));
+    assert!(safe_relative(&plain,"../escape").is_err());
+}
+#[test]
+fn verify_wildcard_with_plain_root(){
+    let root=std::env::temp_dir().join(format!("dbm-wildcard-{}",std::process::id()));
+    std::fs::create_dir_all(root.join("bundle")).unwrap();
+    std::fs::write(root.join("bundle/setup.exe"),b"fixture").unwrap();
+    let outputs:Vec<BuildOutput>=serde_json::from_value(serde_json::json!([{"kind":"nsis","path":"bundle/*.exe"}])).unwrap();
+    assert_eq!(verify_outputs(&external_path(&root.canonicalize().unwrap()),&outputs).unwrap().len(),1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+fn verify_outputs(root:&Path, outputs:&[BuildOutput])->Result<Vec<(PathBuf,u64)>,String>{
+    if outputs.is_empty(){return Err("Профиль не содержит выходных файлов".into())}
+    let mut result=Vec::new();
+    for output in outputs {
+        let paths=if let Some(dir)=output.path.strip_suffix("/*.exe"){
+            let dir=safe_relative(root,dir)?;
+            let mut found=Vec::new();
+            for entry in std::fs::read_dir(dir).map_err(|e|e.to_string())? {
+                let p=entry.map_err(|e|e.to_string())?.path();
+                if p.extension().and_then(|x|x.to_str()).map(|x|x.eq_ignore_ascii_case("exe")).unwrap_or(false) {
+                    let canonical_root=root.canonicalize().map_err(|e|e.to_string())?;
+                    let canonical_file=p.canonicalize().map_err(|e|e.to_string())?;
+                    let rel=canonical_file.strip_prefix(&canonical_root).map_err(|e|format!("Output outside project: {}: {e}",p.display()))?;
+                    found.push(safe_relative(root,&rel.to_string_lossy())?);
+                }
+            }
+            found
+        }else{vec![safe_relative(root,&output.path)?]};
+        if paths.is_empty() || (output.kind=="nsis" && paths.len()!=1){return Err(format!("Не найден однозначный результат: {}",output.path))}
+        for p in paths {
+            let m=std::fs::metadata(&p).map_err(|e|format!("{}: {e}",p.display()))?;
+            if !m.is_file() || m.len()==0 {return Err(format!("Пустой или отсутствующий результат: {}",p.display()))}
+            result.push((p,m.len()));
+        }
+    }
+    Ok(result)
+}
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    #[test]
+    fn builds_fixture_through_engine(){
+        let root=std::env::temp_dir().join(format!("dbm-engine-test-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        std::fs::write(root.join("main.rs"),"fn main(){println!(\"fixture\");}").unwrap();
+        let profile:BuildProfile=serde_json::from_value(serde_json::json!({
+            "sourceSha":"fixture",
+            "steps":[{"operation":"process","cwd":".","executable":"rustc","args":["main.rs","-o","fixture.exe"]}],
+            "outputs":[{"kind":"desktop","path":"fixture.exe"}]
+        })).unwrap();
+        let log=Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink=log.clone();
+        execute_profile(&root,&profile,Arc::new(Mutex::new(JobState::default())),false,Arc::new(move|_,message,_|sink.lock().unwrap().push(message))).unwrap();
+        assert!(Command::new(root.join("fixture.exe")).output().unwrap().status.success());
+        assert!(log.lock().unwrap().iter().any(|line|line.contains("fixture.exe")));
+        println!("{}",log.lock().unwrap().join("\n"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[cfg(windows)]
+    fn profile_source_ref_resolves_and_rejects_invalid_sources(){
+        let root=std::env::temp_dir().join(format!("dbm-source-ref-test-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root,&["init","-b","main","."]).unwrap();
+        git(&root,&["config","user.email","builder-tests@localhost"]).unwrap();
+        git(&root,&["config","user.name","Builder Tests"]).unwrap();
+        std::fs::write(root.join("fixture.txt"),"fixture").unwrap();
+        git(&root,&["add","fixture.txt"]).unwrap();
+        git(&root,&["commit","-m","fixture"]).unwrap();
+        let sha=git(&root,&["rev-parse","HEAD"]).unwrap();
+        assert!(revision_is_sha(&sha).unwrap());
+        assert_eq!(resolve_revision(&root,&sha,true).unwrap(),sha);
+        assert!(revision_is_sha("main").is_err());
+        let profile:BuildProfile=serde_json::from_value(serde_json::json!({"sourceRef":"refs/heads/main","steps":[],"outputs":[]})).unwrap();
+        assert_eq!(profile.resolve_source_sha(&root).unwrap(),sha);
+        let ambiguous:BuildProfile=serde_json::from_value(serde_json::json!({"sourceSha":sha,"sourceRef":"refs/heads/main","steps":[],"outputs":[]})).unwrap();
+        assert!(ambiguous.resolve_source_sha(&root).is_err());
+        let missing:BuildProfile=serde_json::from_value(serde_json::json!({"steps":[],"outputs":[]})).unwrap();
+        assert!(missing.resolve_source_sha(&root).is_err());
+        let invalid:BuildProfile=serde_json::from_value(serde_json::json!({"sourceRef":"main","steps":[],"outputs":[]})).unwrap();
+        assert!(invalid.resolve_source_sha(&root).is_err());
+        let owned:BuildProfile=serde_json::from_value(serde_json::json!({"repository":"dreamkinRU/drmBuildManager","sourceRef":"refs/heads/main","steps":[],"outputs":[]})).unwrap();
+        assert!(owned.matches_repository("git@github.com:dreamkinRU/drmBuildManager.git"));
+        assert!(owned.matches_repository("https://github.com/dreamkinRU/drmBuildManager.git"));
+        assert!(owned.matches_repository("ssh://git@github.com/dreamkinRU/drmBuildManager.git"));
+        assert!(!owned.matches_repository("https://github.com/dreamkinRU/drmLLMstudio"));
+        assert!(!owned.matches_repository("https://example.com/dreamkinRU/drmBuildManager"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn unchanged_copy_preserves_file_and_changed_copy_replaces_it(){
+        let root=std::env::temp_dir().join(format!("dbm-copy-test-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let from=root.join("from");let to=root.join("to");
+        std::fs::write(&from,vec![42u8;70000]).unwrap();
+        assert!(copy_if_changed(&from,&to).unwrap());
+        let modified=std::fs::metadata(&to).unwrap().modified().unwrap();
+        assert!(!copy_if_changed(&from,&to).unwrap());
+        assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(),modified);
+        let mut changed=vec![42u8;70000];changed[69999]=43;
+        std::fs::write(&from,&changed).unwrap();
+        assert!(copy_if_changed(&from,&to).unwrap());
+        assert_eq!(std::fs::read(&to).unwrap(),changed);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn verifies_real_outputs(){
+        let root=std::env::temp_dir().join(format!("dbm-output-test-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        let outputs=vec![BuildOutput{kind:"desktop".into(),path:"app.exe".into()}];
+        assert!(verify_outputs(&root,&outputs).is_err());
+        std::fs::write(root.join("app.exe"),[]).unwrap();
+        assert!(verify_outputs(&root,&outputs).is_err());
+        std::fs::write(root.join("app.exe"),b"fixture").unwrap();
+        assert_eq!(verify_outputs(&root,&outputs).unwrap()[0].1,7);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn manifest_steps_cover_pass_fail_and_cancellation(){
+        let build:BuildProfile=serde_json::from_value(serde_json::json!({"steps":[
+            {"operation":"process","cwd":".","executable":"cargo","args":["build"]},
+            {"operation":"mkdir","cwd":".","to":"output"}
+        ],"outputs":[]})).unwrap();
+        let passed=vec![
+            serde_json::json!({"kind":"step","step":1,"message":"1/2","elapsedMs":10}),
+            serde_json::json!({"kind":"timing","step":1,"message":"Шаг 1/2: 5 мс","elapsedMs":15}),
+            serde_json::json!({"kind":"step","step":2,"message":"2/2","elapsedMs":20}),
+            serde_json::json!({"kind":"timing","step":2,"message":"Шаг 2/2: 7 мс","elapsedMs":27}),
+            serde_json::json!({"kind":"timing","step":2,"message":"Все шаги профиля: 20 мс","elapsedMs":30})
+        ];
+        let steps=manifest_steps(&build,&passed,&Ok(()));
+        assert_eq!(steps[0]["status"],"PASS");
+        assert_eq!(steps[0]["exitCode"].as_i64(),Some(0));
+        assert_eq!(steps[0]["durationMs"].as_u64(),Some(5));
+        assert_eq!(steps[1]["status"],"PASS");
+        assert!(steps[1]["exitCode"].is_null());
+        assert_eq!(steps[1]["durationMs"].as_u64(),Some(7));
+        let interrupted=vec![
+            serde_json::json!({"kind":"step","step":1,"message":"1/2","elapsedMs":10}),
+            serde_json::json!({"kind":"log","step":1,"message":"compiler output","elapsedMs":25})
+        ];
+        let failed=Err("Шаг 1 завершился с кодом Some(7)".to_string());
+        let steps=manifest_steps(&build,&interrupted,&failed);
+        assert_eq!(run_status(&failed),"FAIL");
+        assert_eq!(steps[0]["status"],"FAIL");
+        assert_eq!(steps[0]["exitCode"].as_i64(),Some(7));
+        assert_eq!(steps[0]["durationMs"].as_u64(),Some(15));
+        assert_eq!(steps[1]["status"],"NOT RUN");
+        assert!(steps[1]["durationMs"].is_null());
+        let cancelled=Err("Сборка остановлена".to_string());
+        let steps=manifest_steps(&build,&interrupted,&cancelled);
+        assert_eq!(run_status(&cancelled),"CANCELLED");
+        assert_eq!(steps[0]["status"],"CANCELLED");
+        assert!(steps[0]["exitCode"].is_null());
+        assert_eq!(steps[1]["status"],"NOT RUN");
+    }
+    #[test]
+    #[cfg(windows)]
+    fn hashes_file_with_windows_powershell(){
+        let root=std::env::temp_dir().join(format!("dbm hash test {}",std::process::id()));
+        let _=std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path=root.join("profile data.json");
+        std::fs::write(&path,b"abc").unwrap();
+        assert_eq!(file_sha256(&path).unwrap(),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[cfg(windows)]
+    fn job_terminates_descendant(){
+        let mut command=Command::new("powershell.exe");
+        command.args(["-NoProfile","-NonInteractive","-Command","Start-Sleep -Seconds 2; $p=Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; Write-Output $p.Id; Wait-Process -Id $p.Id"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (mut parent,job)=process_tree::Job::spawn(&mut command).unwrap();
+        let mut reader=BufReader::new(parent.stdout.take().unwrap());
+        let (tx,rx)=std::sync::mpsc::channel();
+        std::thread::spawn(move||{let mut line=String::new();let _=reader.read_line(&mut line);let _=tx.send(line);});
+        let pid=rx.recv_timeout(Duration::from_secs(15)).unwrap().trim().parse::<u32>().unwrap();
+        job.terminate().unwrap();
+        parent.wait().unwrap();
+        let start=std::time::Instant::now();
+        loop {
+            let output=Command::new("tasklist.exe").args(["/FI",&format!("PID eq {pid}"),"/FO","CSV","/NH"]).output().unwrap();
+            assert!(output.status.success());
+            if !String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")){break}
+            assert!(start.elapsed()<Duration::from_secs(10),"Descendant still alive");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    #[test]
+    #[cfg(windows)]
+    fn suspended_spawn_resumes_and_runs(){
+        let mut command=Command::new("cmd.exe");
+        command.args(["/C","echo complete"]).stdout(Stdio::piped());
+        let (child,job)=process_tree::Job::spawn(&mut command).unwrap();
+        let output=child.wait_with_output().unwrap();
+        assert!(output.status.success(),"Resumed child failed: {:?}",output.status);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("complete"),
+                "No stdout from suspended/resumed process");
+        drop(job);
+    }
+    #[test]
+    #[cfg(windows)]
+    fn job_terminates_process(){
+        let mut command=Command::new("ping.exe");
+        command.args(["-n","60","127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null());
+        let (mut child,job)=process_tree::Job::spawn(&mut command).unwrap();
+        job.terminate().unwrap();
+        let start=std::time::Instant::now();
+        loop{
+            if let Some(status)=child.try_wait().unwrap(){assert!(!status.success());break}
+            assert!(start.elapsed()<Duration::from_secs(10),"Stop timeout");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
+    emit(&app,"info",format!("Проверка рабочей копии: {}",workspace),0);
+    let project=inspect(workspace)?;
+    let root=PathBuf::from(&project.workspace);
+    emit(&app,"info",format!("Чтение профиля: {}",profile_id),0);
+    let mut build=read_profile(&profile_id)?;
+    if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
+    let profile_path=profile_file(&profile_id)?;
+    let profile_sha256=file_sha256(&profile_path)?;
+    let jobs=load_settings()?.native_jobs;
+    if ![0,1,2,4].contains(&jobs){return Err("Некорректное число задач в настройках".into())}
+    for step in &mut build.steps {
+        if jobs!=0 && step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") {
+            step.env.insert("CMAKE_BUILD_PARALLEL_LEVEL".into(),jobs.to_string());
+        }
+        if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {emit(&app,"info",format!("Параллельность CMake: {value}"),0);}
+    }
+    let expected_sha=build.resolve_source_sha(&root)?;
+    if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",expected_sha,project.sha))}
+    let log_dir=config_file("logs")?;
+    std::fs::create_dir_all(&log_dir).map_err(|e|format!("Создание папки журналов: {e}"))?;
+    let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
+    let run_id=format!("{timestamp}-{}",std::process::id());
+    let log_path=log_dir.join(format!("build-{run_id}.log"));
+    let manifest_path=log_dir.join(format!("build-{run_id}.manifest.json"));
+    let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&log_path)
+        .map_err(|e|format!("Открытие журнала: {e}"))?;
+    let file=Arc::new(Mutex::new(file));
+    let write_error:Arc<Mutex<Option<String>>>=Arc::new(Mutex::new(None));
+    let events:Arc<Mutex<Vec<serde_json::Value>>>=Arc::new(Mutex::new(Vec::new()));
+    let run_started=std::time::Instant::now();
+    let failure=write_error.clone();
+    let recorded=events.clone();
+    let reporter:Reporter=Arc::new(move|kind,message,step|{
+        match recorded.lock(){
+            Ok(mut values)=>values.push(serde_json::json!({"kind":kind,"message":message,"step":step,"elapsedMs":run_started.elapsed().as_millis() as u64})),
+            Err(_)=>if let Ok(mut slot)=failure.lock(){*slot=Some("Build event lock poisoned".into())}
+        }
+        let write_result=(||->std::io::Result<()>{
+            let mut target=file.lock().map_err(|_|std::io::Error::other("Build log lock poisoned"))?;
+            writeln!(target,"[{kind}] [step {step}] {message}")?;
+            target.flush()
+        })();
+        if let Err(error)=write_result{if let Ok(mut slot)=failure.lock(){*slot=Some(error.to_string())}}
+        emit(&app,kind,message,step);
+    });
+    reporter("info",format!("Профиль {} · Журнал сборки: {}",profile_id,log_path.display()),0);
+    let mut result=execute_profile(&root,&build,state,launch,reporter.clone());
+    if result.is_ok(){
+        match file_sha256(&profile_path){
+            Ok(current) if current==profile_sha256=>{},
+            Ok(_)=>result=Err("Профиль изменился во время сборки; результаты не приняты".into()),
+            Err(error)=>result=Err(error)
+        }
+    }
+    let mut artifacts=Vec::new();
+    if result.is_ok(){
+        match verify_outputs(&root,&build.outputs){
+            Ok(outputs)=>match collect_artifacts(outputs){
+                Ok(values)=>artifacts=values,
+                Err(error)=>result=Err(error)
+            },
+            Err(error)=>result=Err(error)
+        }
+    }
+    if let Some(error)=write_error.lock().map_err(|e|e.to_string())?.take(){
+        result=merge_run_error(result,format!("Ошибка сохранения журнала: {error}"));
+    }
+    let write_manifest=|result:&Result<(),String>,snapshot:&[serde_json::Value]|{
+        let status=run_status(result);
+        let error=result.as_ref().err().map(|value|serde_json::json!(value)).unwrap_or(serde_json::Value::Null);
+        let manifest=serde_json::json!({
+            "schemaVersion":1,
+            "runId":run_id,
+            "status":status,
+            "source":{"workspace":project.workspace.clone(),"origin":project.origin.clone(),"branch":project.branch.clone(),"sha":project.sha.clone(),"dirty":project.dirty},
+            "profile":{"id":profile_id.clone(),"sha256":profile_sha256.clone()},
+            "steps":manifest_steps(&build,snapshot,result),
+            "artifacts":artifacts,
+            "log":log_path.to_string_lossy(),
+            "error":error,
+            "toolVersionsStatus":"NOT RUN",
+            "productAcceptance":"NOT RUN"
+        });
+        write_json(&manifest_path,&manifest).map_err(|error|format!("Запись манифеста запуска {}: {error}",manifest_path.display()))
+    };
+    let snapshot=events.lock().map(|values|values.clone()).unwrap_or_else(|error|error.into_inner().clone());
+    let mut manifest_written=false;
+    if let Err(error)=write_manifest(&result,&snapshot){
+        let _=std::fs::remove_file(&manifest_path);
+        result=merge_run_error(result,error);
+    }else{manifest_written=true;}
+    reporter(if result.is_ok(){"info"}else{"error"},match &result{
+        Ok(())=>format!("Build finished successfully. Manifest: {}",manifest_path.display()),
+        Err(error)=>format!("Build failed: {error}")
+    },build.steps.len());
+    if let Some(error)=write_error.lock().map_err(|e|e.to_string())?.take(){
+        result=merge_run_error(result,format!("Ошибка сохранения журнала: {error}"));
+        if manifest_written{let _=std::fs::remove_file(&manifest_path);}
+    }
+    result
+}
+type Reporter=Arc<dyn Fn(&str,String,usize)+Send+Sync>;
+fn merge_run_error(result:Result<(),String>,error:String)->Result<(),String>{
+    match result{Ok(())=>Err(error),Err(original)=>Err(format!("{original}; {error}"))}
+}
+fn run_status(result:&Result<(),String>)->&'static str{
+    if result.is_ok(){"PASS"}else if result.as_ref().err().map(|error|error.to_lowercase().contains("останов")).unwrap_or(false){"CANCELLED"}else{"FAIL"}
+}
+fn process_exit_code(error:Option<&str>,number:usize)->serde_json::Value{
+    let Some(error)=error else{return serde_json::Value::Null};
+    let prefix=format!("Шаг {number} завершился с кодом ");
+    let Some(rest)=error.strip_prefix(&prefix) else{return serde_json::Value::Null};
+    let rest=rest.split(';').next().unwrap_or(rest).trim();
+    rest.strip_prefix("Some(").and_then(|value|value.strip_suffix(')'))
+        .and_then(|value|value.parse::<i64>().ok()).map(|value|serde_json::json!(value)).unwrap_or(serde_json::Value::Null)
+}
+fn manifest_steps(build:&BuildProfile,events:&[serde_json::Value],result:&Result<(),String>)->Vec<serde_json::Value>{
+    let cancelled=run_status(result)=="CANCELLED";
+    let error=result.as_ref().err().map(String::as_str);
+    let start=|number:usize|events.iter().find(|event|event["kind"]=="step"&&event["step"].as_u64()==Some(number as u64));
+    let timing=|number:usize|events.iter().find(|event|event["kind"]=="timing"&&event["step"].as_u64()==Some(number as u64)&&event["message"].as_str().map(|message|message.starts_with("Шаг ")).unwrap_or(false));
+    let first_incomplete=(1..=build.steps.len()).find(|number|start(*number).is_some()&&timing(*number).is_none());
+    build.steps.iter().enumerate().map(|(index,step)|{
+        let number=index+1;
+        let started=start(number);
+        let finished=timing(number);
+        let last=events.iter().filter(|event|event["step"].as_u64()==Some(number as u64)).last();
+        let (status,duration)=match(started,finished){
+            (None,_)=>("NOT RUN",None),
+            (Some(_),Some(end))=>("PASS",Some(end["elapsedMs"].as_u64().unwrap_or(0).saturating_sub(started.unwrap()["elapsedMs"].as_u64().unwrap_or(0)))),
+            (Some(begin),None) if cancelled&&first_incomplete==Some(number)=>("CANCELLED",Some(last.and_then(|event|event["elapsedMs"].as_u64()).unwrap_or(0).saturating_sub(begin["elapsedMs"].as_u64().unwrap_or(0)))),
+            (Some(begin),None)=>("FAIL",Some(last.and_then(|event|event["elapsedMs"].as_u64()).unwrap_or(0).saturating_sub(begin["elapsedMs"].as_u64().unwrap_or(0))))
+        };
+        let exit_code=if step.operation=="process"{if status=="PASS"{serde_json::json!(0)}else{process_exit_code(error,number)}}else{serde_json::Value::Null};
+        serde_json::json!({"operation":step.operation.clone(),"executable":step.executable.clone(),"args":step.args.clone(),"cwd":step.cwd.clone(),"status":status,"exitCode":exit_code,"durationMs":duration})
+    }).collect()
+}
+fn file_sha256(path:&Path)->Result<String,String>{
+    let output=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",r#"$path=$env:DBM_HASH_PATH; try{if([string]::IsNullOrWhiteSpace($path)){exit 2}; $stream=[System.IO.File]::OpenRead($path); $sha=[System.Security.Cryptography.SHA256]::Create(); try{$hash=$sha.ComputeHash($stream)}finally{$sha.Dispose();$stream.Dispose()}; [System.BitConverter]::ToString($hash).Replace('-','').ToLowerInvariant()}catch{[Console]::Error.WriteLine($_.Exception.Message); exit 1}"#])
+        .env("DBM_HASH_PATH",path).output().map_err(|error|format!("SHA-256 {}: {error}",path.display()))?;
+    if !output.status.success(){return Err(format!("SHA-256 {}: {}",path.display(),String::from_utf8_lossy(&output.stderr).trim()))}
+    let hash=String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
+    if hash.len()!=64||!hash.bytes().all(|byte|byte.is_ascii_hexdigit()){return Err(format!("SHA-256 {}: некорректный ответ PowerShell",path.display()))}
+    Ok(hash)
+}
+fn collect_artifacts(outputs:Vec<(PathBuf,u64)>)->Result<Vec<serde_json::Value>,String>{
+    outputs.into_iter().map(|(path,bytes)|{
+        let sha256=file_sha256(&path)?;
+        let current=std::fs::metadata(&path).map_err(|error|format!("{}: {error}",path.display()))?;
+        if current.len()!=bytes{return Err(format!("Результат изменился во время хеширования: {}",path.display()))}
+        Ok(serde_json::json!({"path":path.to_string_lossy(),"bytes":bytes,"sha256":sha256}))
+    }).collect()
+}
+// Avoid touching identical sidecars: Cargo/Tauri can reuse unchanged build inputs.
+fn copy_if_changed(from:&Path,to:&Path)->std::io::Result<bool>{
+    use std::io::Read;
+    let mut source=std::fs::File::open(from)?;
+    if let Ok(mut dest)=std::fs::File::open(to){
+        let size=source.metadata()?.len();
+        if size==dest.metadata()?.len(){
+            let mut a=[0u8;65536];let mut b=[0u8;65536];let mut left=size;
+            let mut equal=true;
+            while left>0{
+                let n=left.min(a.len() as u64) as usize;
+                source.read_exact(&mut a[..n])?;
+                dest.read_exact(&mut b[..n])?;
+                if a[..n]!=b[..n]{equal=false;break}
+                left-=n as u64;
+            }
+            if equal{return Ok(false)}
+        }
+    }
+    drop(source);
+    std::fs::copy(from,to)?;
+    Ok(true)
+}
+// Resolve the actual DLL, not a CI-specific directory.
+fn clang_directory(candidates: impl IntoIterator<Item=PathBuf>)->Option<PathBuf>{
+    candidates.into_iter().find(|p|p.join("libclang.dll").is_file()||p.join("clang.dll").is_file())
+}
+#[cfg(windows)]
+fn discover_clang(hint:&str)->Option<PathBuf>{
+    let mut paths=Vec::new();
+    if let Ok(p)=config_file("dependencies"){paths.push(p.join("libclang-18.1.1").join("clang").join("native"));paths.push(p.join("clang+llvm-23.1.7-x86_64-pc-windows-msvc").join("bin"));}
+    if let Some(p)=std::env::var_os("LIBCLANG_PATH"){paths.push(PathBuf::from(p));}
+    if !hint.is_empty(){paths.push(PathBuf::from(hint));}
+    if let Some(p)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&p));}
+    for key in ["ProgramFiles","ProgramW6432","LOCALAPPDATA"]{
+        if let Some(p)=std::env::var_os(key){
+            let root=PathBuf::from(p);
+            paths.push(root.join("LLVM").join("bin"));
+            paths.push(root.join("Programs").join("LLVM").join("bin"));
+        }
+    }
+    clang_directory(paths)
+}
+#[cfg(windows)]
+fn prepare_clang(hint:&str,state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<PathBuf,String>{
+    if let Some(p)=discover_clang(hint){return Ok(p)}
+    let base=config_file("dependencies")?;
+    std::fs::create_dir_all(&base).map_err(|e|e.to_string())?;
+    report("info","LLVM отсутствует. Загрузка Compact libclang 18.1.1 x64 (26.4 MB).".into(),0);
+    let script=r#"
+$ErrorActionPreference='Stop'
+$root=$env:DBM_DEPENDENCIES
+$name='libclang-18.1.1'
+$dest=Join-Path $root $name
+if(Test-Path (Join-Path $dest 'clang\native\libclang.dll')){exit 0}
+$stage=Join-Path $root ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $stage | Out-Null
+try {
+ $archive=Join-Path $stage 'libclang.zip'
+ [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+ $ProgressPreference='SilentlyContinue'
+ Invoke-WebRequest -UseBasicParsing -Uri 'https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl' -OutFile $archive
+ if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb'){throw 'libclang SHA256 mismatch'}
+ $source=Join-Path $stage 'out'
+ Expand-Archive -LiteralPath $archive -DestinationPath $source
+ $dll=Get-ChildItem -LiteralPath $source -Recurse -File | Where-Object {$_.Name -in @('libclang.dll','clang.dll')} | Select-Object -First 1
+ if(!$dll){throw ('Compact archive missing clang DLL; files: '+((Get-ChildItem -LiteralPath $source -Recurse -File | Select-Object -ExpandProperty Name) -join ', '))}
+ Write-Output ("Found clang library: "+$dll.FullName)
+ $normalized=Join-Path $stage 'normalized'
+ $native=Join-Path $normalized 'clang\native'
+ New-Item -ItemType Directory -Path $native -Force | Out-Null
+ Copy-Item -Path (Join-Path $dll.DirectoryName '*') -Destination $native -Recurse -Force
+ if($dll.Name -eq 'clang.dll'){Copy-Item -LiteralPath (Join-Path $native 'clang.dll') -Destination (Join-Path $native 'libclang.dll')}
+ $source=$normalized
+ if(Test-Path $dest){Move-Item -LiteralPath $dest -Destination ($dest+'.incomplete-'+[guid]::NewGuid().ToString())}
+ Move-Item -LiteralPath $source -Destination $dest
+ Write-Output 'Compact libclang ready'
+} finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
+"#;
+    let mut cmd=Command::new("powershell.exe");
+    cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&base).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|format!("Не удалось запустить portable LLVM: {e}"))?;
+    let mut readers=Vec::new();
+    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    let start=std::time::Instant::now();
+    let status=loop{
+        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(1800){
+            job.terminate()?;let _=child.wait();for t in readers{let _=t.join();}
+            return Err("Установка LLVM остановлена или истекло время ожидания".into())
+        }
+        if let Some(s)=child.try_wait().map_err(|e|e.to_string())?{break s}
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    for t in readers{let _=t.join();}
+    if !status.success(){return Err(format!("Portable LLVM: {status}"))}
+    discover_clang(hint).ok_or_else(||format!("LLVM libclang не найден после распаковки ({status})."))
+}
+#[cfg(test)]
+#[test]
+fn clang_resolver_skips_missing_directory(){
+    let root=std::env::temp_dir().join(format!("dbm-clang-test-{}",std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("libclang.dll"),b"fixture").unwrap();
+    assert_eq!(clang_directory([root.join("missing"),root.clone()]),Some(root.clone()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[cfg(windows)]
+fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<(),String>{
+    let deps=config_file("dependencies")?;
+    std::fs::create_dir_all(&deps).map_err(|e|e.to_string())?;
+    let script=r#"
+$ErrorActionPreference='Stop'
+[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+function Ensure-Tool($exe,$folder,$relative,$url,$sha,$nested){
+ $dest=Join-Path $env:DBM_DEPENDENCIES $folder
+ if(Test-Path (Join-Path $dest $relative)){return}
+ if(Get-Command $exe -ErrorAction SilentlyContinue){return}
+ $stage=Join-Path $env:DBM_DEPENDENCIES ([guid]::NewGuid().ToString())
+ New-Item -ItemType Directory -Path $stage | Out-Null
+ try {
+  $zip=Join-Path $stage 'tool.zip'
+  Write-Output "Downloading $exe"
+  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+  if((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $sha){throw "$exe SHA256 mismatch"}
+  $out=Join-Path $stage 'out'
+  Write-Output "Verified $exe archive; extracting to $out"
+  New-Item -ItemType Directory -Path $out | Out-Null
+  & tar.exe -xf $zip -C $out
+  if($LASTEXITCODE -ne 0){throw "$exe extraction failed: $out"}
+  $source=$out
+  if($nested){$source=Join-Path $out $nested}
+  if(!(Test-Path (Join-Path $source $relative))){throw "$exe missing from archive"}
+  if(Test-Path $dest){$backup=$dest+".incomplete-"+[guid]::NewGuid().ToString(); Move-Item -LiteralPath $dest -Destination $backup; Write-Output "Preserved incomplete dependency: $backup"}
+  Move-Item -LiteralPath $source -Destination $dest
+  Write-Output "Ready: $dest"
+ } catch {Write-Output ("Dependency failure: "+$_.ToString()+"; "+$_.ScriptStackTrace);throw} finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
+}
+$rust=Join-Path $env:DBM_DEPENDENCIES 'rust'
+if(!(Test-Path (Join-Path $rust 'bin\cargo.exe')) -and !(Get-Command cargo.exe -ErrorAction SilentlyContinue)){
+ $stage=Join-Path $env:DBM_DEPENDENCIES ([guid]::NewGuid().ToString())
+ New-Item -ItemType Directory -Path $stage | Out-Null
+ try {
+  $url='https://static.rust-lang.org/dist/rust-1.100.1-x86_64-pc-windows-msvc.tar.xz'
+  $archive=Join-Path $stage 'rust.tar.xz'
+  Invoke-WebRequest -UseBasicParsing -Uri ($url+'.sha256') -OutFile ($archive+'.sha256')
+  $sha=((Get-Content -LiteralPath ($archive+'.sha256') -Raw).Trim() -split '\s+')[0]
+  if($sha -notmatch '^[a-fA-F0-9]{64}$'){throw 'Invalid Rust checksum'}
+  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
+  if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $sha){throw 'Rust SHA256 mismatch'}
+  & tar.exe -xf $archive -C $stage
+  if($LASTEXITCODE -ne 0){throw 'Rust extraction failed'}
+  $source=Join-Path $stage 'rust-1.100.1-x86_64-pc-windows-msvc'
+  $prefix=Join-Path $stage 'prefix'
+  New-Item -ItemType Directory -Path $prefix | Out-Null
+  foreach($component in @('rustc','cargo','rust-std-x86_64-pc-windows-msvc')){
+   $part=Join-Path $source $component
+   if(!(Test-Path $part)){throw "Rust component missing: $component"}
+   foreach($entry in Get-ChildItem -LiteralPath $part -Directory){
+    Copy-Item -LiteralPath $entry.FullName -Destination $prefix -Recurse -Force
+   }
+  }
+  if(!(Test-Path (Join-Path $prefix 'bin\cargo.exe')) -or !(Test-Path (Join-Path $prefix 'bin\rustc.exe'))){throw 'Rust toolchain incomplete'}
+  & (Join-Path $prefix 'bin\rustc.exe') --version
+  if($LASTEXITCODE -ne 0){throw 'Rust compiler failed'}
+  if(Test-Path $rust){throw 'Existing Rust directory incomplete'}
+  Move-Item -LiteralPath $prefix -Destination $rust
+ } finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
+}
+Ensure-Tool 'cmake.exe' 'cmake' 'bin\cmake.exe' 'https://github.com/Kitware/CMake/releases/download/v4.1.3/cmake-4.1.3-windows-x86_64.zip' '010d496453fdc5d11f88dbbcc0a5e54c5db7d9e04e008f516087d9d163301d89' 'cmake-4.1.3-windows-x86_64'
+Ensure-Tool 'ninja.exe' 'ninja' 'ninja.exe' 'https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-win.zip' '26a40fa8595694dec2fad4911e62d29e10525d2133c9a4230b66397774ae25bf' ''
+"#;
+    let mut cmd=Command::new("powershell.exe");
+    cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&deps).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|e.to_string())?;
+    let mut readers=Vec::new();
+    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    let start=std::time::Instant::now();
+    let status=loop{
+        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(900){
+            job.terminate()?;let _=child.wait();for t in readers{let _=t.join();}return Err("Подготовка инструментов остановлена".into())
+        }
+        if let Some(s)=child.try_wait().map_err(|e|e.to_string())?{break s}
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    for t in readers{let _=t.join();}
+    if !status.success(){return Err(format!("Подготовка CMake/Ninja: {status}"))}
+    Ok(())
+}
+#[cfg(windows)]
+fn valid_vulkan_sdk(p:&Path)->bool{
+    p.join("Include/vulkan/vulkan.h").is_file() && p.join("Lib/vulkan-1.lib").is_file() && p.join("Bin/glslc.exe").is_file()
+}
+#[cfg(windows)]
+fn discover_vulkan_sdk()->Option<PathBuf>{
+    let mut candidates=Vec::new();
+    if let Some(p)=std::env::var_os("VULKAN_SDK"){candidates.push(PathBuf::from(p));}
+    if let Ok(p)=config_file("dependencies"){candidates.push(p.join("vulkan"));candidates.push(p.join("vulkan").join("1.4.363.1"));}
+    for drive in 'C'..='Z'{
+        let root=PathBuf::from(format!("{drive}:\\VulkanSDK"));
+        if let Ok(entries)=std::fs::read_dir(root){
+            let mut versions:Vec<_>=entries.flatten().map(|e|e.path()).collect();
+            versions.sort();versions.reverse();candidates.extend(versions);
+        }
+    }
+    candidates.into_iter().find(|p|valid_vulkan_sdk(p))
+}
+#[cfg(windows)]
+fn prepare_vulkan_sdk(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<PathBuf,String>{
+    if let Some(p)=discover_vulkan_sdk(){return Ok(p)}
+    let _=(state,report);
+    Err("Vulkan SDK не найден: необходимы Include/vulkan/vulkan.h, Lib/vulkan-1.lib и Bin/glslc.exe. Автоматическая компактная загрузка пока недоступна.".into())
+}
+#[cfg(windows)]
+fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString)>,String>{
+    let deps=config_file("dependencies")?;
+    let cache=config_file("cache")?;
+    let temp=cache.join("temp");
+    for p in [&deps,&cache,&temp]{std::fs::create_dir_all(p).map_err(|e|e.to_string())?;}
+    let mut compiler_env=Vec::new();
+    if let Some(pf)=std::env::var_os("ProgramFiles(x86)"){
+        let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
+        if vswhere.is_file(){
+            if let Ok(out)=Command::new(vswhere).args(["-latest","-prerelease","-products","*","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-property","installationPath"]).output(){
+                if out.status.success(){
+                    let root=String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    let vc=PathBuf::from(root).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
+                    if vc.is_file(){
+                        let command=format!("call \"{}\" >nul && set",vc.display());
+                        if let Ok(out)=Command::new("cmd.exe").args(["/d","/u","/c",&command]).output(){
+                            if out.status.success(){
+                                let decoded=String::from_utf16_lossy(&out.stdout.chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>());
+                                for line in decoded.lines(){
+                                    if let Some((key,value))=line.split_once('='){
+                                        if ["PATH","INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion","VCINSTALLDIR","VSINSTALLDIR","UniversalCRTSdkDir","UCRTVersion"].iter().any(|k|k.eq_ignore_ascii_case(key)){
+                                            compiler_env.push((key.to_owned(),std::ffi::OsString::from(value)));
+                                        }
+                                    }
+                                }
+                                report("info",format!("MSVC: {}",vc.display()),0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut paths=Vec::new();
+    for p in [deps.join("rust").join("bin"),deps.join("cmake").join("bin"),deps.join("ninja"),deps.join("node"),deps.join("python")]{
+        if p.is_dir(){paths.push(p);}
+    }
+    if let Some(p)=compiler_env.iter().find(|(k,_)|k.eq_ignore_ascii_case("PATH")).map(|(_,v)|v.clone()).or_else(||std::env::var_os("PATH")){paths.extend(std::env::split_paths(&p));}
+    let path=std::env::join_paths(paths).map_err(|e|e.to_string())?;
+    let mut env=vec![("PATH".into(),path.clone()),("TEMP".into(),temp.clone().into_os_string()),("TMP".into(),temp.into_os_string()),("CMAKE_BUILD_PARALLEL_LEVEL".into(),"1".into())];
+    env.extend(compiler_env.into_iter().filter(|(k,_)|!k.eq_ignore_ascii_case("PATH")));
+    // Preserve existing rustup toolchains unless a complete portable toolchain is present.
+    let rust=deps.join("rust");
+    if rust.join("bin").join("cargo.exe").is_file()&&rust.join("bin").join("rustc.exe").is_file(){
+        let cargo=cache.join("cargo");std::fs::create_dir_all(&cargo).map_err(|e|e.to_string())?;
+        env.push(("CARGO_HOME".into(),cargo.into_os_string()));
+    }
+    for tool in ["cargo.exe","rustc.exe","cmake.exe","ninja.exe","cl.exe"]{
+        let found=std::env::split_paths(&path).any(|p|p.join(tool).is_file());
+        report("info",format!("Environment Doctor: {tool}: {}",if found{"PATH OK"}else{"не найден в PATH"}),0);
+    }
+    let sdk=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("WindowsSdkDir")).map(|(_,v)|PathBuf::from(v)).or_else(||std::env::var_os("WindowsSdkDir").map(PathBuf::from)).or_else(||std::env::var_os("ProgramFiles(x86)").map(|p|PathBuf::from(p).join("Windows Kits").join("10")));
+    report("info",format!("Windows SDK: {}",sdk.filter(|p|p.join("Include").is_dir()).map(|p|p.display().to_string()).unwrap_or_else(||"не обнаружен".into())),0);
+    report("info",format!("Portable cache: {}",cache.display()),0);
+    Ok(env)
+}
+fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,launch:bool,report:Reporter)->Result<(),String>{
+    #[cfg(windows)]
+    let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
+        Some(hint)=>{prepare_build_tools(&state,&report)?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
+        None=>None
+    };
+    #[cfg(windows)]
+    let mut portable_env=portable_environment(&report)?;
+    #[cfg(windows)]
+    if build.steps.iter().any(|s|s.args.iter().any(|a|a.split(',').any(|f|f=="vulkan"))){
+        let sdk=prepare_vulkan_sdk(&state,&report)?;
+        report("info",format!("VULKAN_SDK: {}",sdk.display()),0);
+        if let Some((_,path))=portable_env.iter_mut().find(|(k,_)|k=="PATH"){
+            let paths=std::iter::once(sdk.join("Bin")).chain(std::env::split_paths(path));
+            *path=std::env::join_paths(paths).map_err(|e|e.to_string())?;
+        }
+        let prefix=std::iter::once(sdk.clone()).chain(std::env::var_os("CMAKE_PREFIX_PATH").iter().flat_map(|p|std::env::split_paths(p)).collect::<Vec<_>>());
+        portable_env.push(("CMAKE_PREFIX_PATH".into(),std::env::join_paths(prefix).map_err(|e|e.to_string())?));
+        portable_env.push(("VULKAN_SDK".into(),sdk.into_os_string()));
+    }
+    let total=build.steps.len();
+    let build_started=std::time::Instant::now();
+    report("info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
+    for (i,step) in build.steps.iter().enumerate(){
+        if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Остановлено пользователем".into())}
+        report("step",format!("{}/{} · {} {} {}",i+1,total,step.operation,step.executable,step.args.join(" ")),i+1);
+        let cwd=safe_relative(&root,&step.cwd)?;
+        let step_started=std::time::Instant::now();
+        match step.operation.as_str(){
+            "process"=>{
+                let allowed=["cargo","npm","python","dotnet","rustc"];
+                if !allowed.contains(&step.executable.as_str()){return Err(format!("Команда не разрешена: {}",step.executable))}
+                let executable=if step.executable=="npm"{"npm.cmd"}else{step.executable.as_str()};
+                let mut cmd=Command::new(executable);
+                cmd.args(&step.args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
+                #[cfg(windows)]
+                cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
+                let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
+                for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
+                if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
+                    let limit=if std::env::var("CI").as_deref()==Ok("true") && std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some(){4}else{2};
+                    let jobs=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL").and_then(|v|v.parse::<usize>().ok()).unwrap_or(2).clamp(1,limit).to_string();
+                    cmd.env("CARGO_BUILD_JOBS",&jobs).env("NUM_JOBS",&jobs).env("CMAKE_BUILD_PARALLEL_LEVEL",&jobs).env("CMAKE_BUILD_VERBOSE","1");
+                    cmd.env_remove("CARGO_MAKEFLAGS").env_remove("MAKEFLAGS").env_remove("MFLAGS");
+                    report("info",format!("Native build: Cargo / CMake jobs={jobs}"),i+1);
+                }
+                #[cfg(windows)]
+                if step.env.contains_key("LIBCLANG_PATH"){if let Some(p)=&clang{cmd.env("LIBCLANG_PATH",p);}}
+                #[cfg(windows)]
+                let (mut child,job)=process_tree::Job::spawn(&mut cmd)
+                    .map_err(|e|format!("Windows Job Object / {}: {e}",step.executable))?;
+                #[cfg(not(windows))]
+                let mut child=cmd.spawn().map_err(|e|format!("{}: {}",step.executable,e))?;
+                let stderr=child.stderr.take().ok_or("Нет stderr")?;
+                let stdout=child.stdout.take().ok_or("Нет stdout")?;
+                let a=report.clone();let number=i+1;
+                let err_thread=std::thread::spawn(move||{
+                    for line in BufReader::new(stderr).lines().flatten(){a("log",line,number);}
+                });
+                let a=report.clone();
+                let out_thread=std::thread::spawn(move||{
+                    for line in BufReader::new(stdout).lines().flatten(){a("log",line,number);}
+                });
+                let process_started=std::time::Instant::now();
+                let mut next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
+                let status=loop{
+                    if state.lock().map_err(|e|e.to_string())?.cancel{
+                        #[cfg(windows)]
+                        job.terminate()?;
+                        #[cfg(not(windows))]
+                        let _=child.kill();
+                        let _=child.wait();
+                        let _=out_thread.join();let _=err_thread.join();
+                        return Err("Сборка остановлена".into())
+                    }
+                    match child.try_wait().map_err(|e|e.to_string())?{
+                        Some(status)=>break status,
+                        None=>{
+                            if std::time::Instant::now()>=next_heartbeat {
+                                report("heartbeat",format!("Шаг {}/{}: {} выполняется {} сек (Stop доступен)",i+1,total,step.executable,process_started.elapsed().as_secs()),i+1);
+                                next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
+                            }
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                    }
+                };
+                #[cfg(windows)]
+                drop(job);
+                let _=out_thread.join();let _=err_thread.join();
+                if !status.success(){
+                    if step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
+                        report("info","Native build failed; Cargo build-script diagnostics follow (cache preserved).".into(),i+1);
+                        if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                            if let Ok(dir)=safe_relative(&cwd,target){
+                                if let Ok(entries)=std::fs::read_dir(dir.join("release").join("build")){
+                                    for entry in entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("llama-cpp-sys-2-")){
+                                        for name in ["output","stderr"]{
+                                            let file=entry.path().join(name);
+                                            if let Ok(data)=std::fs::read(&file){
+                                                report("log",format!("Diagnostic: {}",file.display()),i+1);
+                                                let decoded=String::from_utf8_lossy(&data);
+                                                let lines:Vec<_>=decoded.lines().collect();
+                                                for line in lines.iter().skip(lines.len().saturating_sub(300)){report("log",(*line).to_owned(),i+1);}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Err(format!("Шаг {} завершился с кодом {:?}",i+1,status.code()))
+                }
+            }
+            "mkdir"=>std::fs::create_dir_all(safe_relative(&cwd,&step.to)?).map_err(|e|e.to_string())?,
+            "copy"=>{
+                let from=safe_relative(&root,&step.from)?;
+                let to=safe_relative(&root,&step.to)?;
+                if let Some(parent)=to.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?}
+                if !copy_if_changed(&from,&to).map_err(|e|e.to_string())?{report("info","Файл не изменился: повторное копирование не требуется".into(),i+1);}
+            }
+            _=>return Err(format!("Операция профиля не поддерживается: {}",step.operation))
+        }
+        report("timing",format!("Шаг {}/{}: {} мс",i+1,total,step_started.elapsed().as_millis()),i+1);
+    }
+    report("timing",format!("Все шаги профиля: {} мс",build_started.elapsed().as_millis()),total);
+    for (path,bytes) in verify_outputs(&root,&build.outputs)? {
+        report("info",format!("Результат: {} · {} bytes",path.display(),bytes),total);
+    }
+    if launch {
+        let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("В профиле не указан исполняемый файл desktop")?;
+        let executable=safe_relative(&root,&output.path)?;
+        if !executable.is_file()||executable.extension().and_then(|v|v.to_str()).map(|v|!v.eq_ignore_ascii_case("exe")).unwrap_or(true){return Err("Собранный EXE не обнаружен, запуск невозможен".into())}
+        Command::new(&executable).current_dir(executable.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|format!("Ошибка запуска: {e}"))?;
+        report("info",format!("Запущен {}",executable.display()),total);
+    }
+    Ok(())
+}
+#[tauri::command]
+async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool)->Result<(),String>{
+    {
+        let mut job=state.0.lock().map_err(|e|e.to_string())?;
+        if job.running{return Err("Сборка уже выполняется".into())}
+        job.running=true;job.cancel=false;
+    }
+    let current=state.0.clone();
+    tauri::async_runtime::spawn(async move{
+        let clone=current.clone();let handle=app.clone();
+        let result=tauri::async_runtime::spawn_blocking(move||run_profile(handle,workspace,profile_id,clone,launch)).await;
+        let message=match result{
+            Ok(Ok(()))=>("done","Сборка завершена успешно".to_string()),
+            Ok(Err(e))=>("error",e),
+            Err(e)=>("error",e.to_string())
+        };
+        if let Ok(mut job)=current.lock(){job.running=false;job.cancel=false;}
+        emit(&app,message.0,message.1,0);
+    });
+    Ok(())
+}
+#[tauri::command]
+fn stop_build(state:tauri::State<'_,AppState>)->Result<(),String>{
+    let mut job=state.0.lock().map_err(|e|e.to_string())?;
+    if job.running{job.cancel=true;}
+    Ok(())
+}
+#[tauri::command]
+fn build_state(state:tauri::State<'_,AppState>)->Result<bool,String>{
+    Ok(state.0.lock().map_err(|e|e.to_string())?.running)
+}
+#[tauri::command]
+fn output_location(workspace:String,profile_id:String)->Result<String,String>{
+    let project=inspect(workspace)?;
+    let build=read_profile(&profile_id)?;
+    if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
+    let expected_sha=build.resolve_source_sha(Path::new(&project.workspace))?;
+    if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
+    let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Не указан выходной EXE")?;
+    let path=safe_relative(Path::new(&project.workspace),&output.path)?;
+    Ok(path.parent().ok_or("Нет каталога результата")?.to_string_lossy().to_string())
+}
+#[tauri::command]
+async fn open_output(path:String)->Result<(),String>{
+    let p=PathBuf::from(&path).canonicalize().map_err(|e|e.to_string())?;
+    if !p.is_dir(){return Err("Выберите существующую папку".into())}
+    #[cfg(windows)] {Command::new("explorer.exe").arg(p).spawn().map_err(|e|e.to_string())?;}
+    Ok(())
+}
+#[tauri::command]
+fn window_action(window:tauri::Window,action:String)->Result<(),String>{
+    let result=match action.as_str(){
+        "drag"=>window.start_dragging(),
+        "minimize"=>window.minimize(),
+        "toggle_maximize"=>if window.is_maximized().map_err(|e|e.to_string())?{window.unmaximize()}else{window.maximize()},
+        "close"=>window.close(),
+        _=>return Err("Unknown window action".into())
+    };result.map_err(|e|e.to_string())
+}
+#[tauri::command]
+fn folder_exists(workspace:String)->bool{Path::new(&workspace).is_dir()}
+fn existing_output(workspace:String,profile_id:String)->Result<(PathBuf,BuildProfile),String>{
+ let project=inspect(workspace)?;
+ let build=read_profile(&profile_id)?;
+ if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
+ let expected_sha=build.resolve_source_sha(Path::new(&project.workspace))?;
+ if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
+ let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
+ let exe=safe_relative(Path::new(&project.workspace),&output.path)?;
+ Ok((exe,build))
+}
+#[derive(Serialize)]
+struct OutputInfo{bytes:Option<u64>,mode:Option<String>}
+#[tauri::command]
+async fn output_info(workspace:String,profile_id:String)->Result<OutputInfo,String>{
+ tauri::async_runtime::spawn_blocking(move||{
+ let (exe,build)=existing_output(workspace,profile_id)?;
+ let bytes=std::fs::metadata(&exe).ok().filter(|m|m.is_file()).map(|m|m.len());
+ let mode=if build.steps.iter().any(|s|s.executable=="cargo"&&s.args.iter().any(|a|a=="--release")){Some("Release".into())}else{None};
+ Ok(OutputInfo{bytes,mode})
+ }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn launch_existing(workspace:String,profile_id:String,state:tauri::State<'_,AppState>)->Result<(),String>{
+ if state.0.lock().map_err(|e|e.to_string())?.running{return Err("Сборка выполняется".into())}
+ tauri::async_runtime::spawn_blocking(move||{
+ let (exe,_)=existing_output(workspace,profile_id)?;
+ if !exe.is_file()||!exe.extension().and_then(|v|v.to_str()).map(|v|v.eq_ignore_ascii_case("exe")).unwrap_or(false){return Err("EXE не найден".into())}
+ Command::new(&exe).current_dir(exe.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|e.to_string())?;Ok(())
+ }).await.map_err(|e|e.to_string())?
+}
+// The evidence sink is usable only inside a dedicated Windows CI fixture run.
+// Production launches cannot write to this endpoint.
+#[tauri::command]
+fn ci_gui_evidence(evidence:String)->Result<(),String>{
+    if std::env::var("CI").as_deref()!=Ok("true") || std::env::var_os("DBM_CI_GUI_WORKSPACE").is_none(){
+        return Err("GUI evidence is restricted to CI".into())
+    }
+    let file=std::env::var_os("DBM_CI_GUI_EVIDENCE").ok_or("GUI evidence path missing")?;
+    std::fs::write(PathBuf::from(file),evidence).map_err(|e|e.to_string())
+}
+fn main(){
+    tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            #[cfg(windows)]
+            if let Some(output)=std::env::var_os("DBM_CI_CAPTURE") {
+                if std::env::var("CI").as_deref()==Ok("true") {
+                    let window=app.get_webview_window("main").ok_or("Missing main webview")?;
+                    let output=PathBuf::from(output);
+                    std::thread::spawn(move || {
+                        if let Some(evidence)=std::env::var_os("DBM_CI_GUI_EVIDENCE"){
+                            let start=std::time::Instant::now();
+                            while !Path::new(&evidence).is_file() && start.elapsed()<Duration::from_secs(3600){
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                            if !Path::new(&evidence).is_file(){
+                                let _=std::fs::write(output.with_extension("error.txt"),"GUI acceptance evidence timed out");
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1200));
+                        }else{
+                            std::thread::sleep(Duration::from_secs(8));
+                        }
+                        let _=window.with_webview(move |webview| {
+                            // Use the existing WebView2 controller, not a remote debugging port.
+                            unsafe {
+                                let result=(|| -> Result<(),Box<dyn std::error::Error>> {
+                                    let core=webview.controller().CoreWebView2()?;
+                                    let stream=windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL::default(),true)?;
+                                    let target=output.clone();
+                                    let saved=stream.clone();
+                                    let handler=webview2_com::CapturePreviewCompletedHandler::create(Box::new(move |status| {
+                                        status?;
+                                        use windows::Win32::System::Com::STREAM_SEEK_SET;
+                                        saved.Seek(0,STREAM_SEEK_SET,None)?;
+                                        let mut bytes=Vec::new();
+                                        loop {
+                                            let mut buf=[0u8;65536]; let mut read=0u32;
+                                            saved.Read(buf.as_mut_ptr().cast(),buf.len() as u32,Some(&mut read)).ok()?;
+                                            bytes.extend_from_slice(&buf[..read as usize]);
+                                            if read==0 {break}
+                                        }
+                                        std::fs::write(&target,bytes).map_err(|_|windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32)))?;
+                                        Ok(())
+                                    }));
+                                    core.CapturePreview(webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,&stream,&handler)?;
+                                    Ok(())
+                                })();
+                                if let Err(e)=result {let _=std::fs::write(output.with_extension("error.txt"),e.to_string());}
+                            }
+                        });
+                    });
+                }
+            }
+            #[cfg(windows)]
+            if std::env::var("CI").as_deref()==Ok("true"){
+                if let Some(workspace)=std::env::var_os("DBM_CI_GUI_WORKSPACE"){
+                    if let Some(window)=app.get_webview_window("main"){
+                        let workspace=workspace.to_string_lossy().to_string();
+                        std::thread::spawn(move||{
+                            std::thread::sleep(Duration::from_secs(5));
+                            let script=format!("{}window.__DBM_CI_AUTORUN?.({{workspace:{}}});",
+                                if std::env::var("DBM_CI_VERSION_CASE").as_deref()==Ok("true"){"window.__DBM_CI_VERSION_CASE=true;"}else{""},
+                                serde_json::to_string(&workspace).unwrap_or_else(|_|"null".to_string()));
+                            if let Err(error)=window.eval(&script){
+                                if let Some(path)=std::env::var_os("DBM_CI_GUI_EVIDENCE"){
+                                    let _=std::fs::write(path,format!("{{\"pass\":false,\"error\":{}}}",
+                                        serde_json::to_string(&error.to_string()).unwrap_or_default()));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence])
+        .run(tauri::generate_context!()).expect("desktop runtime failed");
+}

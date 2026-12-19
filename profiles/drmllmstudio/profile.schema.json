@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Source-pinned build profile for drmBuildManager and drmLLMstudio",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "target",
+    "steps",
+    "outputs"
+  ],
+  "properties": {
+    "sourceSha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "target": {
+      "const": "x86_64-pc-windows-msvc"
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cwd",
+          "operation",
+          "verification",
+          "source",
+          "execution"
+        ],
+        "properties": {
+          "cwd": {
+            "type": "string",
+            "minLength": 1
+          },
+          "operation": {
+            "enum": [
+              "process",
+              "mkdir",
+              "copy"
+            ]
+          },
+          "executable": {
+            "type": "string",
+            "minLength": 1
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "verification": {
+            "enum": [
+              "VERIFIED",
+              "NOT VERIFIED",
+              "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
+          },
+          "execution": {
+            "const": "NOT RUN"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "operation": {
+                  "const": "process"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "executable",
+                "args"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "operation": {
+                  "const": "copy"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "from",
+                "to"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "operation": {
+                  "const": "mkdir"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "to"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "outputs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "path",
+          "verification",
+          "execution"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "desktop",
+              "worker",
+              "nsis",
+              "portable",
+              "vulkan-probe"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "verification": {
+            "enum": [
+              "VERIFIED",
+              "NOT VERIFIED"
+            ]
+          },
+          "execution": {
+            "const": "NOT RUN"
+          }
+        }
+      }
+    },
+    "repository": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sourceRef": {
+      "type": "string",
+      "pattern": "^refs/(heads|remotes/origin|tags)/[A-Za-z0-9._/-]+$"
+    },
+    "prerequisites": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rust": {
+          "type": "string",
+          "minLength": 1
+        },
+        "vulkanSdk": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cmakeGenerator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nodeVersionFile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sdkSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "sourceSha"
+      ]
+    },
+    {
+      "required": [
+        "sourceRef"
+      ]
+    }
+  ]
+}

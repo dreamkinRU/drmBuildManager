@@ -1,0 +1,56 @@
+# Блокеры перед слиянием и релизом
+
+## Текущая доказательная база
+
+Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. [Windows fast 50479917256](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50479917256) для code HEAD `554efec98be5ed88763ddd3f4760996e02f9d91f` завершился `SUCCESS` за 2 мин 53 с: 13 native/Rust tests, deterministic G1–G5, schema contract, clean/dirty one-click update, реальные WebView-сценарии, packaging и три per-run manifest. Actions выполнялись на Node.js 24 без Node 20 warnings; EXE/ZIP SHA-256, ZIP CRC и hashes артефактов в manifest независимо сверены. Payload: **7 187 527 / 20 000 000 байт**, ZIP: **2 330 438 байт**.
+
+Обе конфигурации профилей проходят локальную проверку `Draft202012Validator` и Windows contract test. Эти результаты не заменяют реальную пользовательскую Windows или полный production-прогон.
+
+## Обязательно решить перед слиянием в `main`
+
+### 1. Не выполнена приёмка на реальной Windows
+
+Собственный критерий релиза требует Portable и Installer на реальной Windows 10, затем регрессию на Windows 11. Чистая пользовательская Windows 10 не проверялась. CI на Windows Server не заменяет это требование.
+
+### 2. Для текущего HEAD отсутствует полный производственный прогон
+
+Полный `Studio production acceptance` после изменения детерминированной приёмки не запускался. Ручной `workflow_dispatch` ранее был отклонён GitHub с `HTTP 403: Resource not accessible by integration`; отказ не обходился. Поэтому сквозно не проверены G5 на реальной сборке Studio, итоговый manifest и запасное получение точного SHA в `tests/native/prepare-studio.ps1`.
+
+### 3. Канал self-update нужно переключить на `main`
+
+`profiles/drmbuildmanager/profile.json` использует `refs/remotes/origin/feat/mvp-foundation-20261215`, чтобы candidate можно было обновлять до слияния. Перед слиянием нужно изменить `sourceRef` на `refs/remotes/origin/main`, дождаться появления builder в `main` и проверить one-click self-update и self-build. Иначе кнопка продолжит вести на старую candidate-ветку.
+
+## Обязательно решить перед публичным релизом
+
+### 4. Подготовка чистой машины неполная
+
+На чистой Windows 10 нужно проверить Git, MSVC/Windows SDK, WebView2, Rust, Node/npm, Python, CMake, Ninja, libclang, NSIS и Vulkan SDK. Автоматическая компактная загрузка Vulkan SDK явно недоступна (`portable-next/src/main.rs`, `prepare_vulkan_sdk`), а полноценная подготовка Node/Python не доказана. Нужен проверенный portable-набор инструментов либо точный список требований и фактически проверенный `doctor`; текущий Tauri-кандидат не заявляет исторический CLI `doctor` как реализованный.
+
+### 5. Не выполнена изолированная приёмка NSIS
+
+Нужны установка в чистый каталог, запуск, smoke-тест, удаление и доказательство сохранности моделей/конфигурации пользователя. `tests/packaging/harness-contract-tests.ps1` проверяет только dry-run и негативные контракты; установщик он не запускает.
+
+### 6. Матрица внедрения ошибок неполная
+
+В candidate добавлены проверки stale `expectedSha`, отмены confirmation без изменения SHA/workspace/profile и tampering профиля/ZIP hash в release manifest. Их результат для текущего HEAD публикуется в PR #1; это не закрывает всю матрицу.
+
+Per-run manifest теперь записывает `PASS`/`FAIL`/`CANCELLED`, а unit tests проверяют формирование этих статусов. Но end-to-end evidence для ошибок ещё неполный: остаётся фактически доказать отсутствующий инструмент, обрыв сети, ошибку компилятора, нехватку диска, повреждённый кэш и прерванную упаковку на разных этапах. Для каждого случая требуются `FAIL`/`CANCELLED`, полезная диагностика, сохранённый журнал и manifest, отсутствие ложного `SUCCESS`.
+
+### 7. Подписание и полный состав поставки не подтверждены
+
+В candidate добавлены `stage-portable.ps1` и `verify-release-manifest.ps1`: Portable manifest связывает EXE, оба профиля, ZIP hashes и размеры, а contract test проверяет отклонение tampering. Текущий статус честно записан как `UNSIGNED` и `NOT RUN`; результат для текущего HEAD публикуется в PR #1.
+
+Per-run manifest сборки реализован и проверен в Windows GUI-сценариях; он не заменяет release manifest. Остаются фактическое подписание или явный релиз без подписи, проверка SmartScreen и полный manifest инструментов/SDK/зависимостей. Метрика 20 000 000 байт по-прежнему покрывает только EXE и `profiles/`, а не полную release-поставку.
+
+## Закрытые решения и подтверждённые пункты
+
+- Scope ограничен двумя проектами: **drmBuildManager и drmLLMstudio**.
+- Внешний PR #193 и GitHub API удалены из builder; источники версий задаются локальными профилями.
+- Владелец зафиксировал **Rust/Tauri** как текущую архитектуру. .NET CLI, legacy NSIS-script и CLI contract v1 переведены в исторический контур; см. `docs/ARCHITECTURE.md`, `docs/ENGINE_CONTRACT.md`, `src/drmbuildmanager/README.md` и `tools/packaging/BUILD.md`.
+- Tracking синхронизирован в `docs/WORK_PACKAGES.md`: deliverable issues #2–#4 выполнены, issue #5 остаётся open, экспериментальные PR #11–#13 отложены без merge. Закрытие deliverable не закрывает продуктовые gates выше.
+- Studio остаётся на точном `sourceSha`; прежние 13 schema-ошибок устранены без ослабления проверок.
+- One-click update проверен в clean/dirty WebView-сценариях: одно подтверждение, no-op без повторного checkout, сохранность dirty-работы и повторная проверка профиля.
+- Suspended spawn, Job Object и завершение дочерних процессов прошли нативные тесты.
+- Per-run manifest записывает источник, профиль, шаги, exit codes, длительности, артефакты и `PASS`/`FAIL`/`CANCELLED`; Windows GUI evidence независимо сверяет SHA и не повышает `NOT RUN` gates.
+- Детерминированные контракты отклоняют изменённый EXE builder и отсутствующий нативный launch; внешний API в приёмке не используется.
+- Actions переведены с Node.js 20 на Node.js 24: `actions/checkout@v5`, `actions/cache@v5`, `actions/upload-artifact@v6`, `actions/download-artifact@v7`, `actions/github-script@v8`, `mozilla-actions/sccache-action@v0.0.11`; `Swatinem/rust-cache@v2` уже использовал Node.js 24. Breaking changes и inputs сверены перед обновлением. В `fast 50479917256` все updated actions прошли и Node 20 warnings отсутствуют; отдельный production-прогон обновлённого workflow остаётся открытым gate #2.

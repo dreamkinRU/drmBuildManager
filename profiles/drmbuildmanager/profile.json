@@ -1,0 +1,34 @@
+{
+  "repository": "dreamkinRU/drmBuildManager",
+  "sourceRef": "refs/remotes/origin/feat/mvp-foundation-20261215",
+  "target": "x86_64-pc-windows-msvc",
+  "steps": [
+    {
+      "cwd": ".",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "build",
+        "--release",
+        "--locked",
+        "--manifest-path",
+        "portable-next/Cargo.toml"
+      ],
+      "verification": "VERIFIED",
+      "source": ".github/workflows/portable-next.yml: Compile release Builder on miss",
+      "execution": "NOT RUN"
+    }
+  ],
+  "outputs": [
+    {
+      "kind": "desktop",
+      "path": "portable-next/target/release/drmbuildmanager.exe",
+      "verification": "VERIFIED",
+      "execution": "NOT RUN"
+    }
+  ],
+  "prerequisites": {
+    "rust": "1.100.1"
+  }
+}
