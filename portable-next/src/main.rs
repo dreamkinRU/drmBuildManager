@@ -2,6 +2,7 @@
 use serde::{Serialize,Deserialize};
 use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Write},time::Duration,collections::HashMap};
 use tauri::{Emitter,Manager};
+mod app_update;
 
 
 #[cfg(windows)]
@@ -124,7 +125,7 @@ impl Default for Settings {
 #[serde(rename_all="camelCase")]
 struct BuildEvent { kind:String, message:String, step:usize }
 #[derive(Default)]
-struct JobState { running:bool, cancel:bool }
+struct JobState { running:bool, cancel:bool, updating:bool }
 struct AppState(Arc<Mutex<JobState>>);
 
 fn git(path:&Path,args:&[&str])->Result<String,String> {
@@ -173,7 +174,7 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
     let shared=state.0.clone();
     tauri::async_runtime::spawn_blocking(move||{
         let guard=shared.lock().map_err(|e|e.to_string())?;
-        if guard.running{return Err("Сборка выполняется".into())}
+        if guard.running||guard.updating{return Err("Сборка или обновление приложения выполняется".into())}
         let p=inspect(workspace)?;
         if p.sha!=expected_sha{return Err("SHA устарел. Обновите сведения о проекте.".into())}
         let root=Path::new(&p.workspace);
@@ -1230,7 +1231,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
 async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool)->Result<(),String>{
     {
         let mut job=state.0.lock().map_err(|e|e.to_string())?;
-        if job.running{return Err("Сборка уже выполняется".into())}
+        if job.running||job.updating{return Err("Сборка или обновление приложения уже выполняется".into())}
         job.running=true;job.cancel=false;
     }
     let current=state.0.clone();
@@ -1516,7 +1517,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,app_version])
+        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,app_version,app_update::check_app_update,app_update::install_app_update])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
@@ -1555,7 +1556,7 @@ mod failure_injection_tests {
 
     fn run(f: &Fixture, id: &str) -> (Result<(), String>, PathBuf) {
         std::env::set_var("DBM_CONFIG_DIR", &f.config);
-        let state = Arc::new(Mutex::new(JobState { running: true, cancel: false }));
+        let state = Arc::new(Mutex::new(JobState { running: true, cancel: false, updating: false }));
         let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), id.to_string(), state, false);
         std::env::remove_var("DBM_CONFIG_DIR");
         (result, f.config.join("logs"))
@@ -1725,7 +1726,7 @@ mod failure_injection_tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
-        let state = Arc::new(Mutex::new(JobState { running: true, cancel: false }));
+        let state = Arc::new(Mutex::new(JobState { running: true, cancel: false, updating: false }));
         let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), "fi-tamper".to_string(), state, false);
         tamper.join().unwrap();
         std::env::remove_var("DBM_CONFIG_DIR");
@@ -1746,7 +1747,7 @@ mod failure_injection_tests {
         ]), serde_json::json!([]));
         std::env::set_var("DBM_CONFIG_DIR", &f.config);
         let logs = f.config.join("logs");
-        let state = Arc::new(Mutex::new(JobState { running: true, cancel: false }));
+        let state = Arc::new(Mutex::new(JobState { running: true, cancel: false, updating: false }));
         let cancel_state = state.clone();
         let cancel_logs = logs.clone();
         let canceller = std::thread::spawn(move || {

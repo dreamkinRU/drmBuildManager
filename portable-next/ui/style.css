@@ -91,3 +91,6 @@ body.sidebar-collapsed .sidebar-toggle{width:46px;flex:none}
 #details{height:clamp(160px,26vh,320px);margin-top:10px}
 .build-layout{margin-top:14px}
 @media(max-width:720px){.sidebar-toggle{display:none}body.sidebar-collapsed{grid-template-columns:minmax(0,1fr)}}
+.app-update-status{margin-right:auto;min-width:0;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:11px}
+.app-update-button{background:var(--blue);color:#10271e}
+@media(max-width:1100px){.app-update-status{display:none}}

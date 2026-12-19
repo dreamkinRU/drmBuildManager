@@ -22,7 +22,7 @@
 
 ### 3. Канал self-update нужно переключить на `main`
 
-`profiles/drmbuildmanager/profile.json` использует `refs/remotes/origin/feat/mvp-foundation-20261215`, чтобы candidate можно было обновлять до слияния. Перед слиянием нужно изменить `sourceRef` на `refs/remotes/origin/main`, дождаться появления builder в `main` и проверить one-click self-update и self-build. Иначе кнопка продолжит вести на старую candidate-ветку.
+`profiles/drmbuildmanager/profile.json` использует `refs/remotes/origin/feat/mvp-foundation-20261215`, чтобы candidate можно было обновлять до слияния. Перед слиянием нужно изменить `sourceRef` на `refs/remotes/origin/main`, дождаться появления builder в `main` и проверить one-click self-update и self-build. Иначе кнопка продолжит вести на старую candidate-ветку. Отдельная кнопка **«Обновить приложение»** обновляет сам EXE и профили напрямую из единого rolling release `latest` по SHA-256, без ZIP; она не заменяет описанное ниже Git-обновление исходников и публикуется только после production gates.
 
 ## Обязательно решить перед публичным релизом
 

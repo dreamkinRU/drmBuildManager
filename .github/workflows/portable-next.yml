@@ -138,6 +138,10 @@ jobs:
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/packaging/release-manifest-contract-tests.ps1
+      - name: Test direct app update channel and helper contracts
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/packaging/update-channel-contract-tests.ps1
       - name: Validate build profile contracts
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh

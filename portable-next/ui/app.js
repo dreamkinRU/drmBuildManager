@@ -1,6 +1,6 @@
 const $=id=>document.getElementById(id);
 const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
-const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false;
+const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false;
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
 function stamp(){return new Date().toLocaleTimeString('ru-RU');}
 function log(message){const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').slice(-9).join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
@@ -11,6 +11,23 @@ function status(value,kind='idle'){$('status').textContent=value;$('status').dat
 function navigate(page){if(page==='build')page='overview';if(page==='journal'){page='overview';setFullLog(true);}const changed=$('view-'+page).hidden;if(changed)document.querySelector('.content').scrollTop=0;document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!=='view-'+page);document.querySelectorAll('.nav-link').forEach(b=>b.classList.toggle('selected',b.dataset.view===page));$('projectMenu').hidden=page!=='projects';}
 function setFullLog(on){const d=$('details');d.hidden=!on;$('overviewEvents').hidden=on;$('overviewLogs').textContent=on?'Свернуть журнал':'Весь журнал';if(on)d.scrollTop=d.scrollHeight;}
 $('sidebarToggle').onclick=()=>{const c=document.body.classList.toggle('sidebar-collapsed'),b=$('sidebarToggle');b.textContent=c?'»':'«';b.title=c?'Развернуть панель':'Свернуть панель';b.setAttribute('aria-label',b.title);};
+function renderAppUpdate(){$('appUpdate').disabled=appUpdating||building||busy;$('appUpdate').textContent=appUpdating?'Обновление…':'Обновить приложение';}
+async function updateApp(){
+ if(appUpdating||building||busy)return;
+ appUpdating=true;$('appUpdateStatus').textContent='Проверка…';renderAppUpdate();
+ try{
+  const check=await invoke('check_app_update');
+  if(!check.available){$('appUpdateStatus').textContent='Актуальная версия';log('App update: уже установлена актуальная версия '+check.version+' · '+check.sourceSha.slice(0,12));return;}
+  const message='Скачать и установить drmBuildManager '+check.version+' ('+check.sourceSha.slice(0,12)+')? Приложение перезапустится. Настройки, проекты и журналы сохранятся. ZIP не требуется.';
+  if(!window.confirm(message)){$('appUpdateStatus').textContent='Отменено';return;}
+  $('appUpdateStatus').textContent='Загрузка…';log('App update: загрузка '+check.version+' · '+check.sourceSha);
+  const result=await invoke('install_app_update',{confirmed:true,expectedSourceSha:check.sourceSha});
+  if(!result.started){$('appUpdateStatus').textContent='Актуальная версия';return;}
+  $('appUpdateStatus').textContent='Перезапуск…';
+ }catch(e){const message=String(e);$('appUpdateStatus').textContent='Ошибка обновления';log('App update failed: '+message);window.alert('Не удалось обновить приложение:\n'+message);}
+ finally{appUpdating=false;renderAppUpdate();}
+}
+$('appUpdate').onclick=updateApp;
 function renderVersions(){
  const root=$('versionCards');root.replaceChildren();
  if(!active)return;
@@ -43,6 +60,7 @@ function render(){renderVersions();
  $('buildProfileHint').textContent=profileError||(!active?'Выберите проект.':ready?`Проверен SHA ${active.sha.slice(0,12)} · ${current.steps} шагов`:'Выберите совместимый профиль сборки.');
  for(const id of ['overviewBuildOnly','runBuild','quickBuild'])$(id).disabled=!ready||busy||building;
  $('overviewStop').disabled=!building||stopRequested;
+ renderAppUpdate();
  syncProfileSelectors();
  const requiredSha=availableProfiles[0]?.sourceSha;
  $('projectProfileHint').textContent=profileError?(profileError+(requiredSha?' Требуемый SHA: '+requiredSha:'')):ready?'Профиль совместим с текущим SHA.':'Проверка профиля…';
@@ -251,11 +269,12 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   proof.overviewEvents=$('overviewEvents').textContent;
   proof.profileShown=$('profileSummary').textContent;
   proof.projectShown=$('currentName').textContent;
+  proof.appUpdateLabel=$('appUpdate').textContent;
   proof.eventStepCount=(eventLog.match(/ · process (rustc|cargo|npm)/g)||[]).length;
   proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&proof.liveLog&&proof.buildScreen&&proof.elapsedVisible&&proof.elapsedMs>=0&&proof.stepTimings.length===choice.steps+1&&
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
    eventLog.includes('Результат:')&&(proof.eventStepCount>=1||choice.id==='drmllmstudio')&&
-   proof.overviewEvents.includes('Сборка завершена успешно')&&
+   proof.overviewEvents.includes('Сборка завершена успешно')&&proof.appUpdateLabel==='Обновить приложение'&&
    proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2));
   if(!proof.pass)proof.error='GUI evidence assertions failed';
   if(versionCase){navigate('projects');document.querySelector('.content').scrollTop=0;proof.captureView='projects';}

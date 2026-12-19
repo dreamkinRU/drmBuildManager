@@ -20,7 +20,7 @@ jobs:
   portable:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'product-acceptance'
     permissions:
-      contents: read
+      contents: write
       actions: read
     runs-on: windows-latest
     env:
@@ -286,6 +286,14 @@ jobs:
         if: always()
         shell: pwsh
         run: Remove-Item portable-dist/dependencies -Recurse -Force -ErrorAction SilentlyContinue
+      - name: Stage and verify direct app update channel
+        if: success()
+        shell: pwsh
+        run: |
+          $version=(Get-Content portable-next/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $sha='${{ github.event.pull_request.head.sha || github.sha }}'
+          ./tests/packaging/stage-update.ps1 -Destination portable-dist -Output update-channel -SourceSha $sha -Version $version
+          ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -301,3 +309,23 @@ jobs:
           name: accepted-builder-portable
           path: portable-dist/drmBuildManager-Portable-win-x64.zip
           if-no-files-found: error
+      - name: Publish rolling direct EXE update without ZIP
+        if: success()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha='${{ github.event.pull_request.head.sha || github.sha }}'
+          $notes="Direct EXE update; no ZIP required. Source SHA: $sha"
+          if (gh release view latest > $null 2>&1) {
+            Write-Output 'Updating the existing latest channel'
+          } else {
+            gh release create latest --target $sha --title 'drmBuildManager latest' --notes $notes
+            if ($LASTEXITCODE) { throw 'Could not create latest release' }
+          }
+          gh release upload latest update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload update payload' }
+          gh release upload latest update-channel/update.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload update manifest' }
+          gh release edit latest --title 'drmBuildManager latest' --notes $notes
+          if ($LASTEXITCODE) { throw 'Could not update latest release notes' }
