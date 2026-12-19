@@ -103,6 +103,7 @@ try {
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $rollbackRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'old-studio-rollback') 'Studio profile rollback failed'
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $rollbackRoot 'settings.json') -Raw) -eq 'keep-rollback') 'Settings changed during rollback'
     Write-Output 'Direct update channel and helper contracts: PASS (manifest, tamper rejection, replacement, rollback, settings preservation)'
+    exit 0
 } finally {
     Clear-HelperEnvironment
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
