@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1020" viewBox="0 0 1440 1020" font-family="Segoe UI,Arial,sans-serif">
+<defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#77e9c2"/><stop offset="1" stop-color="#375a72"/></linearGradient></defs>
+<rect width="1440" height="1020" fill="#0b0e12"/>
+<!-- Sidebar -->
+<rect x="0" y="0" width="190" height="900" fill="#0e141b"/><line x1="190" y1="0" x2="190" y2="900" stroke="#263440"/>
+<rect x="20" y="24" width="40" height="40" rx="11" fill="url(#lg)"/><text x="40" y="49" text-anchor="middle" font-size="14" font-weight="800" fill="#08241b">drm</text>
+<text x="72" y="44" font-size="15" font-weight="700" fill="#eaf1f5">drmBuildManager</text><text x="72" y="62" font-size="9" letter-spacing="2" fill="#8ca0af">BUILD OPERATIONS</text>
+<rect x="14" y="84" width="162" height="28" rx="8" fill="none" stroke="#263440"/><text x="95" y="103" text-anchor="middle" font-size="14" fill="#8ca0af">«</text>
+<text x="16" y="138" font-size="9" font-weight="700" letter-spacing="1.5" fill="#8ca0af">РАБОЧЕЕ ПРОСТРАНСТВО</text>
+<rect x="10" y="156" width="170" height="36" rx="9" fill="#1b2a32"/><rect x="10" y="156" width="3" height="36" fill="#73dab4"/>
+<text x="46" y="179" font-size="13" fill="#d9f9e9">⌂  Панель сборки</text>
+<text x="46" y="223" font-size="13" fill="#9badba">▱  Проекты ⌄</text>
+<text x="46" y="267" font-size="13" fill="#9badba">⚙  Настройки</text>
+<!-- Topbar -->
+<line x1="190" y1="42" x2="1440" y2="42" stroke="#263440"/>
+<rect x="1126" y="8" width="152" height="26" rx="7" fill="#171f28" stroke="#263440"/><text x="1202" y="25" text-anchor="middle" font-size="12" fill="#eaf1f5">＋ Добавить проект</text>
+<g stroke="#8ca0af" stroke-width="1.6" fill="none"><line x1="1308" y1="21" x2="1322" y2="21"/><rect x="1352" y="15" width="12" height="12" rx="1"/><path d="M1396 15l12 12M1408 15l-12 12"/></g>
+<!-- Stats -->
+<g><rect x="214" y="60" width="285" height="74" rx="13" fill="#121820" stroke="#263440"/><text x="228" y="80" font-size="9" font-weight="700" letter-spacing="1" fill="#8ca0af">ПРОЕКТЫ</text><text x="228" y="106" font-size="20" font-weight="700" fill="#eaf1f5">1</text><text x="228" y="124" font-size="11" fill="#8ca0af">В локальном каталоге</text></g>
+<g><rect x="511" y="60" width="285" height="74" rx="13" fill="#121820" stroke="#263440"/><text x="525" y="80" font-size="9" font-weight="700" letter-spacing="1" fill="#8ca0af">ТЕКУЩИЙ ПРОЕКТ</text><text x="525" y="106" font-size="20" font-weight="700" fill="#eaf1f5">drmLLMstudio</text><text x="525" y="124" font-size="11" fill="#8ca0af">main</text></g>
+<g><rect x="808" y="60" width="285" height="74" rx="13" fill="#121820" stroke="#263440"/><text x="822" y="80" font-size="9" font-weight="700" letter-spacing="1" fill="#8ca0af">СТАТУС ДВИЖКА</text><text x="822" y="106" font-size="20" font-weight="700" fill="#eaf1f5">Выполняется</text><text x="822" y="124" font-size="11" fill="#8ca0af">Нативный процесс</text></g>
+<g><rect x="1105" y="60" width="285" height="74" rx="13" fill="#121820" stroke="#263440"/><text x="1119" y="80" font-size="9" font-weight="700" letter-spacing="1" fill="#8ca0af">ПРОФИЛЬ</text><text x="1119" y="106" font-size="20" font-weight="700" fill="#eaf1f5">drmllmstudio</text><text x="1119" y="124" font-size="11" fill="#8ca0af">1 доступно</text></g>
+<!-- Connection strip -->
+<rect x="214" y="146" width="1176" height="44" rx="9" fill="#121820" stroke="#263440"/>
+<text x="230" y="165" font-size="13" font-weight="700" fill="#eaf1f5">drmLLMstudio</text><text x="230" y="181" font-size="10" fill="#8ca0af">G:\Mega\git\drmLLMstudio</text>
+<rect x="926" y="154" width="140" height="28" rx="8" fill="#73dab4"/><text x="996" y="172" text-anchor="middle" font-size="12" font-weight="600" fill="#10271e">Обновить версию</text>
+<rect x="1078" y="154" width="160" height="28" rx="8" fill="#73dab4"/><text x="1158" y="172" text-anchor="middle" font-size="12" font-weight="600" fill="#10271e">Собрать и запустить</text>
+<rect x="1250" y="154" width="130" height="28" rx="8" fill="#171f28" stroke="#263440"/><text x="1315" y="172" text-anchor="middle" font-size="12" fill="#eaf1f5">Проверить Git</text>
+<!-- Operator grid: Git facts -->
+<rect x="214" y="202" width="581" height="180" rx="13" fill="#121820" stroke="#263440"/>
+<text x="230" y="224" font-size="9" font-weight="700" letter-spacing="1" fill="#8ca0af">ДАННЫЕ ПРОЕКТА</text><text x="230" y="244" font-size="15" font-weight="700" fill="#eaf1f5">Git и диагностика</text>
+<rect x="704" y="214" width="76" height="24" rx="7" fill="#171f28" stroke="#263440"/><text x="742" y="230" text-anchor="middle" font-size="11" fill="#eaf1f5">Обновить</text>
+<g font-size="11"><text x="230" y="272" fill="#8ca0af">Папка</text><text x="318" y="272" fill="#eaf1f5" font-family="Consolas,monospace">G:\Mega\git\drmLLMstudio</text>
+<text x="230" y="296" fill="#8ca0af">Ветка</text><text x="318" y="296" fill="#eaf1f5" font-family="Consolas,monospace">main</text>
+<text x="230" y="320" fill="#8ca0af">Коммит</text><text x="318" y="320" fill="#eaf1f5" font-family="Consolas,monospace">35eaf44441634af0…</text>
+<text x="230" y="344" fill="#8ca0af">Origin</text><text x="318" y="344" fill="#eaf1f5" font-family="Consolas,monospace">github.com/dreamkinRU/drmLLMstudio</text>
+<text x="230" y="368" fill="#8ca0af">Изменения</text><text x="318" y="368" fill="#eaf1f5" font-family="Consolas,monospace">Чистая рабочая копия</text></g>
+<!-- Operator grid: events -->
+<rect x="809" y="202" width="581" height="180" rx="13" fill="#121820" stroke="#263440"/>
+<text x="825" y="224" font-size="9" font-weight="700" letter-spacing="1" fill="#8ca0af">ЖУРНАЛ</text><text x="825" y="244" font-size="15" font-weight="700" fill="#eaf1f5">События операций</text>
+<rect x="1082" y="214" width="98" height="24" rx="7" fill="#171f28" stroke="#263440"/><text x="1131" y="230" text-anchor="middle" font-size="11" fill="#eaf1f5">Весь журнал</text>
+<rect x="1188" y="214" width="90" height="24" rx="7" fill="#171f28" stroke="#263440"/><text x="1233" y="230" text-anchor="middle" font-size="11" fill="#eaf1f5">Копировать</text>
+<rect x="1286" y="214" width="88" height="24" rx="7" fill="#171f28" stroke="#263440"/><text x="1330" y="230" text-anchor="middle" font-size="11" fill="#eaf1f5">Очистить</text>
+<rect x="825" y="256" width="549" height="110" rx="8" fill="#0a1118" stroke="#263440"/>
+<g font-family="Consolas,monospace" font-size="10.5" fill="#acc1ca"><text x="837" y="276">[19:11:09] 7/12 · process cargo +1.100.1 build --release</text><text x="837" y="296">[19:13:10]   Compiling drm-llm v0.1.0</text><text x="837" y="316">[19:14:55]   Compiling drm-desktop v0.0.0</text><text x="837" y="336">[19:15:40] Сборка завершена успешно</text><text x="837" y="356">[19:15:41] Запущен drmLLMstudio.exe</text></g>
+<!-- Build layout: configuration -->
+<rect x="214" y="394" width="581" height="452" rx="13" fill="#121820" stroke="#263440"/>
+<text x="230" y="426" font-size="16" font-weight="700" fill="#eaf1f5">Конфигурация</text><rect x="652" y="410" width="127" height="24" rx="12" fill="#193329"/><text x="715" y="426" text-anchor="middle" font-size="11" fill="#b8f5d6">Выполняется</text>
+<text x="230" y="456" font-size="11" font-weight="600" fill="#a5b4cb">Проект</text>
+<rect x="230" y="464" width="549" height="34" rx="9" fill="#0b131b" stroke="#263440"/><text x="242" y="486" font-size="12" fill="#eaf1f5">drmLLMstudio · main</text>
+<text x="230" y="522" font-size="11" font-weight="600" fill="#a5b4cb">Профиль</text>
+<rect x="230" y="530" width="549" height="34" rx="9" fill="#0b0e12" stroke="#3b4960"/><text x="242" y="552" font-size="12" fill="#eaf1f5">drmllmstudio · 12 шагов</text><text x="762" y="552" font-size="12" fill="#8ca0af">▾</text>
+<text x="230" y="582" font-size="11" fill="#8ca0af">Проверен SHA 35eaf4444163 · 12 шагов</text>
+<rect x="230" y="596" width="549" height="46" rx="7" fill="#221d13"/><rect x="230" y="596" width="3" height="46" fill="#947c4c"/>
+<text x="242" y="616" font-size="10.5" fill="#e8c88d">Обновление Git выполняется только после отдельного подтверждения.</text><text x="242" y="632" font-size="10.5" fill="#e8c88d">Компилятор может создавать файлы внутри рабочей копии.</text>
+<rect x="230" y="656" width="549" height="36" rx="9" fill="#73dab4"/><text x="504" y="679" text-anchor="middle" font-size="13" font-weight="600" fill="#10271e">▶ Собрать и запустить</text>
+<rect x="230" y="700" width="549" height="32" rx="9" fill="#171f28" stroke="#263440"/><text x="504" y="721" text-anchor="middle" font-size="12" fill="#eaf1f5">Только собрать</text>
+<rect x="230" y="740" width="549" height="32" rx="9" fill="#713842"/><text x="504" y="761" text-anchor="middle" font-size="12" font-weight="600" fill="#ffdce3">■ Остановить сборку</text>
+<text x="230" y="796" font-size="11" fill="#8ca0af">Сначала подключите Git-проект и установите профиль сборки.</text>
+<!-- Build layout: progress -->
+<rect x="809" y="394" width="581" height="452" rx="13" fill="#121820" stroke="#263440"/>
+<text x="825" y="426" font-size="16" font-weight="700" fill="#eaf1f5">Ход выполнения</text><text x="1374" y="426" text-anchor="end" font-size="12" fill="#8ca0af">Шаг 7 / 12</text>
+<rect x="825" y="446" width="549" height="7" rx="4" fill="#293448"/><rect x="825" y="446" width="318" height="7" rx="4" fill="#73dab4"/>
+<text x="825" y="480" font-size="12.5" font-weight="600" fill="#eaf1f5">cargo +1.100.1 build --manifest-path tools/llama-native/Cargo.toml</text>
+<text x="825" y="502" font-size="11" fill="#8ca0af" font-family="Consolas,monospace">Выполняется 4 мин 12 сек</text>
+<rect x="825" y="514" width="549" height="216" rx="8" fill="#080f16" stroke="#263440"/>
+<g font-family="Consolas,monospace" font-size="10.5" fill="#bfd0d9"><text x="837" y="536">[19:12:01]    Compiling cmake v0.1.58</text><text x="837" y="556">[19:12:02]    Compiling llama-cpp-sys-2 v0.1.161</text><text x="837" y="576">[19:13:10]    Compiling drm-llm v0.1.0</text><text x="837" y="596">[19:14:55]    Compiling drm-desktop v0.0.0</text><text x="837" y="616">[19:15:38]     Finished release profile · 12/12 шагов</text><text x="837" y="636">[19:15:40] Сборка завершена успешно</text><text x="837" y="656">[19:15:41] Запущен drmLLMstudio.exe</text><text x="837" y="676">[19:15:41] Результат: .\output\drmLLMstudio.exe</text></g>
+<rect x="825" y="746" width="110" height="30" rx="8" fill="#713842"/><text x="880" y="765" text-anchor="middle" font-size="11.5" font-weight="600" fill="#ffdce3">Остановить</text>
+<rect x="945" y="746" width="200" height="30" rx="8" fill="#171f28" stroke="#263440"/><text x="1045" y="765" text-anchor="middle" font-size="11.5" fill="#eaf1f5">Открыть папку результата</text>
+<rect x="1155" y="746" width="219" height="30" rx="8" fill="#171f28" stroke="#263440"/><text x="1264" y="765" text-anchor="middle" font-size="11.5" fill="#eaf1f5">Просмотреть журнал</text>
+<text x="825" y="806" font-size="11" fill="#8ca0af">«Весь журнал» в панели «События операций» разворачивает полный лог с копированием и очисткой — отдельная страница «История запусков» удалена.</text>
+<!-- Statusbar -->
+<rect x="0" y="864" width="1440" height="36" fill="#0e141b"/><line x1="0" y1="864" x2="1440" y2="864" stroke="#263440"/>
+<g font-size="12" fill="#8ca0af"><text x="16" y="887" fill="#70d5a5">Готово</text><line x1="90" y1="870" x2="90" y2="894" stroke="#263440"/><text x="102" y="887">Проект: drmLLMstudio</text><line x1="266" y1="870" x2="266" y2="894" stroke="#263440"/><text x="278" y="887">Portable · 0.1.0</text><line x1="396" y1="870" x2="396" y2="894" stroke="#263440"/><text x="408" y="887">v0.1.0</text><line x1="476" y1="870" x2="476" y2="894" stroke="#263440"/><text x="488" y="887">Режим: release</text><line x1="602" y1="870" x2="602" y2="894" stroke="#263440"/><text x="614" y="887">Размер: 84.12 МиБ</text><line x1="752" y1="870" x2="752" y2="894" stroke="#263440"/><text x="764" y="887">0 задач</text></g>
+<!-- Collapsed sidebar annotation -->
+<rect x="0" y="916" width="1440" height="104" fill="#0e141b"/><line x1="0" y1="916" x2="1440" y2="916" stroke="#263440"/>
+<rect x="24" y="924" width="84" height="88" rx="8" fill="#0e141b" stroke="#263440"/>
+<rect x="40" y="932" width="52" height="52" rx="16" fill="url(#lg)"/><text x="66" y="964" text-anchor="middle" font-size="17" font-weight="800" fill="#08241b">drm</text>
+<rect x="41" y="992" width="50" height="16" rx="5" fill="none" stroke="#263440"/><text x="66" y="1004" text-anchor="middle" font-size="11" fill="#8ca0af">»</text>
+<text x="130" y="952" font-size="13" font-weight="700" fill="#eaf1f5">Свёрнутая левая панель (кнопка « / »)</text>
+<text x="130" y="974" font-size="12" fill="#8ca0af">Ширина 84 px, остаётся только большая иконка drm; содержимое окна плавно</text>
+<text x="130" y="994" font-size="12" fill="#8ca0af">подстраивается (анимация 0.22 s), без прыжков. «+ Добавить проект» перенесён в верхнюю полосу,</text>
+<text x="130" y="1014" font-size="12" fill="#8ca0af">слева от кнопок окна; блок «ВАША СРЕДА СБОРКИ» и отдельное окно «Ход сборки» удалены.</text>
+</svg>

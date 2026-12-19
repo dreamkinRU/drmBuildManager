@@ -76,3 +76,18 @@ button:disabled{opacity:.42}
 #view-projects #versionCards{align-items:start}
 #view-projects .version-card details summary{cursor:pointer;color:var(--muted);margin-top:5px}
 #view-projects .version-card p{overflow-wrap:anywhere}
+
+/* Collapsible sidebar, topbar add-project button, consolidated build panel. */
+body{transition:grid-template-columns .22s ease}
+.sidebar-toggle{width:100%;min-height:30px;padding:5px 10px;background:transparent;border:1px solid var(--border);border-radius:8px;color:var(--muted);font-size:15px;line-height:1}
+.sidebar-toggle:hover:not(:disabled){background:var(--panel2);color:var(--text)}
+body.sidebar-collapsed{grid-template-columns:84px minmax(0,1fr)}
+body.sidebar-collapsed .sidebar{padding:16px 10px;align-items:center;overflow-x:hidden;gap:14px}
+body.sidebar-collapsed .brand{padding:0;justify-content:center}
+body.sidebar-collapsed .brand>div:last-child,body.sidebar-collapsed .side-label,body.sidebar-collapsed nav,body.sidebar-collapsed #projects,body.sidebar-collapsed .sidebar footer{display:none}
+body.sidebar-collapsed .logo{width:52px;height:52px;font-size:17px;border-radius:16px}
+body.sidebar-collapsed .sidebar-toggle{width:46px;flex:none}
+.topbar-add{flex:none;margin-right:6px;padding:5px 12px;font-size:12px;white-space:nowrap}
+#details{height:clamp(160px,26vh,320px);margin-top:10px}
+.build-layout{margin-top:14px}
+@media(max-width:720px){.sidebar-toggle{display:none}body.sidebar-collapsed{grid-template-columns:minmax(0,1fr)}}
