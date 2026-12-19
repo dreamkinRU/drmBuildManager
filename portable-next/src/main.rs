@@ -1178,13 +1178,17 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                             if let Ok(dir)=safe_relative(&cwd,target){
                                 if let Ok(entries)=std::fs::read_dir(dir.join("release").join("build")){
                                     for entry in entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("llama-cpp-sys-2")){
-                                        for name in ["output","stderr"]{
-                                            let file=entry.path().join(name);
-                                            if let Ok(data)=std::fs::read(&file){
-                                                report("log",format!("Diagnostic: {}",file.display()),i+1);
-                                                let decoded=String::from_utf8_lossy(&data);
-                                                let lines:Vec<_>=decoded.lines().collect();
-                                                for line in lines.iter().skip(lines.len().saturating_sub(300)){report("log",(*line).to_owned(),i+1);}
+                                        let mut dirs=vec![entry.path()];
+                                        if let Ok(sub)=std::fs::read_dir(entry.path()){dirs.extend(sub.flatten().map(|e|e.path()));}
+                                        for dir in dirs{
+                                            for name in ["output","stderr"]{
+                                                let file=dir.join(name);
+                                                if let Ok(data)=std::fs::read(&file){
+                                                    report("log",format!("Diagnostic: {}",file.display()),i+1);
+                                                    let decoded=decode_output(&data);
+                                                    let lines:Vec<_>=decoded.lines().collect();
+                                                    for line in lines.iter().skip(lines.len().saturating_sub(300)){report("log",(*line).to_owned(),i+1);}
+                                                }
                                             }
                                         }
                                     }
