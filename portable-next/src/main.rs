@@ -1564,9 +1564,11 @@ mod failure_injection_tests {
     fn fi_profile_tamper_mid_run_is_rejected() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let f = fixture("tamper");
+        std::fs::write(f.root.join("main.rs"), "fn main(){println!(\"fixture\");}").unwrap();
         write_profile(&f, "fi-tamper", serde_json::json!([
-            { "operation": "process", "cwd": ".", "executable": "python", "args": ["-c", "import time; time.sleep(3)"] }
-        ]), serde_json::json!([]));
+            { "operation": "process", "cwd": ".", "executable": "python", "args": ["-c", "import time; time.sleep(3)"] },
+            { "operation": "process", "cwd": ".", "executable": "rustc", "args": ["main.rs", "-o", "fixture.exe"] }
+        ]), serde_json::json!([{ "kind": "desktop", "path": "fixture.exe" }]));
         std::env::set_var("DBM_CONFIG_DIR", &f.config);
         let logs = f.config.join("logs");
         let profile_path = f.config.join("profiles").join("fi-tamper").join("profile.json");
@@ -1574,7 +1576,7 @@ mod failure_injection_tests {
         let tamper = std::thread::spawn(move || {
             let start = std::time::Instant::now();
             loop {
-                if journal_contains(&tamper_logs, "1/1") {
+                if journal_contains(&tamper_logs, "1/2") {
                     std::fs::write(&profile_path, b"{\"tampered\":true}").unwrap();
                     return;
                 }
