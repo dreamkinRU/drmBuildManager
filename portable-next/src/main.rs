@@ -740,6 +740,30 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     result
 }
 type Reporter=Arc<dyn Fn(&str,String,usize)+Send+Sync>;
+fn decode_output(bytes:&[u8])->String{
+    let trimmed=|s:&str|s.trim_end().to_string();
+    match std::str::from_utf8(bytes){
+        Ok(s)=>trimmed(s),
+        Err(_)=>trimmed(&bytes.iter().map(|&b|match b{
+            0xC0..=0xDF=>char::from_u32(0x0410+(b-0xC0)as u32).unwrap_or('\u{FFFD}'),
+            0xE0..=0xFF=>char::from_u32(0x0430+(b-0xE0)as u32).unwrap_or('\u{FFFD}'),
+            0xA8=>'Ё',0xB8=>'ё',
+            _=>(b as char)
+        }).collect::<String>())
+    }
+}
+fn log_lines<R:std::io::Read>(reader:R,report:Reporter,step:usize){
+    let mut buffered=BufReader::new(reader);
+    let mut buf=Vec::new();
+    loop{
+        buf.clear();
+        match buffered.read_until(b'\n',&mut buf){
+            Ok(0)=>break,
+            Ok(_)=>report("log",decode_output(&buf),step),
+            Err(_)=>break
+        }
+    }
+}
 fn merge_run_error(result:Result<(),String>,error:String)->Result<(),String>{
     match result{Ok(())=>Err(error),Err(original)=>Err(format!("{original}; {error}"))}
 }
@@ -874,8 +898,8 @@ try {
     cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&base).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|format!("Не удалось запустить portable LLVM: {e}"))?;
     let mut readers=Vec::new();
-    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
-    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
+    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
     let start=std::time::Instant::now();
     let status=loop{
         if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(1800){
@@ -967,8 +991,8 @@ Ensure-Tool 'ninja.exe' 'ninja' 'ninja.exe' 'https://github.com/ninja-build/ninj
     cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&deps).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|e.to_string())?;
     let mut readers=Vec::new();
-    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
-    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||{for line in BufReader::new(out).lines().flatten(){r("log",line,0)}}));}
+    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
+    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
     let start=std::time::Instant::now();
     let status=loop{
         if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(900){
@@ -1118,13 +1142,9 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 let stderr=child.stderr.take().ok_or("Нет stderr")?;
                 let stdout=child.stdout.take().ok_or("Нет stdout")?;
                 let a=report.clone();let number=i+1;
-                let err_thread=std::thread::spawn(move||{
-                    for line in BufReader::new(stderr).lines().flatten(){a("log",line,number);}
-                });
+                let err_thread=std::thread::spawn(move||log_lines(stderr,a,number));
                 let a=report.clone();
-                let out_thread=std::thread::spawn(move||{
-                    for line in BufReader::new(stdout).lines().flatten(){a("log",line,number);}
-                });
+                let out_thread=std::thread::spawn(move||log_lines(stdout,a,number));
                 let process_started=std::time::Instant::now();
                 let mut next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
                 let status=loop{
@@ -1157,7 +1177,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                         if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
                             if let Ok(dir)=safe_relative(&cwd,target){
                                 if let Ok(entries)=std::fs::read_dir(dir.join("release").join("build")){
-                                    for entry in entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("llama-cpp-sys-2-")){
+                                    for entry in entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("llama-cpp-sys-2")){
                                         for name in ["output","stderr"]{
                                             let file=entry.path().join(name);
                                             if let Ok(data)=std::fs::read(&file){
