@@ -48,7 +48,7 @@ jobs:
             $head=$event.pull_request.head.sha
             $changed=@(git diff --name-only $before $head)
             if ($LASTEXITCODE) { throw 'Cannot determine changed paths' }
-            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/(native|packaging)/|^\.github/workflows/' })
+            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|ui/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/(native|packaging)/|^\.github/workflows/' })
           } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             $required=[bool](ConvertFrom-Json '${{ inputs.regression }}')
           }
