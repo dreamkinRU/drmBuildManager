@@ -117,7 +117,15 @@ jobs:
         if: steps.scope.outputs.regression == 'true'
         env:
           RUSTC_WRAPPER: sccache
+          DBM_DOCTOR_REPORT: ${{ runner.temp }}/doctor-report.json
         run: cargo test --release --locked --manifest-path portable-next/Cargo.toml -- --nocapture
+      - name: Publish doctor report
+        if: steps.scope.outputs.regression == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: doctor-report
+          path: ${{ runner.temp }}/doctor-report.json
+          if-no-files-found: error
       - name: Test deterministic acceptance contracts
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh

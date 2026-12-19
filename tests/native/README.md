@@ -20,7 +20,7 @@ cargo test --release --locked --manifest-path portable-next/Cargo.toml -- --noca
 
 Manifest содержит origin/branch/SHA/dirty источника, SHA-256 профиля, operation/executable/args/cwd/status/exitCode/durationMs для каждого шага, пути/размеры/SHA-256 артефактов, путь к журналу и ошибку. Незапущенные шаги получают `NOT RUN`. SHA-256 вычисляется потоково через .NET из Windows PowerShell, без зависимости от модуля `Get-FileHash` и без загрузки больших файлов целиком в память.
 
-`PASS` записывается только после повторной проверки результатов, хеширования артефактов и подтверждения неизменности профиля. Ошибка записи журнала или manifest делает запуск ошибочным. Поля `toolVersionsStatus` и `productAcceptance` остаются `NOT RUN`, пока фактические `doctor` и продуктовая приёмка не выполнены.
+`PASS` записывается только после повторной проверки результатов, хеширования артефактов и подтверждения неизменности профиля. Ошибка записи журнала или manifest делает запуск ошибочным. Поля `toolVersionsStatus` и `productAcceptance` остаются `NOT RUN` **по дизайну**: per-run manifest не должен сам себе присваивать приёмку (это проверяет guard в `capture-window.ps1`). Фактическое evidence `doctor` публикуется отдельно — тестами `doctor_*` и артефактом `doctor-report` в каждом `fast`, продуктовая приёмка — прогонами `Studio production acceptance`.
 
 `capture-window.ps1` независимо сверяет последний manifest с GUI evidence, повторно вычисляет SHA-256 профиля и артефактов и отклоняет ложный `PASS`.
 

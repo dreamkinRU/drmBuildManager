@@ -2,7 +2,9 @@
 
 ## Текущая доказательная база
 
-Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. [Windows fast 50479917256](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50479917256) для code HEAD `554efec98be5ed88763ddd3f4760996e02f9d91f` завершился `SUCCESS` за 2 мин 53 с: 13 native/Rust tests, deterministic G1–G5, schema contract, clean/dirty one-click update, реальные WebView-сценарии, packaging и три per-run manifest. Actions выполнялись на Node.js 24 без Node 20 warnings; EXE/ZIP SHA-256, ZIP CRC и hashes артефактов в manifest независимо сверены. Payload: **7 187 527 / 20 000 000 байт**, ZIP: **2 330 438 байт**.
+Актуальный HEAD и результат проверки текущего HEAD публикуются в описании PR #1. На каждом кодовом HEAD автоматически выполняется полный `fast` (25/25 тестов, включая 8 end-to-end инъекций отказов и 5 тестов `doctor`, Node 20 warnings — 0) и по label `product-acceptance` — полный `Studio production acceptance` (реальная сборка Studio через GUI, G1–G5, публикация ZIP); конкретные зелёные runs перечислены в PR #1. Дополнительно в каждом `fast` публикуется артефакт `doctor-report` — фактический отчёт `doctor` по инструментам runner'а. Actions выполняются на Node.js 24 без Node 20 warnings.
+
+На реальной машине владельца найдены и исправлены три дефекта движка: потеря не-UTF-8 (CP1251) строк вывода компилятора в журнале, нечтение diagnostic-файлов cargo в новом layout `build/<pkg>/<hash>/` и превышение MAX_PATH из-за длинных имён worktree (имена укорочены 32→13 символов). Root cause падения сборки `drmllmstudio` на машине владельца — длина пути (cl.exe C1083), а не исходники: тот же pin зелёно собирается в CI.
 
 Обе конфигурации профилей проходят локальную проверку `Draft202012Validator` и Windows contract test. Эти результаты не заменяют реальную пользовательскую Windows или полный production-прогон.
 
@@ -28,7 +30,7 @@
 
 Команда `doctor` реализована в Tauri-кандидате (`portable-next/src/main.rs`, `run_doctor` + tauri-command `doctor`): read-only проверка Git, Rust (rustc/cargo), Node/npm, Python, CMake, Ninja, NSIS (makensis), MSVC (vswhere + cl.exe), Windows SDK, WebView2 Runtime (реестр), libclang и Vulkan SDK; для каждого инструмента сообщаются статус `OK`/`MISSING`, версия и путь, ничего не устанавливается и не создаётся. Покрыта e2e-тестами `doctor_*` в `fast`: все инструменты присутствуют в отчёте; git/rustc/cargo/python/node находятся на CI с версиями; отсутствующий инструмент деградирует в `MISSING` без паники; запуск не создаёт файлов в каталоге конфигурации. Точный список требований — этот перечень.
 
-Остаётся открыть: фактическая проверка на чистой Windows 10 (gate #1), проверенный portable-набор инструментов (автоматическая компактная загрузка Vulkan SDK по-прежнему недоступна, `prepare_vulkan_sdk`), полноценная подготовка Node/Python и проводка `toolVersionsStatus` в per-run manifest из фактического `doctor`.
+Остаётся открыть: фактическая проверка на чистой Windows 10 (gate #1; на машине владельца повторная попытка с обновлённым EXE после фиксов пути и журнала), проверенный portable-набор инструментов (автоматическая компактная загрузка Vulkan SDK по-прежнему недоступна, `prepare_vulkan_sdk`), полноценная подготовка Node/Python. Проводка `toolVersionsStatus` в per-run manifest **не планируется по дизайну**: поле остаётся `NOT RUN`, чтобы manifest не завышал приёмку (guard `tests/native/capture-window.ps1`); фактическое evidence `doctor` — тесты `doctor_*` и артефакт `doctor-report` в каждом `fast`.
 
 ### 5. NSIS-приёмка снята решением владельца (portable-only)
 

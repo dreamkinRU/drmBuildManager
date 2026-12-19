@@ -1814,4 +1814,12 @@ mod failure_injection_tests {
         assert_eq!(remaining, 0, "doctor must not create files or directories");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn doctor_writes_report_evidence() {
+        if let Some(path) = std::env::var_os("DBM_DOCTOR_REPORT") {
+            let checks = run_doctor();
+            std::fs::write(&path, serde_json::to_vec_pretty(&checks).unwrap()).unwrap();
+        }
+    }
 }
