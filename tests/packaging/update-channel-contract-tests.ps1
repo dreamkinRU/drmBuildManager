@@ -53,7 +53,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $profilesRoot 'drmllmstudio/profile.json'), '{"sourceSha":"fixture"}')
     [IO.File]::WriteAllText((Join-Path $profilesRoot 'drmbuildmanager/profile.json'), '{"sourceRef":"refs/remotes/origin/main"}')
     & $stagePortable -BuilderOutput $builderOutput -ProfilesRoot $profilesRoot -Destination $portable -SourceSha $sourceSha -BuilderTree $sourceSha
-    & $stageUpdate -Destination $portable -Output $channel -SourceSha $sourceSha -Version '0.1.0'
+    & $stageUpdate -Destination $portable -BuilderOutput $builderOutput -ProfilesRoot $profilesRoot -Output $channel -SourceSha $sourceSha -Version '0.1.0'
     & $verifyUpdate -Destination $channel
     $manifest = Get-Content -LiteralPath (Join-Path $channel 'update.json') -Raw | ConvertFrom-Json
     Assert-Contract ($manifest.files.Count -eq 3) 'Update manifest must contain three files'

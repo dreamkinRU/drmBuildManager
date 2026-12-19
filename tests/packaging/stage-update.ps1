@@ -2,13 +2,16 @@ param(
     [Parameter(Mandatory=$true)][string]$Destination,
     [Parameter(Mandatory=$true)][string]$Output,
     [Parameter(Mandatory=$true)][string]$SourceSha,
-    [Parameter(Mandatory=$true)][string]$Version
+    [Parameter(Mandatory=$true)][string]$Version,
+    [string]$BuilderOutput = '',
+    [string]$ProfilesRoot = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 if ($SourceSha -notmatch '^[a-fA-F0-9]{40}$') { throw 'SourceSha must be a full Git SHA' }
 if ($Version -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw 'Invalid application version' }
+if (($BuilderOutput -and !$ProfilesRoot) -or (!$BuilderOutput -and $ProfilesRoot)) { throw 'BuilderOutput and ProfilesRoot must be supplied together' }
 $releasePath = Join-Path $Destination 'release-manifest.json'
 $release = Get-Content -LiteralPath $releasePath -Raw | ConvertFrom-Json
 if ($release.sourceSha -ne $SourceSha.ToLowerInvariant()) { throw 'Release manifest source SHA mismatch' }
@@ -25,6 +28,11 @@ $map = @(
 )
 $files = @(foreach ($item in $map) {
     $source = Join-Path $Destination $item.Source
+    if ($BuilderOutput -and $item.Source -eq 'drmbuildmanager.exe') {
+        $source = Join-Path $BuilderOutput 'drmbuildmanager.exe'
+    } elseif ($ProfilesRoot -and $item.Source.StartsWith('profiles/')) {
+        $source = Join-Path $ProfilesRoot $item.Source.Substring('profiles/'.Length)
+    }
     $file = Get-Item -LiteralPath $source -ErrorAction Stop
     if ($file.Length -le 0 -or $file.Length -gt $item.Max) { throw "Invalid payload size: $($item.Source)" }
     $accepted = @($release.files | Where-Object { $_.path -eq $item.Source })

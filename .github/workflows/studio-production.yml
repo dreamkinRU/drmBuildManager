@@ -296,7 +296,7 @@ jobs:
         run: |
           $version=(Get-Content portable-next/tauri.conf.json -Raw | ConvertFrom-Json).version
           $sha='${{ github.event.pull_request.head.sha || github.sha }}'
-          ./tests/packaging/stage-update.ps1 -Destination portable-dist -Output update-channel -SourceSha $sha -Version $version
+          ./tests/packaging/stage-update.ps1 -Destination portable-dist -BuilderOutput builder-output -ProfilesRoot profiles -Output update-channel -SourceSha $sha -Version $version
           ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
       - uses: actions/upload-artifact@v6
         if: always()
