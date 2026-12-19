@@ -187,11 +187,12 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
             let parent=config_file("worktrees")?;
             std::fs::create_dir_all(&parent).map_err(|e|e.to_string())?;
             let name=root.file_name().and_then(|v|v.to_str()).ok_or("Некорректное имя проекта")?;
+            let tag:String=name.chars().take(3).collect();
             let common=git(root,&["rev-parse","--path-format=absolute","--git-common-dir"])?;
-            let short=resolved.get(..12).ok_or("Некорректный SHA")?;
+            let short=resolved.get(..8).ok_or("Некорректный SHA")?;
             let mut selected=None;
             for i in 0..100 {
-                let target=parent.join(if i==0{format!("{name}-build-{short}")}else{format!("{name}-build-{short}-{i}")});
+                let target=parent.join(if i==0{format!("{tag}-{short}")}else{format!("{tag}-{short}-{i}")});
                 if matches!(std::fs::symlink_metadata(&target),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound){
                     let path=target.to_str().ok_or("Некорректный путь отдельной сборки")?;
                     git(root,&["-c","core.hooksPath=/dev/null","worktree","add","--detach","--",path,&resolved])?;
