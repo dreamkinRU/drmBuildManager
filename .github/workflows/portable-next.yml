@@ -33,7 +33,7 @@ jobs:
       SCCACHE_GHA_ENABLED: 'true'
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Select regression scope
@@ -64,7 +64,7 @@ jobs:
           "tree=$tree" >> $env:GITHUB_OUTPUT
       - name: Restore exact release binary
         id: binary
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: builder-output
           key: dbm-exe-v1-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}
@@ -84,7 +84,7 @@ jobs:
           shared-key: builder-release-v2
           cache-all-crates: true
           cache-workspace-crates: true
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
         if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
       - name: Compile release Builder on miss
         if: steps.binary.outputs.cache-hit != 'true'
@@ -103,12 +103,12 @@ jobs:
           $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
           if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
           "Builder cache hit=${{ steps.binary.outputs.cache-hit == 'true' }} tree=${{ steps.source.outputs.tree }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v5
         if: steps.binary.outputs.cache-hit != 'true'
         with:
           path: builder-output
           key: ${{ steps.binary.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: builder-release-exe-${{ steps.source.outputs.tree }}
           path: builder-output/
@@ -190,7 +190,7 @@ jobs:
             & $edge --headless=new --disable-gpu --no-first-run --hide-scrollbars --window-size=1440,1000 "--screenshot=$((Resolve-Path portable-dist).Path)\workspace-preview.png" $page.AbsoluteUri
             if (Test-Path portable-dist/workspace-preview.png) { Write-Host 'Static workspace screenshot captured' }
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always() && steps.scope.outputs.regression == 'true'
         with:
           name: native-regression-evidence

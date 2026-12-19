@@ -27,14 +27,14 @@ jobs:
       BUILD_PARALLELISM: ${{ inputs.parallelism || '1' }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Test pinned Studio cache invalidation
         run: python tests/native/test-studio-times.py
       - name: Validate frontend syntax
         run: node --check portable-next/ui/app.js
       - name: Find successful Fast artifact for this revision
         id: producer
-        uses: actions/github-script@v7
+        uses: actions/github-script@v8
         with:
           script: |
             const repo = context.repo
@@ -63,7 +63,7 @@ jobs:
               await new Promise(resolve => setTimeout(resolve, 20000))
             }
             throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
           run-id: ${{ steps.producer.outputs.run }}
@@ -81,7 +81,7 @@ jobs:
           ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha '${{ github.event.pull_request.head.sha || github.sha }}'
           ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
           Get-Content portable-dist/evidence.json
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.rustup/toolchains/1.100.1-x86_64-pc-windows-msvc
@@ -91,7 +91,7 @@ jobs:
           key: studio-tools-lean-v2-${{ runner.os }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
       - name: Restore compact compiler packages
         id: compact-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             portable-dist/dependencies
@@ -106,7 +106,7 @@ jobs:
         run: |
           if (!$env:ImageVersion) { throw 'Missing Windows runner image version' }
           "STUDIO_IMAGE=$env:ImageVersion" >> $env:GITHUB_ENV
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v5
         id: studio-target
         with:
           path: |
@@ -116,7 +116,7 @@ jobs:
           key: studio-compiled-compact-vulkan-v5-tested-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
       - name: Restore initial target when test outputs have not yet been refreshed
         if: steps.studio-target.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         id: seed
         with:
           path: |
@@ -142,7 +142,7 @@ jobs:
         run: ./tests/native/compact-vulkan.ps1
       - name: Save validated compact compiler packages
         if: steps.compact-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: |
             portable-dist/dependencies
@@ -160,7 +160,7 @@ jobs:
           "path=$(Join-Path $env:LOCALAPPDATA 'tauri/NSIS')" >> $env:GITHUB_OUTPUT
       - name: Cache NSIS compiler and Tauri plugin
         id: nsis-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ steps.nsis.outputs.path }}
           key: studio-nsis-v1-${{ runner.os }}-${{ runner.arch }}-tauri-${{ steps.nsis.outputs.version }}
@@ -264,7 +264,7 @@ jobs:
       # test binary. Save the complete target once after the next real test run.
       - name: Save tested target after verified reuse and five acceptance gates
         if: steps.seed.outputs.cache-hit == 'true' && steps.metrics.outputs.verified == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: |
             ${{ runner.temp }}/studio/.dbm-vk
@@ -286,7 +286,7 @@ jobs:
         if: always()
         shell: pwsh
         run: Remove-Item portable-dist/dependencies -Recurse -Force -ErrorAction SilentlyContinue
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: studio-production-evidence
@@ -296,7 +296,7 @@ jobs:
           if-no-files-found: error
       - name: Publish accepted Portable ZIP
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: accepted-builder-portable
           path: portable-dist/drmBuildManager-Portable-win-x64.zip
