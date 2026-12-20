@@ -1,0 +1,60 @@
+name: dbm-cache kit
+description: >-
+  Единый набор кэшей CI для drmBuildManager: git-миррор Studio, compact
+  инструменты (LLVM/Vulkan), lean-набор инструментов (rustup/cargo/npm) и
+  NSIS. Ключи exact-revision (образ раннера / hash профиля / hash скриптов),
+  кросс-ревизия не переиспользуется. Компилированный target (v6) живёт
+  отдельно в studio-production.yml, потому что сохраняется только после
+  пяти acceptance gates.
+inputs:
+  phase:
+    description: 'restore или save'
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Restore Studio git mirror
+      if: inputs.phase == 'restore'
+      id: studio-git
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ runner.temp }}/studio-git.git
+        key: studio-git-v1-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
+    - name: Save Studio git mirror
+      if: inputs.phase == 'save' && steps.studio-git.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ runner.temp }}/studio-git.git
+        key: studio-git-v1-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
+    - name: Restore lean toolchain set
+      if: inputs.phase == 'restore'
+      id: tools-lean
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.rustup/toolchains/1.100.1-x86_64-pc-windows-msvc
+          ~/.cargo/registry
+          ~/.cargo/git
+          ~/.npm
+        key: studio-tools-lean-v2-${{ runner.os }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
+    - name: Restore compact compiler packages
+      if: inputs.phase == 'restore'
+      id: compact-tools
+      uses: actions/cache/restore@v5
+      with:
+        path: |
+          portable-dist/dependencies
+          portable-dist/compact-vulkan-win-x64.zip
+          portable-dist/compact-vulkan-win-x64.zip.json
+        key: compact-tools-v1-${{ runner.os }}-${{ hashFiles('tests/native/compact-clang.ps1', 'tests/native/compact-vulkan.ps1', 'tests/native/prepare-studio.ps1', 'profiles/drmllmstudio/profile.json') }}
+    - name: Save compact compiler packages
+      if: inputs.phase == 'save' && steps.compact-tools.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: |
+          portable-dist/dependencies
+          portable-dist/compact-vulkan-win-x64.zip
+          portable-dist/compact-vulkan-win-x64.zip.json
+        key: compact-tools-v1-${{ runner.os }}-${{ hashFiles('tests/native/compact-clang.ps1', 'tests/native/compact-vulkan.ps1', 'tests/native/prepare-studio.ps1', 'profiles/drmllmstudio/profile.json') }}
+    # NSIS-кэш (studio-nsis-v1) остаётся в studio-production.yml, потому что
+    # workflow использует outputs его шагов (path/version) дальше в метриках.
