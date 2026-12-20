@@ -321,15 +321,18 @@ jobs:
         run: |
           $sha='${{ github.event.pull_request.head.sha || github.sha }}'
           $notes="Direct EXE update; no ZIP required. Source SHA: $sha"
-          if (gh release view latest > $null 2>&1) {
+          $view = gh release view latest --repo $env:GITHUB_REPOSITORY 2>&1
+          if ($LASTEXITCODE -eq 0) {
             Write-Output 'Updating the existing latest channel'
-          } else {
-            gh release create latest --target $sha --title 'drmBuildManager latest' --notes $notes
+          } elseif ($view -match 'release not found|Not Found|HTTP 404') {
+            gh release create latest --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager latest' --notes $notes
             if ($LASTEXITCODE) { throw 'Could not create latest release' }
+          } else {
+            throw "Could not inspect latest release: $view"
           }
-          gh release upload latest update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
+          gh release upload latest --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload update payload' }
-          gh release upload latest update-channel/update.json --clobber
+          gh release upload latest --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload update manifest' }
-          gh release edit latest --title 'drmBuildManager latest' --notes $notes
+          gh release edit latest --repo $env:GITHUB_REPOSITORY --title 'drmBuildManager latest' --notes $notes
           if ($LASTEXITCODE) { throw 'Could not update latest release notes' }
