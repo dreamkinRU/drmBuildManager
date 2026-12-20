@@ -73,3 +73,7 @@ MVP пригоден к использованию только когда об�
 ## Текущий статус
 
 Разделы выше описывают целевую дорожную карту, а не завершённые работы. Текущая архитектура — Rust/Tauri; legacy .NET CLI и NSIS-script отнесены к истории. Базовый [прогон Windows fast 50369922916](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50369922916) успешен для HEAD `8ddbd6820fce7cfe542d74e54cbcf67d1f46e073`; актуальный результат текущего HEAD публикуется в PR #1. Чистая Windows 10, регрессия Windows 11, полный производственный прогон и изолированная приёмка NSIS ещё не подтверждены. Подробности — в [блокерах релиза](docs/RELEASE_BLOCKERS.md).
+
+## Релиз 0.1.1
+
+- Исправлена кнопка one-click «Обновить приложение» из v0.1.0: при сбое загрузки `update.json` через reqwest/native-tls ошибка теперь содержит полную цепочку причин, HTTP-статус и итоговый URL, а на Windows дополнительно выполняется fallback на системный `curl.exe` (https-only, TLS 1.2+, лимит размера, staging `.part`). PR #14, CI fast + Studio production acceptance зелёные.
