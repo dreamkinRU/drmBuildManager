@@ -58,10 +58,16 @@ fn http_error(error:&reqwest::Error)->String{
 }
 #[cfg(windows)]
 fn download_with_curl(url:&str,partial:&Path,max_bytes:u64)->Result<(),String>{
-    let output=Command::new("curl.exe")
+    let mut command=Command::new("curl.exe");
+    command
         .args(["-fsSL","--proto","=https","--tlsv1.2","--connect-timeout","20","--max-time","120","--retry","2","--max-filesize"])
         .arg((max_bytes.saturating_add(1)).to_string())
-        .arg("-o").arg(partial).arg(url)
+        .arg("-o").arg(partial).arg(url);
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output=command
         .output()
         .map_err(|e|format!("Запуск curl.exe: {e}"))?;
     if !output.status.success(){
