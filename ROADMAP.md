@@ -81,3 +81,7 @@ MVP пригоден к использованию только когда об�
 ## Релиз 0.1.2
 
 - One-click «Обновить приложение» больше не мелькает окнами консоли: fallback `curl.exe` из v0.1.1 запускался без `CREATE_NO_WINDOW`; теперь скрыт (PR #17). CI fast + Studio production acceptance зелёные.
+
+## CI: кэш проверенного target (v6)
+
+Кэш скомпилированного Studio-target теперь работает: единая пара restore/save с идентичным exact-revision ключом `v6` (образ раннера + hash профиля + параллелизм), save — только после пяти acceptance gates. Раньше restore/save использовали разные ключи (`-tested` vs plain), и каждый прогон собирал Studio заново ~15 минут. Подход как в drmLLMstudio PR #163. PR #19.
