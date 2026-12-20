@@ -102,9 +102,21 @@ jobs:
             portable-dist/compact-vulkan-win-x64.zip
             portable-dist/compact-vulkan-win-x64.zip.json
           key: compact-tools-v1-${{ runner.os }}-${{ hashFiles('tests/native/compact-clang.ps1', 'tests/native/compact-vulkan.ps1', 'tests/native/prepare-studio.ps1', 'profiles/drmllmstudio/profile.json') }}
+      - name: Restore cached Studio git mirror for this pinned revision
+        id: studio-git
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/studio-git.git
+          key: studio-git-v1-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
       - name: Prepare pinned Studio and compiler tools
         shell: pwsh
         run: ./tests/native/prepare-studio.ps1
+      - name: Save Studio git mirror for this pinned revision
+        if: steps.studio-git.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/studio-git.git
+          key: studio-git-v1-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
       - name: Identify runner image for native outputs
         shell: pwsh
         run: |

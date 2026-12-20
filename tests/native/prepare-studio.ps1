@@ -5,8 +5,18 @@ $profilePath=Join-Path $root 'profiles/drmllmstudio/profile.json'
 if (!(Test-Path $profilePath)) { throw 'Pinned Studio profile was not staged' }
 $pin=[string]((Get-Content $profilePath -Raw | ConvertFrom-Json).sourceSha)
 if ($pin -cnotmatch '^[0-9a-f]{40}$') { throw 'Pinned Studio sourceSha is not a full lowercase Git SHA' }
-git clone --no-checkout https://github.com/dreamkinRU/drmLLMstudio.git $studio
-if ($LASTEXITCODE) { throw 'Studio clone failed' }
+$mirror=Join-Path $env:RUNNER_TEMP 'studio-git.git'
+if (Test-Path (Join-Path $mirror 'HEAD')) {
+  git clone --no-checkout $mirror $studio
+  if ($LASTEXITCODE) { throw 'Studio clone from cached mirror failed' }
+  git -C $studio remote set-url origin https://github.com/dreamkinRU/drmLLMstudio.git
+} else {
+  git clone --no-checkout --bare https://github.com/dreamkinRU/drmLLMstudio.git $mirror
+  if ($LASTEXITCODE) { throw 'Studio mirror clone failed' }
+  git clone --no-checkout $mirror $studio
+  if ($LASTEXITCODE) { throw 'Studio clone failed' }
+  git -C $studio remote set-url origin https://github.com/dreamkinRU/drmLLMstudio.git
+}
 git -C $studio fetch origin --prune --tags
 if ($LASTEXITCODE) { throw 'Studio ref fetch failed' }
 & git -C $studio cat-file -e "${pin}^{commit}" 2>$null
