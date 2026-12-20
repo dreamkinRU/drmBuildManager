@@ -28,6 +28,8 @@ function Clear-HelperEnvironment {
     Remove-Item Env:DBM_UPDATE_STAGE -ErrorAction SilentlyContinue
     Remove-Item Env:DBM_UPDATE_PID -ErrorAction SilentlyContinue
     Remove-Item Env:DBM_UPDATE_FILES -ErrorAction SilentlyContinue
+    Remove-Item Env:DBM_UPDATE_URL -ErrorAction SilentlyContinue
+    Remove-Item Env:DBM_UPDATE_PATH -ErrorAction SilentlyContinue
 }
 function New-HelperPayload([string]$Root, [string]$Stage, [string]$Marker) {
     New-Item -ItemType Directory -Force -Path $Root, (Join-Path $Root 'profiles/drmbuildmanager'), (Join-Path $Root 'profiles/drmllmstudio'), (Join-Path $Stage 'new/profiles/drmbuildmanager'), (Join-Path $Stage 'new/profiles/drmllmstudio') | Out-Null
@@ -74,6 +76,16 @@ try {
         [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors) | Out-Null
         Assert-Contract ($errors.Count -eq 0) "PowerShell syntax failed: $script"
     }
+
+    $downloadPath = Join-Path $temp 'downloaded-update.json'
+    $env:DBM_UPDATE_URL = 'https://github.com/dreamkinRU/drmBuildManager/releases/download/latest/update.json'
+    $env:DBM_UPDATE_PATH = $downloadPath
+    & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $downloader -Raw)
+    Assert-Contract ($LASTEXITCODE -eq 0) 'Windows PowerShell could not download update.json'
+    $downloaded = Get-Content -LiteralPath $downloadPath -Raw | ConvertFrom-Json
+    Assert-Contract ($downloaded.schemaVersion -eq 1 -and $downloaded.files.Count -eq 3) 'Downloaded update manifest is invalid'
+    Remove-Item Env:DBM_UPDATE_URL -ErrorAction SilentlyContinue
+    Remove-Item Env:DBM_UPDATE_PATH -ErrorAction SilentlyContinue
 
     $successRoot = Join-Path $temp 'helper-success'
     $successStage = Join-Path $temp 'helper-success-stage'
