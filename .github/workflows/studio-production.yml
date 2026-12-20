@@ -1,0 +1,338 @@
+name: Studio production acceptance
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      parallelism:
+        description: 'Native CMake jobs (1 baseline, 4 experimental)'
+        type: choice
+        options: ['1', '4']
+        default: '1'
+      repeat:
+        description: 'Measure a second build in the same workspace'
+        type: boolean
+        default: false
+      publish_update:
+        description: 'Publish the rolling latest app update after acceptance'
+        type: boolean
+        default: false
+concurrency:
+  group: studio-production-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+jobs:
+  portable:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'product-acceptance' || github.event.label.name == 'publish-app-update'
+    permissions:
+      contents: write
+      actions: read
+    runs-on: windows-latest
+    env:
+      BUILD_PARALLELISM: ${{ inputs.parallelism || '1' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test pinned Studio cache invalidation
+        run: python tests/native/test-studio-times.py
+      - name: Validate frontend syntax
+        run: node --check portable-next/ui/app.js
+      - name: Find successful Fast artifact for this revision
+        id: producer
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const repo = context.repo
+            const head = context.payload.pull_request?.head.sha || context.sha
+            const {stdout} = await exec.getExecOutput('git', ['rev-parse', 'HEAD:portable-next'])
+            const tree = stdout.trim()
+            if (!/^[a-f0-9]{40}$/.test(tree)) throw Error('Invalid Builder tree')
+            const name = 'builder-release-exe-' + tree
+            for (let attempt = 0; attempt < 61; attempt++) {
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({
+                ...repo, head_sha: head, per_page: 100
+              })
+              const runs = data.workflow_runs.filter(r =>
+                r.path.split('@')[0] === '.github/workflows/portable-next.yml' &&
+                r.head_sha === head && r.head_repository?.full_name === process.env.GITHUB_REPOSITORY &&
+                ['pull_request','push','workflow_dispatch'].includes(r.event))
+              for (const run of runs.filter(r => r.conclusion === 'success')) {
+                const {data} = await github.rest.actions.listWorkflowRunArtifacts({...repo, run_id: run.id, name})
+                if (!data.artifacts.some(a => a.name === name && !a.expired)) continue
+                core.setOutput('run', String(run.id))
+                core.setOutput('name', name)
+                core.info('Reusing ' + name + ' from ' + run.html_url)
+                return
+              }
+              if (!runs.some(r => r.status !== 'completed') || attempt === 60) break
+              await new Promise(resolve => setTimeout(resolve, 20000))
+            }
+            throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.producer.outputs.run }}
+          name: ${{ steps.producer.outputs.name }}
+          path: builder-output
+      - name: Verify Fast checksum before execution
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
+          if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
+          "Reused Builder from Fast ${{ steps.producer.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Stage portable EXE, profiles, ZIP and release manifest
+        shell: pwsh
+        run: |
+          ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha '${{ github.event.pull_request.head.sha || github.sha }}'
+          ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
+          Get-Content portable-dist/evidence.json
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.rustup/toolchains/1.100.1-x86_64-pc-windows-msvc
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.npm
+          key: studio-tools-lean-v2-${{ runner.os }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
+      - name: Restore compact compiler packages
+        id: compact-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            portable-dist/dependencies
+            portable-dist/compact-vulkan-win-x64.zip
+            portable-dist/compact-vulkan-win-x64.zip.json
+          key: compact-tools-v1-${{ runner.os }}-${{ hashFiles('tests/native/compact-clang.ps1', 'tests/native/compact-vulkan.ps1', 'tests/native/prepare-studio.ps1', 'profiles/drmllmstudio/profile.json') }}
+      - name: Prepare pinned Studio and compiler tools
+        shell: pwsh
+        run: ./tests/native/prepare-studio.ps1
+      - name: Identify runner image for native outputs
+        shell: pwsh
+        run: |
+          if (!$env:ImageVersion) { throw 'Missing Windows runner image version' }
+          "STUDIO_IMAGE=$env:ImageVersion" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@v5
+        id: studio-target
+        with:
+          path: |
+            ${{ runner.temp }}/studio/.dbm-vk
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/permissions
+          key: studio-compiled-compact-vulkan-v5-tested-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+      - name: Restore initial target when test outputs have not yet been refreshed
+        if: steps.studio-target.outputs.cache-hit != 'true'
+        uses: actions/cache@v5
+        id: seed
+        with:
+          path: |
+            ${{ runner.temp }}/studio/.dbm-vk
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/permissions
+          key: studio-compiled-compact-vulkan-v5-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+      - name: Restore clean tracked inputs on an exact target hit
+        if: steps.studio-target.outputs.cache-hit == 'true' || steps.seed.outputs.cache-hit == 'true'
+        shell: pwsh
+        env:
+          PAIRED_PERMISSIONS: ${{ steps.studio-target.outputs.cache-hit == 'true' || steps.seed.outputs.cache-hit == 'true' }}
+        run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json
+      - name: Restore or provision and verify compact LLVM
+        shell: pwsh
+        run: |
+          $env:DBM_DEPENDENCIES=(Join-Path (Resolve-Path portable-dist).Path 'dependencies')
+          New-Item -ItemType Directory -Force $env:DBM_DEPENDENCIES | Out-Null
+          ./tests/native/compact-clang.ps1
+          if (!(Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) { throw 'Compact DLL unavailable' }
+      - name: Package compact Vulkan SDK and select it for acceptance
+        shell: pwsh
+        run: ./tests/native/compact-vulkan.ps1
+      - name: Save validated compact compiler packages
+        if: steps.compact-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            portable-dist/dependencies
+            portable-dist/compact-vulkan-win-x64.zip
+            portable-dist/compact-vulkan-win-x64.zip.json
+          key: ${{ steps.compact-cache.outputs.cache-primary-key }}
+      - name: Locate Tauri NSIS tools for the pinned CLI
+        id: nsis
+        shell: pwsh
+        run: |
+          $profile = Get-Content portable-dist/profiles/drmllmstudio/profile.json -Raw | ConvertFrom-Json
+          $cli = @($profile.steps | ForEach-Object { $_.args } | Where-Object { $_ -match '^--package=@tauri-apps/cli@[0-9]+\.[0-9]+\.[0-9]+$' })
+          if ($cli.Count -ne 1) { throw 'Expected one pinned Tauri CLI version' }
+          "version=$($cli[0].Split('@')[-1])" >> $env:GITHUB_OUTPUT
+          "path=$(Join-Path $env:LOCALAPPDATA 'tauri/NSIS')" >> $env:GITHUB_OUTPUT
+      - name: Cache NSIS compiler and Tauri plugin
+        id: nsis-cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.nsis.outputs.path }}
+          key: studio-nsis-v1-${{ runner.os }}-${{ runner.arch }}-tauri-${{ steps.nsis.outputs.version }}
+      - name: Prepare CI profile and require a freshly bundled installer
+        env:
+          MATCHED_TARGET: ${{ steps.studio-target.outputs.cache-hit == 'true' || steps.seed.outputs.cache-hit == 'true' }}
+        shell: pwsh
+        run: |
+          $path='portable-dist/profiles/drmllmstudio/profile.json'
+          $profile=Get-Content $path -Raw | ConvertFrom-Json
+          foreach($step in $profile.steps) {
+            if ($step.env -and $step.env.CMAKE_BUILD_PARALLEL_LEVEL) { $step.env.CMAKE_BUILD_PARALLEL_LEVEL='${{ env.BUILD_PARALLELISM }}' }
+          }
+          $tauri=Join-Path $env:DBM_CI_GUI_WORKSPACE 'apps/desktop/src-tauri'
+          $bundle=Join-Path $tauri 'target/release/bundle/nsis'
+          if (Test-Path $bundle) { Get-ChildItem $bundle -File -Filter '*.exe' | Remove-Item -Force }
+          # Capture the inputs before Cargo consumes them. The later Tauri CLI
+          # packaging step can rewrite Cargo.toml in this disposable checkout.
+          $mode=if ($env:MATCHED_TARGET -eq 'true') { 'check' } else { 'record' }
+          $script=(Resolve-Path tests/native/restore-studio-times.py).Path
+          $guard=@{operation='process';cwd='.';executable='python';args=@($script,'.',(Resolve-Path $path).Path,$mode)}
+          $profile.steps=@(foreach ($step in $profile.steps) {
+            if ($step.executable -eq 'cargo' -and $step.args -contains 'test') { $guard }
+            if ($mode -eq 'check' -and $step.cwd -eq 'apps/desktop/src-tauri' -and $step.executable -eq 'cargo' -and ($step.args -contains 'test' -or $step.args -contains 'build')) {
+              $step.args += '--verbose'
+            }
+            $step
+          })
+          [IO.File]::WriteAllText((Resolve-Path $path).Path,($profile | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+      - name: Build and launch actual Studio through GUI
+        env:
+          CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true' || steps.seed.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
+          npm_config_prefer_offline: 'true'
+        shell: pwsh
+        run: |
+          $timer=[Diagnostics.Stopwatch]::StartNew()
+          try { ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist }
+          finally {
+            $timer.Stop()
+            @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
+          }
+      - name: Record Studio compilation and NSIS download counts
+        id: metrics
+        shell: pwsh
+        env:
+          NSIS_ROOT: ${{ steps.nsis.outputs.path }}
+          TARGET_HIT: ${{ steps.studio-target.outputs.cache-hit == 'true' || steps.seed.outputs.cache-hit == 'true' }}
+          SEED_HIT: ${{ steps.seed.outputs.cache-hit }}
+          NSIS_HIT: ${{ steps.nsis-cache.outputs.cache-hit }}
+        run: |
+          $tools = foreach ($name in 'makensis.exe','Plugins/x86-unicode/additional/nsis_tauri_utils.dll') {
+            $file = Join-Path $env:NSIS_ROOT $name
+            @{file=$name; sha256=(Get-FileHash -LiteralPath $file -ErrorAction Stop).Hash}
+          }
+          $log = Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          if (!$log) { throw 'Missing Studio build log' }
+          $lines = Get-Content -LiteralPath $log.FullName
+          $metrics = [ordered]@{
+            target_hit=($env:TARGET_HIT -eq 'true')
+            seed_hit=($env:SEED_HIT -eq 'true')
+            input_checks=@($lines -match 'generated inputs|Generated inputs changed')
+            timings=@($lines -match '^\[timing\]')
+            dirty=@($lines -match 'Dirty drm-|stale:|dirty for|fingerprint error' | Select-Object -First 30)
+            compile_steps=@($lines -match '\bCompiling\s')
+            nsis_hit=($env:NSIS_HIT -eq 'true')
+            nsis_downloads=@($lines -match 'Downloading .*nsis').Count
+            cargo_downloaded=@($lines -match '\bDownloaded\s').Count
+            cargo_compiling=@($lines -match '\bCompiling\s').Count
+            gui_seconds=(Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json).seconds
+            tools=$tools
+          }
+          if ($lines -match 'Verified [0-9]+ generated inputs against cached SHA256 manifest') {
+            'verified=true' >> $env:GITHUB_OUTPUT
+          }
+          $metrics | ConvertTo-Json -Depth 4 | Tee-Object -FilePath portable-dist/studio-cache.json
+          "NSIS hit=$($metrics.nsis_hit), downloads=$($metrics.nsis_downloads), Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
+      - name: Measure immediate repeat build through GUI
+        if: inputs.repeat == true
+        shell: pwsh
+        run: |
+          $first=Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json
+          $evidencePath=$env:DBM_CI_GUI_EVIDENCE
+          if (!$evidencePath -or !(Test-Path $evidencePath)) { throw 'First build GUI evidence missing' }
+          Copy-Item $evidencePath portable-dist/first-build-gui.json
+          Copy-Item portable-dist/native-window.png portable-dist/first-build.png
+          Remove-Item $evidencePath,portable-dist/native-window.png,portable-dist/native-window-evidence.json -Force
+          $timer=[Diagnostics.Stopwatch]::StartNew()
+          try { ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist }
+          finally {
+            $timer.Stop()
+            @{first_seconds=$first.seconds;repeat_seconds=$timer.Elapsed.TotalSeconds;parallelism=$first.parallelism;sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/repeat-benchmark.json
+          }
+      - name: Verify five sequential production acceptance gates
+        shell: pwsh
+        run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE
+      - name: Bind generated Tauri permissions to the accepted target
+        if: steps.studio-target.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json permissions
+      # Generating permissions on first build can invalidate the preceding
+      # test binary. Save the complete target once after the next real test run.
+      - name: Save tested target after verified reuse and five acceptance gates
+        if: steps.seed.outputs.cache-hit == 'true' && steps.metrics.outputs.verified == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ runner.temp }}/studio/.dbm-vk
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/permissions
+          key: ${{ steps.studio-target.outputs.cache-primary-key }}
+      - name: Capture layout preview (static browser render)
+        if: inputs.repeat == true
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $edge='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+          if (Test-Path $edge) {
+            $page=[Uri](Resolve-Path portable-next/ui/index.html).Path
+            & $edge --headless=new --disable-gpu --no-first-run --hide-scrollbars --window-size=1440,1000 "--screenshot=$((Resolve-Path portable-dist).Path)\workspace-preview.png" $page.AbsoluteUri
+            if (Test-Path portable-dist/workspace-preview.png) { Write-Host 'Static workspace screenshot captured' }
+          }
+      - name: Remove downloaded compiler from evidence package
+        if: always()
+        shell: pwsh
+        run: Remove-Item portable-dist/dependencies -Recurse -Force -ErrorAction SilentlyContinue
+      - name: Stage and verify direct app update channel
+        if: success()
+        shell: pwsh
+        run: |
+          $version=(Get-Content portable-next/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $sha='${{ github.event.pull_request.head.sha || github.sha }}'
+          ./tests/packaging/stage-update.ps1 -Destination portable-dist -BuilderOutput builder-output -ProfilesRoot profiles -Output update-channel -SourceSha $sha -Version $version
+          ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: studio-production-evidence
+          path: |
+            portable-dist/
+            !portable-dist/cache/**
+          if-no-files-found: error
+      - name: Publish accepted Portable ZIP
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: accepted-builder-portable
+          path: portable-dist/drmBuildManager-Portable-win-x64.zip
+          if-no-files-found: error
+      - name: Publish rolling direct EXE update without ZIP
+        if: success() && (inputs.publish_update == true || github.event.label.name == 'publish-app-update')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha='${{ github.event.pull_request.head.sha || github.sha }}'
+          $notes="Direct EXE update; no ZIP required. Source SHA: $sha"
+          $view = gh release view latest --repo $env:GITHUB_REPOSITORY 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            Write-Output 'Updating the existing latest channel'
+          } elseif ($view -match 'release not found|Not Found|HTTP 404') {
+            gh release create latest --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager latest' --notes $notes
+            if ($LASTEXITCODE) { throw 'Could not create latest release' }
+          } else {
+            throw "Could not inspect latest release: $view"
+          }
+          gh release upload latest --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload update payload' }
+          gh release upload latest --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload update manifest' }
+          gh release edit latest --repo $env:GITHUB_REPOSITORY --title 'drmBuildManager latest' --notes $notes
+          if ($LASTEXITCODE) { throw 'Could not update latest release notes' }

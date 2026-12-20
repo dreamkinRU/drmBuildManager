@@ -1,0 +1,210 @@
+name: Builder fast checks and regression
+on:
+  pull_request:
+    paths:
+      - 'portable-next/**'
+      - 'profiles/**'
+      - 'tests/native/**'
+      - 'tests/packaging/**'
+      - '.github/workflows/**'
+  push:
+    branches: [main]
+    paths:
+      - 'portable-next/**'
+      - 'profiles/**'
+      - 'tests/native/**'
+      - 'tests/packaging/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+    inputs:
+      regression:
+        description: Run full native regression suite
+        type: boolean
+        default: true
+concurrency:
+  group: builder-fast-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  fast:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      DBM_RUST: 1.100.1-x86_64-pc-windows-msvc
+      SCCACHE_GHA_ENABLED: 'true'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Select regression scope
+        id: scope
+        shell: pwsh
+        run: |
+          $required=$true
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $event=Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+            $before=$event.before
+            if (!$before) { $before=$event.pull_request.base.sha }
+            $head=$event.pull_request.head.sha
+            $changed=@(git diff --name-only $before $head)
+            if ($LASTEXITCODE) { throw 'Cannot determine changed paths' }
+            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|ui/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/(native|packaging)/|^\.github/workflows/' })
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $required=[bool](ConvertFrom-Json '${{ inputs.regression }}')
+          }
+          "regression=$($required.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Validate frontend syntax
+        run: node --check portable-next/ui/app.js
+      - name: Identify tracked Builder inputs
+        id: source
+        shell: pwsh
+        run: |
+          $tree = git rev-parse HEAD:portable-next
+          if ($LASTEXITCODE -or $tree -notmatch '^[a-f0-9]{40}$') { throw 'Missing Builder tree' }
+          "tree=$tree" >> $env:GITHUB_OUTPUT
+      - name: Restore exact release binary
+        id: binary
+        uses: actions/cache/restore@v5
+        with:
+          path: builder-output
+          key: dbm-exe-v1-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}
+      - name: Install pinned Rust for build or regression
+        if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:DBM_RUST --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup default $env:DBM_RUST
+          if ($LASTEXITCODE) { throw 'Rust selection failed' }
+          rustc -Vv
+      - uses: Swatinem/rust-cache@v2
+        if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
+        with:
+          workspaces: portable-next
+          shared-key: builder-release-v2
+          cache-all-crates: true
+          cache-workspace-crates: true
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
+      - name: Compile release Builder on miss
+        if: steps.binary.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          RUSTC_WRAPPER: sccache
+        run: |
+          cargo build --release --locked --manifest-path portable-next/Cargo.toml
+          if ($LASTEXITCODE) { throw 'Builder compilation failed' }
+          New-Item -ItemType Directory -Force builder-output | Out-Null
+          Copy-Item portable-next/target/release/drmbuildmanager.exe builder-output/
+          (Get-FileHash builder-output/drmbuildmanager.exe).Hash | Set-Content builder-output/sha256.txt
+      - name: Verify Builder before packaging
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
+          if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
+          "Builder cache hit=${{ steps.binary.outputs.cache-hit == 'true' }} tree=${{ steps.source.outputs.tree }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/cache/save@v5
+        if: steps.binary.outputs.cache-hit != 'true'
+        with:
+          path: builder-output
+          key: ${{ steps.binary.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: builder-release-exe-${{ steps.source.outputs.tree }}
+          path: builder-output/
+          if-no-files-found: error
+      - name: Test native build engine and process supervisor
+        if: steps.scope.outputs.regression == 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          DBM_DOCTOR_REPORT: ${{ runner.temp }}/doctor-report.json
+        run: cargo test --release --locked --manifest-path portable-next/Cargo.toml -- --nocapture
+      - name: Publish doctor report
+        if: steps.scope.outputs.regression == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: doctor-report
+          path: ${{ runner.temp }}/doctor-report.json
+          if-no-files-found: error
+      - name: Test deterministic acceptance contracts
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/acceptance-contract-tests.ps1
+      - name: Test NSIS acceptance harness contracts
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/packaging/harness-contract-tests.ps1
+      - name: Test portable release manifest contracts
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/packaging/release-manifest-contract-tests.ps1
+      - name: Test direct app update channel and helper contracts
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/packaging/update-channel-contract-tests.ps1
+      - name: Validate build profile contracts
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/packaging/profile-schema-contract-tests.ps1
+      - name: Report compiler cache statistics
+        if: always() && (steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true')
+        run: sccache --show-stats
+      - name: Build and execute Rust fixture
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force native-fixture | Out-Null
+          cargo init --bin --name dbm_fixture native-fixture
+          cargo build --release --manifest-path native-fixture/Cargo.toml 2>&1 | Tee-Object -FilePath native-fixture/build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture build failed' }
+          & native-fixture/target/release/dbm_fixture.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture launch failed' }
+      - name: Stage portable EXE, profiles, ZIP and release manifest
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: |
+          ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha '${{ github.event.pull_request.head.sha || github.sha }}' -BuilderTree '${{ steps.source.outputs.tree }}'
+          ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
+          Get-Content portable-dist/evidence.json
+      - name: Prepare source-pinned Git fixture and GUI profile
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/prepare-gui-fixture.ps1 -Evidence portable-dist
+      - name: Capture real GUI build, launch, event log and filled native window
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Prepare version manager mismatch, local origin and pinned target
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/prepare-version-fixture.ps1 -Evidence portable-dist
+      - name: Capture real version cards, confirmed Git update and GUI build
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: |
+          ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Prepare dirty checkout with staged, unstaged and untracked changes
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/prepare-version-fixture.ps1 -Evidence portable-dist -Dirty
+      - name: Capture separate worktree build and verify original files unchanged
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Capture layout preview (static browser render)
+        if: steps.scope.outputs.regression == 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $edge='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+          if (Test-Path $edge) {
+            $page=[Uri](Resolve-Path portable-next/ui/index.html).Path
+            & $edge --headless=new --disable-gpu --no-first-run --hide-scrollbars --window-size=1440,1000 "--screenshot=$((Resolve-Path portable-dist).Path)\workspace-preview.png" $page.AbsoluteUri
+            if (Test-Path portable-dist/workspace-preview.png) { Write-Host 'Static workspace screenshot captured' }
+          }
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.scope.outputs.regression == 'true'
+        with:
+          name: native-regression-evidence
+          path: portable-dist/
+          if-no-files-found: error
