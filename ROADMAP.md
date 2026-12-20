@@ -77,3 +77,7 @@ MVP пригоден к использованию только когда об�
 ## Релиз 0.1.1
 
 - Исправлена кнопка one-click «Обновить приложение» из v0.1.0: при сбое загрузки `update.json` через reqwest/native-tls ошибка теперь содержит полную цепочку причин, HTTP-статус и итоговый URL, а на Windows дополнительно выполняется fallback на системный `curl.exe` (https-only, TLS 1.2+, лимит размера, staging `.part`). PR #14, CI fast + Studio production acceptance зелёные.
+
+## Релиз 0.1.2
+
+- One-click «Обновить приложение» больше не мелькает окнами консоли: fallback `curl.exe` из v0.1.1 запускался без `CREATE_NO_WINDOW`; теперь скрыт (PR #17). CI fast + Studio production acceptance зелёные.
