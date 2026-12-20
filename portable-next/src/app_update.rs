@@ -45,7 +45,56 @@ fn asset_url(asset:&str)->Result<String,String>{
     }
     Ok(format!("{UPDATE_BASE}{asset}"))
 }
-fn http_error(error:reqwest::Error)->String{format!("{error:?}").chars().take(4000).collect()}
+fn http_error(error:&reqwest::Error)->String{
+    let mut message=format!("{error}");
+    let mut source=std::error::Error::source(error);
+    while let Some(cause)=source{
+        message.push_str(&format!("; причина: {cause}"));
+        source=cause.source();
+    }
+    if let Some(status)=error.status(){message.push_str(&format!("; HTTP {status}"))}
+    if let Some(url)=error.url(){message.push_str(&format!("; URL {url}"))}
+    message.chars().take(4000).collect()
+}
+#[cfg(windows)]
+fn download_with_curl(url:&str,partial:&Path,max_bytes:u64)->Result<(),String>{
+    let output=Command::new("curl.exe")
+        .args(["-fsSL","--proto","=https","--tlsv1.2","--connect-timeout","20","--max-time","120","--retry","2","--max-filesize"])
+        .arg((max_bytes.saturating_add(1)).to_string())
+        .arg("-o").arg(partial).arg(url)
+        .output()
+        .map_err(|e|format!("Запуск curl.exe: {e}"))?;
+    if !output.status.success(){
+        return Err(format!("curl.exe завершился с кодом {}: {}",output.status,get_output_tail(&output)))
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn get_output_tail(output:&std::process::Output)->String{
+    let stderr=String::from_utf8_lossy(&output.stderr);
+    let stdout=String::from_utf8_lossy(&output.stdout);
+    format!("{}{}",stderr.trim(),stdout.trim()).chars().rev().take(2000).collect::<String>().chars().rev().collect()
+}
+fn download_with_reqwest(url:&str,partial:&Path,max_bytes:u64)->Result<(),String>{
+    let client=reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::custom(|attempt|{
+            if attempt.url().scheme()!="https"{attempt.error("Отклонён не-HTTPS redirect")}else if attempt.previous().len()>=5{attempt.error("Слишком много redirects")}else{attempt.follow()}
+        }))
+        .user_agent(concat!("drmBuildManager/",env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e|format!("Загрузка {url}: {}",http_error(&e)))?;
+    let response=client.get(url).send().map_err(|e|format!("Загрузка {url}: {}",http_error(&e)))?;
+    let status=response.status();
+    if !status.is_success(){return Err(format!("Загрузка {url}: HTTP {status} ({})",response.url()))}
+    if response.content_length().is_some_and(|length|length>max_bytes){return Err(format!("Загрузка {url}: файл превышает лимит {max_bytes} байт"))}
+    let mut file=std::fs::File::create(partial).map_err(|e|format!("Создание {}: {e}",partial.display()))?;
+    let mut limited=response.take(max_bytes.saturating_add(1));
+    let written=std::io::copy(&mut limited,&mut file).map_err(|e|format!("Запись {}: {e}",partial.display()))?;
+    if written>max_bytes{return Err(format!("Загрузка {url}: файл превышает лимит {max_bytes} байт"))}
+    Ok(())
+}
 fn download(url:&str,destination:&Path,max_bytes:u64)->Result<(),String>{
     if !url.starts_with(UPDATE_BASE){return Err("Отклонён адрес вне канала обновления".into())}
     let parent=destination.parent().ok_or("Не найден каталог загрузки")?;
@@ -53,26 +102,18 @@ fn download(url:&str,destination:&Path,max_bytes:u64)->Result<(),String>{
     let mut partial=destination.as_os_str().to_os_string();
     partial.push(".part");
     let partial=PathBuf::from(partial);
-    let result=(||{
-        let client=reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .connect_timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::custom(|attempt|{
-                if attempt.url().scheme()!="https"{attempt.error("Отклонён не-HTTPS redirect")}else if attempt.previous().len()>=5{attempt.error("Слишком много redirects")}else{attempt.follow()}
-            }))
-            .user_agent(concat!("drmBuildManager/",env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e|format!("Загрузка {url}: {}",http_error(e)))?;
-        let response=client.get(url).send().map_err(|e|format!("Загрузка {url}: {}",http_error(e)))?;
-        let status=response.status();
-        if !status.is_success(){return Err(format!("Загрузка {url}: HTTP {status} ({})",response.url()))}
-        if response.content_length().is_some_and(|length|length>max_bytes){return Err(format!("Загрузка {url}: файл превышает лимит {max_bytes} байт"))}
-        let mut file=std::fs::File::create(&partial).map_err(|e|format!("Создание {}: {e}",partial.display()))?;
-        let mut limited=response.take(max_bytes.saturating_add(1));
-        let written=std::io::copy(&mut limited,&mut file).map_err(|e|format!("Запись {}: {e}",partial.display()))?;
-        if written>max_bytes{return Err(format!("Загрузка {url}: файл превышает лимит {max_bytes} байт"))}
-        Ok(())
-    })();
+    let result=download_with_reqwest(url,&partial,max_bytes);
+    #[cfg(windows)]
+    let result=match result{
+        Ok(())=>Ok(()),
+        Err(reqwest_error)=>{
+            let _=std::fs::remove_file(&partial);
+            match download_with_curl(url,&partial,max_bytes){
+                Ok(())=>Ok(()),
+                Err(curl_error)=>Err(format!("{reqwest_error}; fallback curl.exe: {curl_error}")),
+            }
+        }
+    };
     if let Err(error)=result{
         let _=std::fs::remove_file(&partial);
         return Err(error)
