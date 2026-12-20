@@ -46,6 +46,17 @@ fn asset_url(asset:&str)->Result<String,String>{
     }
     Ok(format!("{UPDATE_BASE}{asset}"))
 }
+fn process_detail(output:&std::process::Output)->String{
+    let stdout=crate::decode_output(&output.stdout);
+    let stderr=crate::decode_output(&output.stderr);
+    let detail=match (stdout.is_empty(),stderr.is_empty()){
+        (true,true)=>format!("PowerShell exit code {}",output.status),
+        (false,true)=>stdout,
+        (true,false)=>stderr,
+        (false,false)=>format!("{stdout}\n{stderr}"),
+    };
+    detail.chars().take(4000).collect()
+}
 fn download(url:&str,destination:&Path)->Result<(),String>{
     if !url.starts_with(UPDATE_BASE){return Err("Отклонён адрес вне канала обновления".into())}
     let parent=destination.parent().ok_or("Не найден каталог загрузки")?;
@@ -53,7 +64,7 @@ fn download(url:&str,destination:&Path)->Result<(),String>{
     let output=powershell(DOWNLOAD_SCRIPT).env("DBM_UPDATE_URL",url).env("DBM_UPDATE_PATH",destination).output()
         .map_err(|e|format!("Запуск загрузки: {e}"))?;
     if !output.status.success(){
-        return Err(format!("Загрузка {url}: {}",String::from_utf8_lossy(&output.stderr).trim()))
+        return Err(format!("Загрузка {url}: {}",process_detail(&output)))
     }
     Ok(())
 }
@@ -244,6 +255,17 @@ mod tests{
             manifest.pointer_mut(pointer).map(|slot|*slot=value);
             assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap()).is_err(),"accepted {pointer}");
         }
+    }
+    #[test]
+    #[cfg(windows)]
+    fn downloads_update_manifest_through_windows_powershell(){
+        let path=std::env::temp_dir().join(format!("dbm-update-network-{}-{}.json",std::process::id(),nonce()));
+        let result=download(&asset_url("update.json").unwrap(),&path);
+        if let Err(error)=&result{panic!("{error}")}
+        let bytes=std::fs::read(&path).unwrap();
+        let manifest=parse_manifest(&bytes).unwrap();
+        assert_eq!(manifest.files.len(),3);
+        let _=std::fs::remove_file(path);
     }
     #[test]
     fn update_url_is_fixed_and_asset_names_are_confined(){

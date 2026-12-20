@@ -77,16 +77,6 @@ try {
         Assert-Contract ($errors.Count -eq 0) "PowerShell syntax failed: $script"
     }
 
-    $downloadPath = Join-Path $temp 'downloaded-update.json'
-    $env:DBM_UPDATE_URL = 'https://github.com/dreamkinRU/drmBuildManager/releases/download/latest/update.json'
-    $env:DBM_UPDATE_PATH = $downloadPath
-    & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $downloader -Raw)
-    Assert-Contract ($LASTEXITCODE -eq 0) 'Windows PowerShell could not download update.json'
-    $downloaded = Get-Content -LiteralPath $downloadPath -Raw | ConvertFrom-Json
-    Assert-Contract ($downloaded.schemaVersion -eq 1 -and $downloaded.files.Count -eq 3) 'Downloaded update manifest is invalid'
-    Remove-Item Env:DBM_UPDATE_URL -ErrorAction SilentlyContinue
-    Remove-Item Env:DBM_UPDATE_PATH -ErrorAction SilentlyContinue
-
     $successRoot = Join-Path $temp 'helper-success'
     $successStage = Join-Path $temp 'helper-success-stage'
     New-HelperPayload $successRoot $successStage 'success'
