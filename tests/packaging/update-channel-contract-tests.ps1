@@ -5,7 +5,6 @@ $stagePortable = Join-Path $PSScriptRoot 'stage-portable.ps1'
 $stageUpdate = Join-Path $PSScriptRoot 'stage-update.ps1'
 $verifyUpdate = Join-Path $PSScriptRoot 'verify-update-manifest.ps1'
 $helper = Join-Path $PSScriptRoot '../../portable-next/src/app_update_helper.ps1'
-$downloader = Join-Path $PSScriptRoot '../../portable-next/src/app_update_download.ps1'
 $sourceSha = ('a' * 40) -join ''
 $files = 'drmbuildmanager.exe;profiles/drmbuildmanager/profile.json;profiles/drmllmstudio/profile.json'
 
@@ -28,8 +27,6 @@ function Clear-HelperEnvironment {
     Remove-Item Env:DBM_UPDATE_STAGE -ErrorAction SilentlyContinue
     Remove-Item Env:DBM_UPDATE_PID -ErrorAction SilentlyContinue
     Remove-Item Env:DBM_UPDATE_FILES -ErrorAction SilentlyContinue
-    Remove-Item Env:DBM_UPDATE_URL -ErrorAction SilentlyContinue
-    Remove-Item Env:DBM_UPDATE_PATH -ErrorAction SilentlyContinue
 }
 function New-HelperPayload([string]$Root, [string]$Stage, [string]$Marker) {
     New-Item -ItemType Directory -Force -Path $Root, (Join-Path $Root 'profiles/drmbuildmanager'), (Join-Path $Root 'profiles/drmllmstudio'), (Join-Path $Stage 'new/profiles/drmbuildmanager'), (Join-Path $Stage 'new/profiles/drmllmstudio') | Out-Null
@@ -70,7 +67,7 @@ try {
     [IO.File]::WriteAllBytes($channelExe, $original)
     & $verifyUpdate -Destination $channel
 
-    foreach ($script in @($helper, $downloader)) {
+    foreach ($script in @($helper)) {
         $tokens = $null
         $errors = $null
         [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors) | Out-Null

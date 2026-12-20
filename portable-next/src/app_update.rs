@@ -1,10 +1,9 @@
 use crate::{external_path,file_sha256,AppState};
 use serde::{Deserialize,Serialize};
-use std::{path::{Path,PathBuf},process::{Command,Stdio},time::{SystemTime,UNIX_EPOCH}};
+use std::{io::Read,path::{Path,PathBuf},process::{Command,Stdio},time::{Duration,SystemTime,UNIX_EPOCH}};
 use tauri::{AppHandle,State};
 
 const UPDATE_BASE:&str="https://github.com/dreamkinRU/drmBuildManager/releases/download/latest/";
-const DOWNLOAD_SCRIPT:&str=include_str!("app_update_download.ps1");
 const INSTALL_SCRIPT:&str=include_str!("app_update_helper.ps1");
 const UPDATE_FILES:[(&str,&str,u64);3]=[
     ("drmbuildmanager.exe","drmbuildmanager.exe",20_000_000),
@@ -46,26 +45,39 @@ fn asset_url(asset:&str)->Result<String,String>{
     }
     Ok(format!("{UPDATE_BASE}{asset}"))
 }
-fn process_detail(output:&std::process::Output)->String{
-    let stdout=crate::decode_output(&output.stdout);
-    let stderr=crate::decode_output(&output.stderr);
-    let detail=match (stdout.is_empty(),stderr.is_empty()){
-        (true,true)=>format!("PowerShell exit code {}",output.status),
-        (false,true)=>stdout,
-        (true,false)=>stderr,
-        (false,false)=>format!("{stdout}\n{stderr}"),
-    };
-    detail.chars().take(4000).collect()
-}
-fn download(url:&str,destination:&Path)->Result<(),String>{
+fn http_error(error:reqwest::Error)->String{format!("{error:?}").chars().take(4000).collect()}
+fn download(url:&str,destination:&Path,max_bytes:u64)->Result<(),String>{
     if !url.starts_with(UPDATE_BASE){return Err("Отклонён адрес вне канала обновления".into())}
     let parent=destination.parent().ok_or("Не найден каталог загрузки")?;
     std::fs::create_dir_all(parent).map_err(|e|format!("Создание каталога загрузки: {e}"))?;
-    let output=powershell(DOWNLOAD_SCRIPT).env("DBM_UPDATE_URL",url).env("DBM_UPDATE_PATH",destination).output()
-        .map_err(|e|format!("Запуск загрузки: {e}"))?;
-    if !output.status.success(){
-        return Err(format!("Загрузка {url}: {}",process_detail(&output)))
+    let mut partial=destination.as_os_str().to_os_string();
+    partial.push(".part");
+    let partial=PathBuf::from(partial);
+    let result=(||{
+        let client=reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::custom(|attempt|{
+                if attempt.url().scheme()!="https"{attempt.error("Отклонён не-HTTPS redirect")}else if attempt.previous().len()>=5{attempt.error("Слишком много redirects")}else{attempt.follow()}
+            }))
+            .user_agent(concat!("drmBuildManager/",env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e|format!("Загрузка {url}: {}",http_error(e)))?;
+        let response=client.get(url).send().map_err(|e|format!("Загрузка {url}: {}",http_error(e)))?;
+        let status=response.status();
+        if !status.is_success(){return Err(format!("Загрузка {url}: HTTP {status} ({})",response.url()))}
+        if response.content_length().is_some_and(|length|length>max_bytes){return Err(format!("Загрузка {url}: файл превышает лимит {max_bytes} байт"))}
+        let mut file=std::fs::File::create(&partial).map_err(|e|format!("Создание {}: {e}",partial.display()))?;
+        let mut limited=response.take(max_bytes.saturating_add(1));
+        let written=std::io::copy(&mut limited,&mut file).map_err(|e|format!("Запись {}: {e}",partial.display()))?;
+        if written>max_bytes{return Err(format!("Загрузка {url}: файл превышает лимит {max_bytes} байт"))}
+        Ok(())
+    })();
+    if let Err(error)=result{
+        let _=std::fs::remove_file(&partial);
+        return Err(error)
     }
+    std::fs::rename(&partial,destination).map_err(|e|format!("Финализация {}: {e}",destination.display()))?;
     Ok(())
 }
 fn valid_sha(value:&str)->bool{value.len()==64&&value.bytes().all(|b|b.is_ascii_hexdigit())}
@@ -93,7 +105,7 @@ fn parse_manifest(bytes:&[u8])->Result<UpdateManifest,String>{
 fn fetch_manifest()->Result<UpdateManifest,String>{
     let path=std::env::temp_dir().join(format!("dbm-update-{}-{}.json",std::process::id(),nonce()));
     let result=(||{
-        download(&asset_url("update.json")?,&path)?;
+        download(&asset_url("update.json")?,&path,65_536)?;
         let bytes=std::fs::read(&path).map_err(|e|format!("Чтение manifest обновления: {e}"))?;
         parse_manifest(&bytes)
     })();
@@ -124,7 +136,7 @@ fn stage_update(root:&Path,manifest:&UpdateManifest)->Result<PathBuf,String>{
         for (asset,relative,_) in UPDATE_FILES {
             let expected=entry(manifest,asset);
             let destination=stage.join("new").join(relative);
-            download(&asset_url(asset)?,&destination)?;
+            download(&asset_url(asset)?,&destination,expected.bytes)?;
             let metadata=std::fs::metadata(&destination).map_err(|e|format!("Проверка загруженного {asset}: {e}"))?;
             if metadata.len()!=expected.bytes{return Err(format!("Размер загруженного {asset} не совпал с manifest"))}
             let actual=file_sha256(&destination)?;
@@ -260,7 +272,7 @@ mod tests{
     #[cfg(windows)]
     fn downloads_update_manifest_through_windows_powershell(){
         let path=std::env::temp_dir().join(format!("dbm-update-network-{}-{}.json",std::process::id(),nonce()));
-        let result=download(&asset_url("update.json").unwrap(),&path);
+        let result=download(&asset_url("update.json").unwrap(),&path,65_536);
         if let Err(error)=&result{panic!("{error}")}
         let bytes=std::fs::read(&path).unwrap();
         let manifest=parse_manifest(&bytes).unwrap();
@@ -272,6 +284,6 @@ mod tests{
         assert_eq!(asset_url("update.json").unwrap(),format!("{UPDATE_BASE}update.json"));
         assert!(asset_url("../update.json").is_err());
         assert!(asset_url("https://example.invalid/update.json").is_err());
-        assert!(download("https://example.invalid/update.json",Path::new("unused")).is_err());
+        assert!(download("https://example.invalid/update.json",Path::new("unused"),1024).is_err());
     }
 }
