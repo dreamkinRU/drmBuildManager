@@ -11,18 +11,20 @@ drmLLMstudio, проверенную ревизию, собрать только
 ## Текущее состояние (21.12.2026)
 
 - Main baseline `0b6df2de314ad66a260708edb99073e7dc3b89bd`; работа ведётся в
-  Draft PR #26, исходный head `a689a44b117373cc271b4e293d96c7f8808a86f8`.
+  Draft PR #26; проверенный CI head `034056d26eee9c167c9b74db3001c92dc55fd7ec`.
 - Stable `latest` остаётся v0.1.2: его фактический опубликованный self-профиль
   содержит прежнюю candidate-ветку. PR #23 исправил self-профиль в main, но
   не доставил его в rolling release. Не считать это закрытым пользовательским gate.
 - Новый кандидат v0.1.3: self target — `refs/remotes/origin/main`, Studio target
   — `690bdbb2c48558bf943064526e6171320ddb1fcd` (main Studio на момент сверки).
   Команды сверены с Portable workflow Studio; этот pin становится кандидатом,
-  не подтверждённой production-ревизией до прохождения нового CI.
+  подтверждённым Windows CI-кандидатом, но не физической Windows 10 приёмкой.
 - Старый Studio pin `35eaf44441634af0877b64b81b8250d063b704e5` и его
   exact-target cache не удаляются. Новый профиль закономерно создаёт новый ключ.
-- Fast #50781779736 и Production #50782324640 успешно проверили исходный head PR #26, включая оба
-  негативных WebView2-сценария. Это не результат для нового пакета.
+- Fast #50798663996 PASS (38 Rust tests, оба негативных WebView2 GUI-сценария, build manifest и защиты от stale EXE); Production #50798664006 PASS (G1–G5, реальная Studio сборка через GUI, self-check, CPU GGUF smoke с warm model reuse). Оба запуска относятся к одному head 034056d2.
+- Production log: 13 шагов профиля за 1050688 мс (cold Studio compile). Repeat build benchmark в этом запуске SKIPPED, ускорение warm не доказано.
+- Preview update artifact builder-preview-update-034056d26eee9c167c9b74db3001c92dc55fd7ec получен; prerelease preview НЕ опубликован. Stable latest неизменен.
+- Физическая Windows 10, GPU Vulkan RX 7800 XT, фактическое обновление между Preview сборками, SmartScreen и recovery после отключения питания остаются OPEN.
 
 ## Очередь приёмки
 
