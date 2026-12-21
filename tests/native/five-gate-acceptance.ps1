@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory=$true)][string]$Evidence,
-  [Parameter(Mandatory=$true)][string]$Workspace
+  [Parameter(Mandatory=$true)][string]$Workspace,
+  [switch]$VerifyPortableRuntime
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -36,12 +37,15 @@ try {
     if(-not (($gui.events -join [Environment]::NewLine).Contains('Результат:'))){throw 'Native build output event missing'}
   }
   Gate 'G4 Portable desktop and worker' {
-    foreach($path in @('apps/desktop/src-tauri/target/release/drmLLMstudio.exe','apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe')){
+    foreach($path in @('apps/desktop/src-tauri/target/release/drmLLMstudio.exe','apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe','apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe')){
       $file=Join-Path $Workspace $path
       if(!(Test-Path $file) -or (Get-Item $file).Length -lt 100000){throw "Missing or too small: $path"}
     }
   }
   Gate 'G5 Native launch and builder integrity' {
+    $sidecar=Join-Path $Workspace 'apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe'
+    $runtime=Join-Path $Workspace 'apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe'
+    if((Get-FileHash $sidecar).Hash -ne (Get-FileHash $runtime).Hash){throw 'Runtime worker differs from the built sidecar'}
     if(-not (($gui.events -join [Environment]::NewLine).Contains('Запущен '))){throw 'No native Studio launch event'}
     $builder=Join-Path $root 'drmbuildmanager.exe'
     if(!(Test-Path $builder -PathType Leaf)){throw 'Builder executable missing'}
@@ -57,7 +61,7 @@ try {
   New-Item -ItemType Directory -Force $delivery | Out-Null
   $sources=@(
     (Join-Path $Workspace 'apps/desktop/src-tauri/target/release/drmLLMstudio.exe'),
-    (Join-Path $Workspace 'apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe')
+    (Join-Path $Workspace 'apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe')
   )
   if($sources.Count -ne 2){throw 'Expected desktop and worker for portable delivery'}
   $manifest=@(foreach($source in $sources){
@@ -69,6 +73,29 @@ try {
     @{name=$name;bytes=(Get-Item -LiteralPath $destination).Length;sha256=$hash}
   })
   @{sourceSha=$pinned;builderSha256=$results['builderSha256'];files=$manifest;product_acceptance='PARTIAL'} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $delivery 'manifest.json') -Encoding UTF8
+  if($VerifyPortableRuntime){
+    $exe=Join-Path $delivery 'drmLLMstudio.exe'
+    $self=Start-Process -FilePath $exe -ArgumentList '--self-check' -WorkingDirectory $delivery -PassThru
+    if(!$self.WaitForExit(60000)){Stop-Process -Id $self.Id -Force;throw 'Studio self-check timed out'}
+    if($self.ExitCode -ne 0){throw "Studio self-check failed: $($self.ExitCode)"}
+    $model=Join-Path $root 'reference-acceptance.gguf'
+    $url='https://huggingface.co/ggml-org/tiny-llamas/resolve/def3e2dd70df35ecbf6403ea347de4c5977220c1/stories260K.gguf'
+    Invoke-WebRequest -Uri $url -OutFile $model -TimeoutSec 60
+    if((Get-Item $model).Length -ne 1185376 -or (Get-FileHash $model).Hash -ne '047bf46455a544931cff6fef14d7910154c56afbc23ab1c5e56a72e69912c04b'){throw 'Reference GGUF SHA256 mismatch'}
+    $runtimeReport=Join-Path $root 'studio-product-acceptance.txt'
+    $env:DRM_LOCAL_ACCEPT_REPORT=Join-Path $root 'studio-worker-acceptance.txt'
+    try {
+      $args=@('--product-acceptance', ('"'+$model+'"'), ('"'+$runtimeReport+'"'))
+      $run=Start-Process -FilePath $exe -ArgumentList $args -WorkingDirectory $delivery -PassThru
+      if(!$run.WaitForExit(180000)){Stop-Process -Id $run.Id -Force;throw 'Studio Portable runtime acceptance timed out'}
+      if($run.ExitCode -ne 0){throw "Studio Portable runtime acceptance failed: $($run.ExitCode)"}
+      if(!(Test-Path $runtimeReport)){throw 'Missing Studio product acceptance report'}
+      $content=Get-Content $runtimeReport -Raw
+      if(!$content.StartsWith('PASS installed_cpu_gguf=1') -or !$content.Contains('warm_model_reuse=1')){throw 'Studio Portable runtime CPU evidence missing'}
+      $results['studioPortableCpu']='PASS'
+      Write-Host $content
+    } finally {Remove-Item Env:DRM_LOCAL_ACCEPT_REPORT -ErrorAction SilentlyContinue;Remove-Item $model -Force -ErrorAction SilentlyContinue}
+  }else{$results['studioPortableCpu']='NOT RUN'}
   $results['delivery']=$manifest
   $results['gate_result']='PASS'
 } catch {

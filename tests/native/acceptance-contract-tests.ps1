@@ -64,6 +64,7 @@ try {
   New-Item -ItemType Directory -Force -Path $release,$worker | Out-Null
   New-FixtureFile (Join-Path $release 'drmLLMstudio.exe') 100001
   New-FixtureFile (Join-Path $worker 'drm-stdio-local-worker-x86_64-pc-windows-msvc.exe') 100001
+  Copy-Item (Join-Path $worker 'drm-stdio-local-worker-x86_64-pc-windows-msvc.exe') (Join-Path $release 'drm-stdio-local-worker.exe')
 
   & $acceptance -Evidence $evidence -Workspace $workspace
   $report=Read-AcceptanceReport
@@ -73,6 +74,15 @@ try {
   Test-Contract ($report.PSObject.Properties.Name -notcontains 'remoteStudioSha') 'External HEAD data is still recorded'
   $manifest=Get-Content (Join-Path $evidence 'studio-delivery/manifest.json') -Raw | ConvertFrom-Json
   Test-Contract ($manifest.builderSha256 -eq $builderHash) 'Delivery manifest is not bound to the builder hash'
+  Test-Contract (Test-Path (Join-Path $evidence 'studio-delivery/drm-stdio-local-worker.exe')) 'Portable runtime worker is not staged under the correct filename'
+  New-FixtureFile (Join-Path $release 'drm-stdio-local-worker.exe') 100002
+  $rejected=$false
+  try { & $acceptance -Evidence $evidence -Workspace $workspace } catch { $rejected=$true }
+  Test-Contract $rejected 'Mismatched runtime worker accepted'
+  $report=Read-AcceptanceReport
+  Test-Contract ($report.failure -like '*Runtime worker differs*') 'Runtime worker rejection did not occur at G5'
+  Copy-Item (Join-Path $worker 'drm-stdio-local-worker-x86_64-pc-windows-msvc.exe') (Join-Path $release 'drm-stdio-local-worker.exe') -Force
+
 
   New-FixtureFile $builder 5
   $rejected=$false
@@ -92,5 +102,5 @@ try {
 } finally {
   Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
-Write-Output 'Deterministic acceptance contracts: PASS (valid evidence, builder hash rejection, launch rejection, no external HEAD)'
+Write-Output 'Deterministic acceptance contracts: PASS (valid evidence, builder and worker hash rejection, launch rejection, no external HEAD)'
 exit 0

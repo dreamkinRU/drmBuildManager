@@ -21,7 +21,7 @@ drmLLMstudio, проверенную ревизию, собрать только
   не подтверждённой production-ревизией до прохождения нового CI.
 - Старый Studio pin `35eaf44441634af0877b64b81b8250d063b704e5` и его
   exact-target cache не удаляются. Новый профиль закономерно создаёт новый ключ.
-- Fast #50781779736 успешно проверил исходный head PR #26, включая оба
+- Fast #50781779736 и Production #50782324640 успешно проверили исходный head PR #26, включая оба
   негативных WebView2-сценария. Это не результат для нового пакета.
 
 ## Очередь приёмки
@@ -32,7 +32,7 @@ drmLLMstudio, проверенную ревизию, собрать только
 | +2 Reliable Engine | исходный SHA и профиль, сохранение старых результатов, хеши всех outputs, манифест до launch, блокировка устаревшего EXE и dirty build | Windows regressions |
 | +3 Local Build Graph | Frontend → Worker → Desktop; Fast проверяет receipts, Production повторяет команды и тесты; NSIS исключён | cold/warm и инвалидация |
 | +4 Toolchain Manager | pinned Rust/Node, compact LLVM/CMake/Ninja, проверка Vulkan и MSVC, фактические версии и диагностика | preflight + чистая Windows 10 |
-| +5 Product Acceptance | self-build, актуальный Studio Portable + worker, update между Preview, запуск, сохранность пользовательских данных | CI + владелец |
+| +5 Product Acceptance | self-build, актуальный Studio Portable + worker рядом с EXE, CPU GGUF на закреплённой тестовой модели, update между Preview, запуск, сохранность пользовательских данных | CI + владелец |
 
 ## Сборка
 

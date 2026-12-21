@@ -16,13 +16,13 @@ function Assert-Rejected([scriptblock]$Operation, [string]$Message) {
     try { & $Operation } catch { $rejected = $true }
     Assert-Contract $rejected $Message
 }
-function Set-HelperEnvironment([string]$Root, [string]$Stage) {
+function Set-HelperEnvironment([string]$Root, [string]$Stage, [string]$Selected=$files) {
     $env:DBM_UPDATE_ROOT = $Root
     $env:DBM_UPDATE_STAGE = $Stage
     $env:DBM_UPDATE_PID = '999999'
-    $env:DBM_UPDATE_FILES = $files
+    $env:DBM_UPDATE_FILES = $Selected
     $hashes=@{}
-    foreach($relative in ($files -split ';')){$hashes[$relative]=(Get-FileHash -LiteralPath (Join-Path $Stage ("new/"+$relative))).Hash}
+    foreach($relative in ($Selected -split ';')){$hashes[$relative]=(Get-FileHash -LiteralPath (Join-Path $Stage ("new/"+$relative))).Hash}
     $env:DBM_UPDATE_HASHES=$hashes|ConvertTo-Json -Compress
 }
 function Clear-HelperEnvironment {
@@ -95,6 +95,31 @@ try {
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $successRoot 'settings.json') -Raw) -eq 'keep-success') 'Settings were changed by helper'
     Assert-Contract (!(Test-Path -LiteralPath $successStage)) 'Successful helper did not clean staging'
 
+    $partialRoot = Join-Path $temp 'helper-partial'
+    $partialStage = Join-Path $temp 'helper-partial-stage'
+    New-HelperPayload $partialRoot $partialStage 'partial'
+    Copy-Item (Join-Path $successRoot 'drmbuildmanager.exe') (Join-Path $partialRoot 'drmbuildmanager.exe') -Force
+    Remove-Item (Join-Path $partialStage 'new/drmbuildmanager.exe'),(Join-Path $partialStage 'new/profiles/drmbuildmanager/profile.json') -Force
+    Set-HelperEnvironment $partialRoot $partialStage 'profiles/drmllmstudio/profile.json'
+    & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw)
+    Assert-Contract ($LASTEXITCODE -eq 0) 'Profile-only update failed'
+    Assert-Contract ((Get-FileHash (Join-Path $partialRoot 'drmbuildmanager.exe')).Hash -eq $expectedHash) 'Unchanged EXE changed'
+    Assert-Contract ((Get-Content (Join-Path $partialRoot 'profiles/drmbuildmanager/profile.json') -Raw) -eq 'old-self-partial') 'Unchanged self profile changed'
+    Assert-Contract ((Get-Content (Join-Path $partialRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'new-studio-partial') 'Changed Studio profile not replaced'
+
+    $noAckRoot = Join-Path $temp 'helper-no-ack'
+    $noAckStage = Join-Path $temp 'helper-no-ack-stage'
+    New-HelperPayload $noAckRoot $noAckStage 'no-ack'
+    $noAckSource=Join-Path $temp 'no-ack.rs'
+    [IO.File]::WriteAllText($noAckSource,'fn main() {}')
+    & rustc $noAckSource -o (Join-Path $noAckStage 'new/drmbuildmanager.exe')
+    Assert-Contract ($LASTEXITCODE -eq 0) 'Could not compile no-ack fixture'
+    Set-HelperEnvironment $noAckRoot $noAckStage
+    & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw) 2>$null
+    Assert-Contract ($LASTEXITCODE -ne 0) 'Valid executable without WebView acknowledgement was accepted'
+    Assert-Contract ((Get-Content (Join-Path $noAckRoot 'drmbuildmanager.exe') -Raw) -eq 'old-no-ack') 'No-ack EXE rollback failed'
+    Assert-Contract ((Get-Content (Join-Path $noAckRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'old-studio-no-ack') 'No-ack profile rollback failed'
+
     $rollbackRoot = Join-Path $temp 'helper-rollback'
     $rollbackStage = Join-Path $temp 'helper-rollback-stage'
     New-HelperPayload $rollbackRoot $rollbackStage 'rollback'
@@ -105,7 +130,7 @@ try {
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $rollbackRoot 'profiles/drmbuildmanager/profile.json') -Raw) -eq 'old-self-rollback') 'Self profile rollback failed'
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $rollbackRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'old-studio-rollback') 'Studio profile rollback failed'
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $rollbackRoot 'settings.json') -Raw) -eq 'keep-rollback') 'Settings changed during rollback'
-    Write-Output 'Direct update channel and helper contracts: PASS (manifest, tamper rejection, replacement, rollback, settings preservation)'
+    Write-Output 'Direct update channel and helper contracts: PASS (manifest, tamper rejection, replacement, changed files only, no-ack rollback, invalid EXE rollback, settings preservation)'
     exit 0
 } finally {
     Clear-HelperEnvironment

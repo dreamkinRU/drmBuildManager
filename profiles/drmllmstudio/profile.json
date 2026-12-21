@@ -172,6 +172,16 @@
       "source": "drmLLMstudio 690bdbb2 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "desktop"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
+      "to": "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio 690bdbb2 apps/desktop/src-tauri/src/local_inference.rs:worker_binary; .github/workflows/desktop-candidate.yml",
+      "execution": "NOT RUN",
+      "component": "desktop"
     }
   ],
   "outputs": [
@@ -184,6 +194,12 @@
     {
       "kind": "worker",
       "path": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
+      "verification": "VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "worker",
+      "path": "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe",
       "verification": "VERIFIED",
       "execution": "NOT RUN"
     }

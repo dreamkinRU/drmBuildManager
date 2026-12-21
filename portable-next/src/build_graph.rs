@@ -17,7 +17,7 @@ fn paths(name: &str) -> &'static [&'static str] {
     match name {
         "frontend" => &["apps/desktop/dist", "apps/desktop/src-tauri/icons/icon.ico"],
         "worker" => &[".dbm-vk/release/drm-stdio-local-worker.exe", "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"],
-        "desktop" => &["apps/desktop/src-tauri/target/release/drmLLMstudio.exe"],
+        "desktop" => &["apps/desktop/src-tauri/target/release/drmLLMstudio.exe", "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe"],
         _ => &[],
     }
 }
@@ -44,7 +44,11 @@ fn input_tree(name: &str, tree: &str) -> String {
 }
 
 fn key(name: &str, tree: &str, steps: &[BuildStep], environment: &str, deps: &[String]) -> Result<String, String> {
-    let steps: Vec<_> = steps.iter().filter(|s| s.component == name).collect();
+    let steps: Vec<_> = steps.iter().filter(|s| s.component == name).map(|s| {
+        let env: BTreeMap<_,_> = s.env.iter().collect();
+        serde_json::json!({"operation":s.operation,"cwd":s.cwd,"executable":s.executable,"args":s.args,
+            "env":env,"to":s.to,"from":s.from,"productionOnly":s.production_only})
+    }).collect();
     let data = serde_json::to_vec(&serde_json::json!({
         "schema": 1, "engine": env!("CARGO_PKG_VERSION"), "component": name, "inputs": input_tree(name, tree),
         "steps": steps, "tools": environment, "dependencies": deps

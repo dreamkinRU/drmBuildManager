@@ -18,3 +18,5 @@
 NSIS снят решением владельца. Старый harness сохранён исторически, не gate
 Portable. Preview artifact — не stable approval. Не удалять старые caches,
 не merge, не повышать статус acceptance без доказательства.
+
+Production additionally verifies the runtime worker sibling by SHA-256, runs Studio self-check and the upstream pinned CPU GGUF smoke (including resident warm reuse). Physical Vulkan / RX 7800 XT still requires the owner.

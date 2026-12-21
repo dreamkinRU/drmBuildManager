@@ -65,7 +65,7 @@ jobs:
                 core.info('Reusing ' + name + ' from ' + run.html_url)
                 return
               }
-              if (!runs.some(r => r.status !== 'completed') || attempt === 60) break
+              if ((runs.length && !runs.some(r => r.status !== 'completed')) || attempt === 60) break
               await new Promise(resolve => setTimeout(resolve, 20000))
             }
             throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
@@ -209,7 +209,7 @@ jobs:
           }
       - name: Verify five sequential production acceptance gates
         shell: pwsh
-        run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE
+        run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE -VerifyPortableRuntime
       - name: Bind generated Tauri permissions to the accepted target
         if: steps.studio-target.outputs.cache-hit != 'true'
         shell: pwsh
