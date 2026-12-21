@@ -44,6 +44,7 @@ jobs:
         shell: pwsh
         run: |
           $required=$true
+          $toolchain=$true
           if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
             $event=Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
             $before=$event.before
@@ -51,11 +52,17 @@ jobs:
             $head=$event.pull_request.head.sha
             $changed=@(git diff --name-only $before $head)
             if ($LASTEXITCODE) { throw 'Cannot determine changed paths' }
+            $toolchain=[bool]($changed | Where-Object { $_ -in @('portable-next/src/prepare-build-tools.ps1','tests/native/portable-rust-preflight.ps1') })
             $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|ui/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/(native|packaging)/|^\.github/(workflows|actions)/' })
           } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             $required=[bool](ConvertFrom-Json '${{ inputs.regression }}')
           }
           "regression=$($required.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "toolchain=$($toolchain.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Cold portable Rust provisioning without Rust or XZ on PATH
+        if: steps.scope.outputs.toolchain == 'true'
+        shell: pwsh
+        run: ./tests/native/portable-rust-preflight.ps1
       - name: Validate frontend syntax
         run: node --check portable-next/ui/app.js
       - name: Identify tracked Builder inputs

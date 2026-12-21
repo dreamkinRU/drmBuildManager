@@ -9,7 +9,7 @@
 | Windows Fast + негативные GUI-отказы | PASS: #50813471584 на последнем тестовом HEAD; опубликованный product SHA: #50807600207 (40/40 Rust tests) |
 | Studio Production Portable | PASS CI: #50813471613, Studio pin 690bdbb2, G1–G5; опубликованный product SHA: #50807600187; не физический Windows 10 |
 | Updater | PASS CI #50813478491: настоящий v0.1.3 → v0.1.4 через кнопку и сеть, единственный изменённый EXE, SHA-256, новый PID, health-ack, settings/projects/logs сохранены, повторная проверка без скачивания, Stable → Preview fallback. Отдельный helper-тест PASS. Preview опубликован; физический Windows 10 pending. |
-| Реальная чистая Windows 10 | OPEN: Rust/Node provisioning, MSVC/SDK, WebView2, повторная сборка и launch |
+| Реальная чистая Windows 10 | FAIL v0.1.5: Rust archive extraction requires absent XZ on user Windows 10; v0.1.6 candidate changes to SHA-verified gzip with system tar; cold provisioning and physical retest pending |
 | Vulkan/GGUF физическая проверка | OPEN: запуск на RX 7800 XT; Windows Server не заменяет |
 | Подписание/SmartScreen | OPEN: текущий payload unsigned; manifest получен из того же канала, не независимая подпись |
 | Сбой питания / несколько экземпляров при update | OPEN: helper rollback обрабатывает обычные ошибки, не транзакцию после прерывания ОС |
@@ -21,7 +21,12 @@ Portable. Preview artifact — не stable approval. Не удалять ста�
 
 Production additionally verifies the runtime worker sibling by SHA-256, runs Studio self-check and the upstream pinned CPU GGUF smoke (including resident warm reuse). Physical Vulkan / RX 7800 XT still requires the owner.
 
-## Доказательства двух связанных SHA (продукт и тестовый стенд)
+## Последний подтверждённый Preview и физический блокер
+
+- v0.1.5 (`7f7fa2957d419157ed69ad05122984db52f0e379`): Fast #50830935868, Production #50830935936, publish #50835186729, read-back #50835456455 — PASS.
+- Физическая Windows 10, 19:06:24–19:06:32: `tar.exe: Can't initialize filter; unable to run program "xz -d -qq"`. Rust скачан, компиляция не началась. v0.1.6 не считается принятой до CI и повторного запуска владельцем.
+
+## История доказательств (предыдущий продукт и тестовый стенд)
 
 - Product SHA `3acf7ecad0e62ec7bb2e31bf0b01337871ab6aeb`: Fast https://github.com/dreamkinRU/drmBuildManager/actions/runs/50807600207, Production https://github.com/dreamkinRU/drmBuildManager/actions/runs/50807600187
 - Test harness HEAD `6f8db78b30db2667a33f814995dddbff1e491a3f`: Fast https://github.com/dreamkinRU/drmBuildManager/actions/runs/50813471584, Production https://github.com/dreamkinRU/drmBuildManager/actions/runs/50813471613, network test https://github.com/dreamkinRU/drmBuildManager/actions/runs/50813478491

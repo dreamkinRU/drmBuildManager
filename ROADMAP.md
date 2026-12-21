@@ -40,6 +40,12 @@ drmLLMstudio, проверенную ревизию, собрать только
   Выполнять [Windows 10 acceptance](docs/WINDOWS10_ACCEPTANCE.md).
 - Физическая Windows 10, GPU Vulkan RX 7800 XT, фактическое обновление между Preview сборками, SmartScreen и recovery после отключения питания остаются OPEN.
 
+### Build Recovery — v0.1.6 (кандидат)
+
+- v0.1.5 опубликована из `7f7fa2957d419157ed69ad05122984db52f0e379`: Fast #50830935868 PASS, Production #50830935936 PASS, Preview update #50835186729 и read-back #50835456455 PASS.
+- Физический запуск v0.1.5: 19:06:24–19:06:32, скачивание Rust завершено, SHA-256 проверен; системный tar не смог запустить внешний XZ. Компиляция не началась. Это подтверждённый OPEN блокер Toolchain Manager.
+- Кандидат v0.1.6: gzip вместо XZ, явный системный tar, штатная ZIP-распаковка, сохранение существующих кэшей. Проверка холодного provisioning использует тот же PowerShell 5.1 скрипт, что встроен в EXE, без Rust/XZ на PATH; повторный запуск обязан использовать кэш. CI и физический повтор пока pending. Stable/latest и main неизменны.
+
 ## Инструкция физической приёмки
 
 [Windows 10 — точные шаги и доказательства](docs/WINDOWS10_ACCEPTANCE.md).

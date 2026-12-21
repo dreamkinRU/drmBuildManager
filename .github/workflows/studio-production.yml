@@ -351,8 +351,8 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
-          run-id: 50807600187
-          name: builder-preview-update-3acf7ecad0e62ec7bb2e31bf0b01337871ab6aeb
+          run-id: 50830935936
+          name: builder-preview-update-7f7fa2957d419157ed69ad05122984db52f0e379
           path: baseline-channel
       - uses: actions/setup-node@v6
         with:
@@ -370,29 +370,29 @@ jobs:
           ./tests/packaging/verify-update-manifest.ps1 -Destination baseline-channel
           $manifest=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
           $baseline=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
-          if ($manifest.sourceSha -ne $env:HEAD_SHA -or $manifest.version -ne '0.1.5' -or $baseline.version -ne '0.1.4') { throw 'Unexpected release candidate or baseline' }
+          if ($manifest.sourceSha -ne $env:HEAD_SHA -or $manifest.version -ne '0.1.6' -or $baseline.version -ne '0.1.5') { throw 'Unexpected release candidate or baseline' }
           $pr=gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:PR" | ConvertFrom-Json
           if ($LASTEXITCODE -or !$pr.draft -or $pr.head.sha -ne $env:CURRENT_HEAD -or $env:LABEL -notin $pr.labels.name) { throw 'Release approval or HEAD changed' }
-      - name: Publish accepted v0.1.5 prerelease only
+      - name: Publish accepted v0.1.6 prerelease only
         if: github.event.label.name == 'publish-preview-update'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          $notes="Preview v0.1.5 only. Source SHA: $env:HEAD_SHA. Physical Windows 10 acceptance pending."
+          $notes="Preview v0.1.6 only. Source SHA: $env:HEAD_SHA. Physical Windows 10 acceptance pending."
           $view=gh release view preview --repo $env:GITHUB_REPOSITORY --json isPrerelease,isDraft 2>&1
           if ($LASTEXITCODE -eq 0) {
             if (!(($view | ConvertFrom-Json).isPrerelease)) { throw 'Refusing to overwrite a non-prerelease preview tag' }
           } elseif ($view -match 'release not found|Not Found|HTTP 404') {
-            gh release create preview --draft --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $env:HEAD_SHA --title 'drmBuildManager Preview v0.1.5' --notes $notes
+            gh release create preview --draft --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $env:HEAD_SHA --title 'drmBuildManager Preview v0.1.6' --notes $notes
             if ($LASTEXITCODE) { throw 'Could not create preview draft' }
           } else { throw "Could not inspect preview release: $view" }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
-          gh release edit preview --repo $env:GITHUB_REPOSITORY --draft=false --prerelease --latest=false --title 'drmBuildManager Preview v0.1.5' --notes $notes
+          gh release edit preview --repo $env:GITHUB_REPOSITORY --draft=false --prerelease --latest=false --title 'drmBuildManager Preview v0.1.6' --notes $notes
           if ($LASTEXITCODE) { throw 'Could not publish preview' }
           gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
           if ($LASTEXITCODE) { throw 'Could not download published assets' }
@@ -415,7 +415,7 @@ jobs:
       - name: Real published payload replacement and restart using production helper
         shell: pwsh
         run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-helper-evidence.json helper
-      - name: Actual v0.1.4 to v0.1.5 network update in WebView2
+      - name: Actual v0.1.5 to v0.1.6 network update in WebView2
         if: always() && !cancelled()
         shell: pwsh
         run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-update-evidence.json
