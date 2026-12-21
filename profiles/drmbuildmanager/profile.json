@@ -1,6 +1,6 @@
 {
   "repository": "dreamkinRU/drmBuildManager",
-  "sourceRef": "refs/remotes/origin/feat/mvp-foundation-20261215",
+  "sourceRef": "refs/remotes/origin/main",
   "target": "x86_64-pc-windows-msvc",
   "steps": [
     {
