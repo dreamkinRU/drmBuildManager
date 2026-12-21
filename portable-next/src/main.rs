@@ -1179,6 +1179,63 @@ fn prepare_vulkan_sdk(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<Path
     Err("Vulkan SDK не найден: необходимы Include/vulkan/vulkan.h, Lib/vulkan-1.lib и Bin/glslc.exe. Автоматическая компактная загрузка пока недоступна.".into())
 }
 #[cfg(windows)]
+fn msvc_setup_script()->Result<PathBuf,String>{
+    let pf=std::env::var_os("ProgramFiles(x86)").ok_or("ProgramFiles(x86) не задан")?;
+    let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
+    if !vswhere.is_file(){return Err(format!("vswhere.exe не найден: {}",vswhere.display()))}
+    let out=Command::new(&vswhere).args(["-latest","-prerelease","-products","*","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-utf8","-property","installationPath"]).output().map_err(|e|format!("vswhere: {e}"))?;
+    if !out.status.success(){return Err(format!("vswhere: {}",String::from_utf8_lossy(&out.stderr)))}
+    let root=String::from_utf8(out.stdout).map_err(|e|format!("vswhere UTF-8: {e}"))?;
+    let root=root.trim_start_matches('\u{feff}').trim();
+    if root.is_empty(){return Err("vswhere не нашёл Visual Studio с компонентом MSVC x64/x86".into())}
+    let vc=PathBuf::from(root).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
+    if !vc.is_file(){return Err(format!("vcvars64.bat не найден: {}",vc.display()))}
+    Ok(vc)
+}
+#[cfg(windows)]
+fn msvc_activation_command(vc:&Path)->Result<Command,String>{
+    use std::os::windows::process::CommandExt;
+    let vc=vc.to_str().ok_or("Некорректный Unicode в пути vcvars64.bat")?;
+    // cmd's /s /c quoting is not the standard Windows argv quoting.
+    // Reject shell metacharacters in the installer-provided path before raw_arg.
+    if vc.chars().any(|c|matches!(c,'"'|'%'|'!'|'^'|'&'|'|'|'<'|'>'|'\r'|'\n')){
+        return Err("Неподдерживаемые символы в пути vcvars64.bat".into())
+    }
+    let system=std::env::var_os("SystemRoot").ok_or("SystemRoot не задан")?;
+    let mut cmd=Command::new(PathBuf::from(system).join("System32").join("cmd.exe"));
+    cmd.args(["/d","/u","/s","/c"]).raw_arg(format!("\"call \"{vc}\" >nul && set\"")).creation_flags(0x08000000);
+    Ok(cmd)
+}
+#[cfg(windows)]
+fn read_msvc_environment(cmd:&mut Command)->Result<Vec<(String,std::ffi::OsString)>,String>{
+    let out=cmd.output().map_err(|e|format!("Запуск vcvars64: {e}"))?;
+    if !out.status.success(){return Err(format!("vcvars64 exit {}: {}",out.status,String::from_utf8_lossy(&out.stderr)))}
+    let decoded=String::from_utf16_lossy(&out.stdout.chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>());
+    let mut env=Vec::new();
+    for line in decoded.trim_start_matches('\u{feff}').lines(){
+        if let Some((key,value))=line.split_once('='){
+            if ["PATH","INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion","VCINSTALLDIR","VSINSTALLDIR","UniversalCRTSdkDir","UCRTVersion"].iter().any(|k|k.eq_ignore_ascii_case(key)){
+                env.push((key.to_owned(),std::ffi::OsString::from(value)));
+            }
+        }
+    }
+    for required in ["PATH","INCLUDE","LIB","LIBPATH","WindowsSdkDir","VCToolsInstallDir"]{
+        if !env.iter().any(|(key,value)|key.eq_ignore_ascii_case(required)&&!value.is_empty()){
+            return Err(format!("vcvars64 не предоставил {required}"))
+        }
+    }
+    let cl=resolve_env_exe(&env,"cl.exe").ok_or("vcvars64 PATH не содержит cl.exe")?;
+    if !cl.to_string_lossy().to_ascii_lowercase().ends_with("\\bin\\hostx64\\x64\\cl.exe"){
+        return Err(format!("vcvars64 выбрал не MSVC x64: {}",cl.display()))
+    }
+    Ok(env)
+}
+#[cfg(windows)]
+fn resolve_env_exe(env:&[(String,std::ffi::OsString)],name:&str)->Option<PathBuf>{
+    let path=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("PATH"))?.1.as_os_str();
+    std::env::split_paths(path).map(|dir|dir.join(name)).find(|p|p.is_file())
+}
+#[cfg(windows)]
 fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString)>,String>{
     let deps=config_file("dependencies")?;
     let cache=config_file("cache")?;
@@ -1186,32 +1243,12 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
     for p in [&deps,&cache,&temp]{std::fs::create_dir_all(p).map_err(|e|e.to_string())?;}
     let mut compiler_env=Vec::new();
     report("info","MSVC: поиск vswhere и активация установленного окружения".into(),0);
-    if let Some(pf)=std::env::var_os("ProgramFiles(x86)"){
-        let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
-        if vswhere.is_file(){
-            if let Ok(out)=Command::new(vswhere).args(["-latest","-prerelease","-products","*","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-property","installationPath"]).output(){
-                if out.status.success(){
-                    let root=String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                    let vc=PathBuf::from(root).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
-                    if vc.is_file(){
-                        let command=format!("call \"{}\" >nul && set",vc.display());
-                        if let Ok(out)=Command::new("cmd.exe").args(["/d","/u","/c",&command]).output(){
-                            if out.status.success(){
-                                let decoded=String::from_utf16_lossy(&out.stdout.chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>());
-                                for line in decoded.lines(){
-                                    if let Some((key,value))=line.split_once('='){
-                                        if ["PATH","INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion","VCINSTALLDIR","VSINSTALLDIR","UniversalCRTSdkDir","UCRTVersion"].iter().any(|k|k.eq_ignore_ascii_case(key)){
-                                            compiler_env.push((key.to_owned(),std::ffi::OsString::from(value)));
-                                        }
-                                    }
-                                }
-                                report("info",format!("MSVC: {}",vc.display()),0);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    match msvc_setup_script().and_then(|vc|{
+        let mut cmd=msvc_activation_command(&vc)?;
+        read_msvc_environment(&mut cmd).map(|env|(vc,env))
+    }){
+        Ok((vc,env))=>{compiler_env=env;report("info",format!("MSVC: {}",vc.display()),0);}
+        Err(error)=>report("info",format!("MSVC: {error}; проверяем унаследованный PATH"),0),
     }
     let mut paths=Vec::new();
     for p in [deps.join("rust").join("bin"),deps.join("cmake").join("bin"),deps.join("ninja"),deps.join("node"),deps.join("python")]{
@@ -1236,33 +1273,121 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
     report("info",format!("Portable cache: {}",cache.display()),0);
     Ok(env)
 }
+// Cargo, not rustc, distinguishes a rustup proxy from a standalone binary.
+// Standalone rustc can report --version even when passed an unsupported +toolchain.
+fn select_rust_invocation(required:&str,mut probe:impl FnMut(&str,&[&str])->Result<String,String>)->Result<(String,String,bool),String>{
+    let plus=format!("+{required}");
+    let (rust,cargo,standalone)=match probe("cargo",&[&plus,"--version"]){
+        Ok(cargo)=>(probe("rustc",&[&plus,"--version"])?,cargo,false),
+        Err(pinned_error)=>{
+            let cargo=probe("cargo",&["--version"]).map_err(|error|format!("{pinned_error}; standalone Cargo: {error}"))?;
+            (probe("rustc",&["--version"])?,cargo,true)
+        }
+    };
+    if rust.split_whitespace().nth(1)!=Some(required){return Err(format!("Нужен Rust {required}, обнаружен {rust}"))}
+    if cargo.split_whitespace().nth(1)!=Some(required){return Err(format!("Нужен Cargo {required}, обнаружен {cargo}"))}
+    Ok((rust,cargo,standalone))
+}
+fn rust_step_args<'a>(executable:&str,args:&'a [String],standalone:bool,required:Option<&str>)->Result<&'a [String],String>{
+    if standalone&&matches!(executable,"cargo"|"rustc"){
+        if let Some(pin)=args.first().and_then(|a|a.strip_prefix('+')){
+            if Some(pin)!=required{return Err(format!("Portable Rust: профиль запрашивает неподтверждённый toolchain +{pin}"))}
+            return Ok(&args[1..])
+        }
+    }
+    Ok(args)
+}
+#[cfg(test)]
+#[test]
+fn rust_mode_is_decided_by_cargo_not_rustc(){
+    let mut calls=Vec::new();
+    let (rust,cargo,standalone)=select_rust_invocation("1.100.1",|exe,args|{
+        calls.push(format!("{exe} {}",args.join(" ")));
+        if exe=="cargo"&&args[0]=="+1.100.1"{return Err("no such command: +1.100.1".into())}
+        Ok(format!("{exe} 1.100.1 (fixture)"))
+    }).unwrap();
+    assert!(standalone);
+    assert_eq!(rust,"rustc 1.100.1 (fixture)");
+    assert_eq!(cargo,"cargo 1.100.1 (fixture)");
+    assert_eq!(calls,["cargo +1.100.1 --version","cargo --version","rustc --version"]);
+    let args=vec!["+1.100.1".to_string(),"metadata".to_string(),"--locked".to_string()];
+    assert_eq!(rust_step_args("cargo",&args,true,Some("1.100.1")).unwrap(),&args[1..]);
+    assert_eq!(rust_step_args("rustc",&args,true,Some("1.100.1")).unwrap(),&args[1..]);
+    assert_eq!(rust_step_args("cargo",&args,false,Some("1.100.1")).unwrap(),&args[..]);
+    assert!(rust_step_args("cargo",&args,true,Some("1.99.0")).is_err());
+}
+#[cfg(test)]
+#[test]
+fn rust_mode_rejects_mismatched_cargo_and_preserves_rustup(){
+    let (_,_,standalone)=select_rust_invocation("1.100.1",|exe,_|Ok(format!("{exe} 1.100.1 (fixture)"))).unwrap();
+    assert!(!standalone);
+    let mismatch=select_rust_invocation("1.100.1",|exe,args|{
+        if exe=="cargo"&&args[0].starts_with('+'){return Err("not a proxy".into())}
+        Ok(if exe=="cargo"{"cargo 1.99.0".into()}else{"rustc 1.100.1".into()})
+    }).unwrap_err();
+    assert!(mismatch.contains("Нужен Cargo 1.100.1"));
+}
+#[cfg(all(test,windows))]
+#[test]
+fn actual_standalone_cargo_executes_pinned_profile_without_rustup_directive(){
+    // rustup which returns the actual binaries, not the rustup proxy in .cargo/bin.
+    let which=Command::new("rustup").args(["which","--toolchain","1.100.1","cargo"]).output().expect("rustup in Windows CI");
+    assert!(which.status.success(),"{}",String::from_utf8_lossy(&which.stderr));
+    let cargo=PathBuf::from(String::from_utf8(which.stdout).unwrap().trim());
+    let rustc=cargo.with_file_name("rustc.exe");
+    let probe=|exe:&str,args:&[&str]|{
+        let out=Command::new(if exe=="cargo"{&cargo}else{&rustc}).args(args).output().map_err(|e|e.to_string())?;
+        if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).into_owned())}
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    assert!(probe("cargo",&["+1.100.1","--version"]).is_err());
+    let (_,_,standalone)=select_rust_invocation("1.100.1",probe).unwrap();
+    assert!(standalone);
+    let directory=std::env::temp_dir().join(format!("dbm-direct-cargo-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(directory.join("src")).unwrap();
+    std::fs::write(directory.join("Cargo.toml"),"[package]\nname=\"dbm_direct_cargo\"\nversion=\"0.0.0\"\nedition=\"2021\"\n").unwrap();
+    std::fs::write(directory.join("src/main.rs"),"fn main(){}").unwrap();
+    let args=["+1.100.1","metadata","--offline","--no-deps","--format-version","1"].map(str::to_string);
+    let out=Command::new(&cargo).args(rust_step_args("cargo",&args,standalone,Some("1.100.1")).unwrap()).current_dir(&directory).env("RUSTC",&rustc).output().unwrap();
+    let _=std::fs::remove_dir_all(&directory);
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("dbm_direct_cargo"));
+}
+#[cfg(all(test,windows))]
+#[test]
+fn actual_msvc_activation_from_non_developer_shell(){
+    let vc=msvc_setup_script().unwrap();
+    let mut cmd=msvc_activation_command(&vc).unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    cmd.env("PATH",std::env::join_paths([system.join("System32"),system.clone()]).unwrap());
+    for key in ["INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion","VCINSTALLDIR","VSINSTALLDIR","UniversalCRTSdkDir","UCRTVersion","VSCMD_VER","VSCMD_ARG_HOST_ARCH","VSCMD_ARG_TGT_ARCH","__VSCMD_PREINIT_PATH"]{cmd.env_remove(key);}
+    let env=read_msvc_environment(&mut cmd).unwrap();
+    let cl=resolve_env_exe(&env,"cl.exe").unwrap();
+    assert!(cl.with_file_name("link.exe").is_file());
+    println!("Cold MSVC activation PASS: {}",cl.display());
+}
 #[cfg(windows)]
 fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsString)],report:&Reporter)->Result<(String,bool),String>{
     use std::os::windows::process::CommandExt;
     let probe=|exe:&str,args:&[&str]|->Result<String,String>{
-        let out=Command::new(exe).args(args).envs(env.iter().map(|(k,v)|(k,v))).current_dir(external_path(root))
+        let resolved=if matches!(exe,"cargo"|"rustc"){
+            resolve_env_exe(env,&format!("{exe}.exe")).ok_or_else(||format!("Не найден {exe} в PATH сборки"))?
+        }else{PathBuf::from(exe)};
+        let out=Command::new(resolved).args(args).envs(env.iter().map(|(k,v)|(k,v))).current_dir(external_path(root))
             .creation_flags(0x08000000).output().map_err(|e|format!("Не найден {exe}: {e}"))?;
         if !out.status.success(){return Err(format!("Проверка {exe} {:?}: {}",args,String::from_utf8_lossy(&out.stderr)))}
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
     let mut versions=std::collections::BTreeMap::new();
     let required=build.prerequisites.get("rust").map(String::as_str).ok_or("Профиль не содержит версию Rust")?;
-    let plus=format!("+{required}");
-    let (rust,standalone)=match probe("rustc",&[&plus,"--version"]) {
-        Ok(v)=>(v,false),
-        Err(_)=>(probe("rustc",&["--version"])?,true),
-    };
-    if rust.split_whitespace().nth(1)!=Some(required){return Err(format!("Нужен Rust {required}, обнаружен {rust}"))}
+    let (rust,cargo,standalone)=select_rust_invocation(required,|exe,args|probe(exe,args))?;
+    report("info",format!("Rust mode: {}",if standalone{"portable/standalone (без +toolchain)"}else{"rustup (+toolchain)"}),0);
     versions.insert("rustc".to_owned(),rust);
-    let cargo=if standalone{probe("cargo",&["--version"])?}else{probe("cargo",&[&plus,"--version"])?};
-    if cargo.split_whitespace().nth(1)!=Some(required){return Err(format!("Нужен Cargo {required}, обнаружен {cargo}"))}
     versions.insert("cargo".into(),cargo);
-    for (tool,args) in [("git",vec!["--version"]),("where.exe",vec!["cl.exe"])]{
-        versions.insert(tool.into(),probe(tool,&args)?);
-    }
-    if let Some(cl)=versions.get("where.exe").and_then(|v|v.lines().next()).map(PathBuf::from){
-        versions.insert("msvc-sha256".into(),file_sha256(&cl)?);
-    }
+    versions.insert("git".into(),probe("git",&["--version"])?);
+    let cl=resolve_env_exe(env,"cl.exe").ok_or("MSVC x64: cl.exe не найден после активации Visual Studio. Проверьте компонент C++ Build Tools (MSVC x64/x86) и журнал MSVC/vswhere выше.")?;
+    versions.insert("where.exe".into(),cl.to_string_lossy().into_owned());
+    versions.insert("msvc-sha256".into(),file_sha256(&cl)?);
     for key in ["RUSTFLAGS","CARGO_ENCODED_RUSTFLAGS","CC","CXX","CFLAGS","CXXFLAGS","CARGO_TARGET_DIR","CARGO_BUILD_TARGET","RUSTUP_TOOLCHAIN","CMAKE_PREFIX_PATH","CMAKE_TOOLCHAIN_FILE","RUSTC_WRAPPER","RUSTC_WORKSPACE_WRAPPER"]{
         if let Some(value)=std::env::var_os(key){versions.insert(format!("env:{key}"),value.to_string_lossy().into_owned());}
     }
@@ -1366,8 +1491,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let allowed=["cargo","npm","python","dotnet","rustc"];
                 if !allowed.contains(&step.executable.as_str()){return Err(format!("Команда не разрешена: {}",step.executable))}
                 let executable=if step.executable=="npm"{"npm.cmd"}else{step.executable.as_str()};
+                #[cfg(windows)]
+                let executable=if matches!(executable,"cargo"|"rustc"){
+                    resolve_env_exe(&portable_env,&format!("{executable}.exe")).ok_or_else(||format!("Не найден {executable} в PATH сборки"))?
+                }else{PathBuf::from(executable)};
                 let mut cmd=Command::new(executable);
-                let args=if standalone_rust && step.executable=="cargo" && step.args.first().is_some_and(|v|v.starts_with('+')){&step.args[1..]}else{&step.args[..]};
+                let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
                 cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]
                 cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));

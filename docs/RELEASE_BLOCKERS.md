@@ -9,7 +9,7 @@
 | Windows Fast + негативные GUI-отказы | PASS: #50813471584 на последнем тестовом HEAD; опубликованный product SHA: #50807600207 (40/40 Rust tests) |
 | Studio Production Portable | PASS CI: #50813471613, Studio pin 690bdbb2, G1–G5; опубликованный product SHA: #50807600187; не физический Windows 10 |
 | Updater | PASS CI #50813478491: настоящий v0.1.3 → v0.1.4 через кнопку и сеть, единственный изменённый EXE, SHA-256, новый PID, health-ack, settings/projects/logs сохранены, повторная проверка без скачивания, Stable → Preview fallback. Отдельный helper-тест PASS. Preview опубликован; физический Windows 10 pending. |
-| Реальная чистая Windows 10 | FAIL v0.1.5: Rust archive extraction requires absent XZ on user Windows 10; v0.1.6 candidate changes to SHA-verified gzip with system tar; cold provisioning and physical retest pending |
+| Реальная чистая Windows 10 | v0.1.6 physical Rust/Node provisioning PASS (186 s), LLVM/Vulkan cache hit. FAIL subsequent Cargo +toolchain on standalone; cl.exe missing from PATH. v0.1.7 candidate fixes mode detection and MSVC activation/diagnostics; physical compilation and launch OPEN |
 | Vulkan/GGUF физическая проверка | OPEN: запуск на RX 7800 XT; Windows Server не заменяет |
 | Подписание/SmartScreen | OPEN: текущий payload unsigned; manifest получен из того же канала, не независимая подпись |
 | Сбой питания / несколько экземпляров при update | OPEN: helper rollback обрабатывает обычные ошибки, не транзакцию после прерывания ОС |
@@ -25,6 +25,8 @@ Production additionally verifies the runtime worker sibling by SHA-256, runs Stu
 
 - v0.1.5 (`7f7fa2957d419157ed69ad05122984db52f0e379`): Fast #50830935868, Production #50830935936, publish #50835186729, read-back #50835456455 — PASS.
 - Физическая Windows 10, 19:06:24–19:06:32: `tar.exe: Can't initialize filter; unable to run program "xz -d -qq"`. Rust скачан, компиляция не началась. v0.1.6 не считается принятой до CI и повторного запуска владельцем.
+
+- v0.1.6 (`99eca4d21a890e7d2adf4a58c997523166bb564b`): Fast #50843013340, Production #50843013306, publish/read-back/update #50845706447 — PASS. Owner's 19:29–19:32 log proves gzip provisioning PASS; Cargo `+1.100.1` is rejected by standalone binary and MSVC cl.exe was not in PATH. v0.1.7 candidate adds exact standalone Cargo execution and native MSVC activation regression tests.
 
 ## История доказательств (предыдущий продукт и тестовый стенд)
 

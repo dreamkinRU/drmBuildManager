@@ -20,7 +20,7 @@ Rust/Tauri — единственный текущий движок. .NET CLI/NS
 
 ## Обновление приложения
 
-Stable `latest` (v0.1.2) и opt-in `preview` (v0.1.5) — отдельные каналы.
+Stable `latest` (v0.1.2) и opt-in `preview` (v0.1.6) — отдельные каналы.
 Пользовательская v0.1.3 не может перейти на более старый Stable: выберите
 Настройки → Preview → Сохранить настройки → Обновить приложение. После первого
 подтверждения канал сохраняется. Если Stable отстаёт от установленной версии,
@@ -36,9 +36,9 @@ Stable `latest` (v0.1.2) и opt-in `preview` (v0.1.5) — отдельные к�
 [ROADMAP.md](ROADMAP.md) — канонический план и текущие release gates.
 [Архитектура](docs/ARCHITECTURE.md) · [Блокеры](docs/RELEASE_BLOCKERS.md) ·
 [Рабочие пакеты](docs/WORK_PACKAGES.md) · [Инструкция Portable](portable-next/README.md).
-Сетевое обновление v0.1.4 → v0.1.5 на Windows CI подтвердило только замену EXE,
+Сетевое обновление v0.1.5 → v0.1.6 на Windows CI подтвердило только замену EXE,
 SHA-256, перезапуск, сохранение настроек/проектов/логов и отсутствие повторной
-загрузки: [проверка #50835456455](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50835456455).
-Физическая Windows 10: v0.1.5 выявила отказ XZ при первом скачивании Rust. Кандидат v0.1.6 использует проверенный по SHA-256 gzip-архив и системный Windows tar, а ZIP — Expand-Archive. CI и повторная физическая приёмка остаются обязательными.
+загрузки: [проверка #50845706447](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50845706447).
+Физическая Windows 10: v0.1.6 успешно подготовила Rust, Node, CMake/Ninja, LLVM и Vulkan. До компиляции обнаружены неверная классификация standalone Cargo и отсутствие cl.exe в PATH. Кандидат v0.1.7 определяет режим по Cargo, использует те же проверенные бинарники во всех шагах и исправляет активацию MSVC с явной диагностикой. CI и повторная физическая приёмка остаются обязательными.
 [Инструкция для владельца](docs/WINDOWS10_ACCEPTANCE.md). Реальные проверки HEAD
 публикуются в [PR #26](https://github.com/dreamkinRU/drmBuildManager/pull/26/checks).
