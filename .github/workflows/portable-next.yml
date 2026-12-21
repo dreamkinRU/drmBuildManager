@@ -180,6 +180,10 @@ jobs:
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Verify WebView2 rejects compiler and missing-output failures
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/gui-failure-tests.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Prepare version manager mismatch, local origin and pinned target
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
