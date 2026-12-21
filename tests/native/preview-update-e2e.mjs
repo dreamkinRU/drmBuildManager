@@ -114,8 +114,10 @@ try{
   }
   for(const [rel,value] of Object.entries(keep))assert.equal(await fs.readFile(path.join(root,rel),"utf8"),value,"Preserve "+rel);
   if(!helperOnly){
+  console.log("Actual button upgrade verified: SHA256, new GUI, health ack, unchanged profiles and preserved user files");
   click(newPid);
-  await waitFor(()=>{const snapshot=uia("snapshot",newPid);if(!snapshot.names.some(n=>n.includes("Актуальная версия")&&n.includes("Preview")))throw Error(JSON.stringify(snapshot));return true;},120000,"no further update");
+  await waitFor(()=>{const snapshot=uia("snapshot",newPid);if(!snapshot.names.some(n=>n.includes("App update: уже установлена актуальная версия "+next.version+" · Preview · "+next.sourceSha.slice(0,12))))throw Error(JSON.stringify(snapshot));return true;},120000,"no further update");
+  console.log("Repeated Preview check: installed candidate is current");
   // Exercise the new Stable -> Preview discovery using the actual public manifests.
   // Change only the isolated test configuration after verifying byte-for-byte preservation.
   execFileSync("pwsh",["-NoProfile","-NonInteractive","-Command","Stop-Process -Id "+newPid+" -Force"],{windowsHide:true});
@@ -123,7 +125,7 @@ try{
   await fs.writeFile(path.join(root,"settings.json"),JSON.stringify({...settings,previewUpdates:false},null,2));
   const stableCheck=await start("0.1.4");
   click(stableCheck.pid);
-  await waitFor(()=>uia("snapshot",stableCheck.pid).names.some(n=>n.includes("Актуальная версия")&&n.includes("Preview")),120000,"stable fallback to current Preview");
+  await waitFor(()=>uia("snapshot",stableCheck.pid).names.some(n=>n.includes("App update: уже установлена актуальная версия "+next.version+" · Preview · "+next.sourceSha.slice(0,12))),120000,"stable fallback to current Preview");
   const logs=(await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"));
   assert.ok(logs.length>0,"No updater helper log");
   }
