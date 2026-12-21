@@ -21,6 +21,10 @@ const verify=async(file,entry)=>{
   assert.equal(await sha(file),entry.sha256.toLowerCase(),entry.path+" SHA256");
 };
 let child,clicker;
+const exited=p=>p.exitCode!==null||p.signalCode!==null;
+// Match Explorer/Windows PowerShell 5.1 instead of inheriting pwsh 7 module paths through Node.
+const winPsModules=[path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','Modules'),path.join(process.env.ProgramFiles||'C:\\Program Files','WindowsPowerShell','Modules')].join(';');
+const appEnv={...process.env,PSModulePath:winPsModules,DBM_CONFIG_DIR:root,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--force-renderer-accessibility'};
 const uiaScript=fileURLToPath(new URL('./preview-uia.ps1',import.meta.url));
 async function waitFor(fn,ms,label){
   const deadline=Date.now()+ms; let last;
@@ -48,10 +52,10 @@ function ready(pid,version){
   return true;
 }
 async function start(version){
-  const p=spawn(exe,[],{cwd:root,stdio:"ignore",env:{...process.env,DBM_CONFIG_DIR:root,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--force-renderer-accessibility"}});
+  const p=spawn(exe,[],{cwd:root,stdio:"ignore",env:appEnv});
   p.on("error",e=>console.error(e));
   console.log("Started Builder PID "+p.pid+" for "+version);
-  await waitFor(()=>{if(p.exitCode!==null)throw Error("Builder exited "+p.exitCode);return ready(p.pid,version);},90000,version+" GUI");
+  await waitFor(()=>{if(exited(p))throw Error("Builder exited "+p.exitCode+" "+p.signalCode);return ready(p.pid,version);},90000,version+" GUI");
   return p;
 }
 
@@ -69,6 +73,8 @@ try{
   const keep={"settings.json":JSON.stringify(settings,null,2),"projects.json":"[]","logs/previous.log":"preserve existing log"};
   await fs.mkdir(path.join(root,"logs"));
   for(const [rel,value] of Object.entries(keep))await fs.writeFile(path.join(root,rel),value);
+  // Verify that the exact helper host can discover its system SHA-256 cmdlet.
+  execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command","Get-Command Get-FileHash -ErrorAction Stop | Out-Null"],{env:appEnv,stdio:"inherit"});
   child=await start("0.1.3");
   if(helperOnly){
     // Use real downloaded release bytes with the exact production helper, not a synthetic EXE.
@@ -82,21 +88,22 @@ try{
       await verify(dest,entry);hashes[entry.path]=entry.sha256;
     }
     const script=await fs.readFile(fileURLToPath(new URL("../../portable-next/src/app_update_helper.ps1",import.meta.url)),"utf8");
-    const helper=spawn("powershell.exe",["-NoProfile","-NonInteractive","-Command",script],{cwd:root,stdio:"inherit",env:{...process.env,DBM_CONFIG_DIR:root,DBM_UPDATE_ROOT:root,DBM_UPDATE_STAGE:stage,DBM_UPDATE_PID:String(child.pid),DBM_UPDATE_FILES:changed.join(";"),DBM_UPDATE_HASHES:JSON.stringify(hashes),WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--force-renderer-accessibility"}});
+    const helper=spawn("powershell.exe",["-NoProfile","-NonInteractive","-Command",script],{cwd:root,stdio:"inherit",env:{...appEnv,DBM_UPDATE_ROOT:root,DBM_UPDATE_STAGE:stage,DBM_UPDATE_PID:String(child.pid),DBM_UPDATE_FILES:changed.join(";"),DBM_UPDATE_HASHES:JSON.stringify(hashes)}});
     helper.on("error",console.error);
     child.kill();
     await waitFor(()=>helper.exitCode!==null,120000,"actual production helper exit");
     assert.equal(helper.exitCode,0,"actual production helper failed");
   }else{
     click(child.pid);
-    await waitFor(()=>{
+    const consent=await waitFor(()=>{
+      if(exited(child)||!livePids().includes(child.pid))return "old process exited";
       const r=uia("confirm",child.pid);
       if(!r.confirmed)throw Error("Dialog/accessibility: "+JSON.stringify(r));
-      return true;
-    },120000,"actual update confirmation");
-    console.log("Confirmed actual Preview button in v0.1.3");
+      return "explicit dialog confirmation";
+    },120000,"actual update confirmation or process exit");
+    console.log("Old v0.1.3 button result: "+consent);
   }
-  await waitFor(()=>child.exitCode!==null,180000,"old process exit");
+  await waitFor(()=>exited(child)||!livePids().includes(child.pid),180000,"old process exit");
   const newPid=await waitFor(()=>livePids().find(pid=>pid!==child.pid),90000,"restarted process");
   console.log("Restarted Builder PID "+newPid);
   await waitFor(()=>ready(newPid,"0.1.4"),90000,"restarted v0.1.4 GUI");
@@ -123,11 +130,14 @@ try{
   const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly,mode:helperOnly?'published-payload-real-helper':'actual-button',publicPreview:true,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2)); console.log(JSON.stringify(evidence));
 }catch(error){
-  const evidence={pass:false,mode:helperOnly?"published-payload-real-helper":"actual-button",sourceSha:next.sourceSha,from:old.version,to:next.version,error:String(error),stack:error.stack};
+  const logs={};
+  try{for(const name of (await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"))){logs[name]=(await fs.readFile(path.join(root,"logs",name),"utf8")).slice(-4000);}}catch{}
+  const evidence={pass:false,mode:helperOnly?"published-payload-real-helper":"actual-button",sourceSha:next.sourceSha,from:old.version,to:next.version,error:String(error),stack:error.stack,logs,oldExit:child?{code:child.exitCode,signal:child.signalCode}:null};
+  console.error(JSON.stringify(evidence));
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2));
   throw error;
 }finally{
-  if(clicker && clicker.exitCode===null)clicker.kill();
+  if(clicker && !exited(clicker))clicker.kill();
   // Restrict cleanup to the executable in the isolated test directory.
   try{execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command","Get-Process drmbuildmanager -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:DBM_E2E_EXE } | Stop-Process -Force"],{env:{...process.env,DBM_E2E_EXE:exe},stdio:"ignore"});}catch{}
   await sleep(1000);await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:500}).catch(()=>{});
