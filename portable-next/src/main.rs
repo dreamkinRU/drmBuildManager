@@ -847,6 +847,123 @@ fn log_lines<R:std::io::Read>(reader:R,report:Reporter,step:usize){
         }
     }
 }
+
+#[cfg(windows)]
+fn preflight_log_lines<R:std::io::Read>(reader:R,report:Reporter,phase:Arc<Mutex<String>>){
+    let mut buffered=BufReader::new(reader);
+    let mut buf=Vec::new();
+    loop{
+        buf.clear();
+        match buffered.read_until(b'\n',&mut buf){
+            Ok(0)=>break,
+            Ok(_)=>{
+                let line=decode_output(&buf);
+                if let Some(stage)=line.strip_prefix("DBM_PHASE:"){
+                    let stage=stage.trim();
+                    if !stage.is_empty(){
+                        if let Ok(mut current)=phase.lock(){*current=stage.to_owned();}
+                        report("info",format!("Подготовка инструментов · {stage}"),0);
+                    }
+                }else if !line.is_empty(){report("log",line,0);}
+            }
+            Err(error)=>{
+                report("error",format!("Чтение журнала подготовки инструментов: {error}"),0);
+                break
+            }
+        }
+    }
+}
+#[cfg(windows)]
+fn run_preflight(cmd:&mut Command,state:&Arc<Mutex<JobState>>,report:&Reporter,label:&str,timeout:Duration)->Result<(),String>{
+    if state.lock().map_err(|e|e.to_string())?.cancel{return Err(format!("{label} остановлена пользователем до запуска"))}
+    report("info",format!("{label}: запуск изолированного процесса; кэши не очищаются"),0);
+    let (mut child,job)=process_tree::Job::spawn(cmd).map_err(|e|format!("{label}: запуск PowerShell: {e}"))?;
+    let phase=Arc::new(Mutex::new("инициализация PowerShell".to_owned()));
+    let mut readers=Vec::new();
+    if let Some(out)=child.stdout.take(){
+        let r=report.clone();let p=phase.clone();
+        readers.push(std::thread::spawn(move||preflight_log_lines(out,r,p)));
+    }
+    if let Some(out)=child.stderr.take(){
+        let r=report.clone();let p=phase.clone();
+        readers.push(std::thread::spawn(move||preflight_log_lines(out,r,p)));
+    }
+    let started=std::time::Instant::now();
+    let mut last_beat=std::time::Instant::now();
+    let status=loop{
+        let cancel=state.lock().map_err(|e|e.to_string())?.cancel;
+        if cancel||started.elapsed()>timeout{
+            let timed_out=!cancel;
+            let phase=phase.lock().map(|p|p.clone()).unwrap_or_default();
+            let terminated=job.terminate();
+            let _=child.kill();
+            let _=child.wait();
+            for reader in readers{let _=reader.join();}
+            if let Err(error)=terminated{report("error",format!("Остановка дочерних процессов: {error}"),0);}
+            let elapsed=started.elapsed().as_secs();
+            if timed_out {
+                return Err(format!("{label}: таймаут через {elapsed} с; последняя операция: {phase}"))
+            }
+            return Err(format!("{label} остановлена пользователем через {elapsed} с; последняя операция: {phase}"))
+        }
+        if let Some(status)=child.try_wait().map_err(|e|e.to_string())?{break status}
+        if last_beat.elapsed()>=Duration::from_secs(5){
+            let phase=phase.lock().map(|p|p.clone()).unwrap_or_default();
+            report("info",format!("{label}: {} с · выполняется: {phase}",started.elapsed().as_secs()),0);
+            last_beat=std::time::Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    for reader in readers{let _=reader.join();}
+    if !status.success(){
+        let phase=phase.lock().map(|p|p.clone()).unwrap_or_default();
+        return Err(format!("{label}: сбой {status}; последняя операция: {phase}"))
+    }
+    report("info",format!("{label}: PASS за {} с",started.elapsed().as_secs()),0);
+    Ok(())
+}
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn preflight_reports_phase_and_cancels_user_job(){
+    let state=Arc::new(Mutex::new(JobState::default()));
+    let messages=Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured=messages.clone();
+    let report:Reporter=Arc::new(move|_,message,_|captured.lock().unwrap().push(message));
+    let mut cmd=Command::new("powershell.exe");
+    cmd.args(["-NoProfile","-NonInteractive","-Command","Write-Output 'DBM_PHASE:Rust toolchain'; Start-Sleep -Seconds 30"])
+       .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let stopper=state.clone();
+    let observed=messages.clone();
+    let signal=std::thread::spawn(move||{
+        let start=std::time::Instant::now();
+        while start.elapsed()<Duration::from_secs(12) {
+            if observed.lock().unwrap().iter().any(|message|message.contains("Rust toolchain")){break}
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stopper.lock().unwrap().cancel=true;
+    });
+    let started=std::time::Instant::now();
+    let error=run_preflight(&mut cmd,&state,&report,"Toolchain regression",Duration::from_secs(20)).unwrap_err();
+    signal.join().unwrap();
+    assert!(error.contains("остановлена пользователем"),"{error}");
+    assert!(error.contains("Rust toolchain"),"{error}");
+    assert!(started.elapsed()<Duration::from_secs(17),"Stop did not terminate native job");
+    assert!(messages.lock().unwrap().iter().any(|m|m.contains("Rust toolchain")));
+}
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn preflight_timeout_reports_active_stage(){
+    let state=Arc::new(Mutex::new(JobState::default()));
+    let report:Reporter=Arc::new(|_,_,_|{});
+    let mut cmd=Command::new("powershell.exe");
+    cmd.args(["-NoProfile","-NonInteractive","-Command","Write-Output 'DBM_PHASE:Network probe'; Start-Sleep -Seconds 30"])
+       .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let error=run_preflight(&mut cmd,&state,&report,"Toolchain timeout test",Duration::from_millis(3500)).unwrap_err();
+    assert!(error.contains("таймаут")&&error.contains("Network probe"),"{error}");
+}
+
 fn merge_run_error(result:Result<(),String>,error:String)->Result<(),String>{
     match result{Ok(())=>Err(error),Err(original)=>Err(format!("{original}; {error}"))}
 }
@@ -968,12 +1085,18 @@ fn discover_clang(hint:&str)->Option<PathBuf>{
 }
 #[cfg(windows)]
 fn prepare_clang(hint:&str,state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<PathBuf,String>{
-    if let Some(p)=discover_clang(hint){return Ok(p)}
+    report("info","Toolchain: проверка установленного libclang и локального кэша".into(),0);
+    if let Some(p)=discover_clang(hint){
+        report("info",format!("libclang найден: {} (скачивание пропущено)",p.display()),0);
+        return Ok(p)
+    }
     let base=config_file("dependencies")?;
     std::fs::create_dir_all(&base).map_err(|e|e.to_string())?;
     report("info","LLVM отсутствует. Загрузка Compact libclang 18.1.1 x64 (26.4 MB).".into(),0);
     let script=r#"
 $ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+Write-Output 'DBM_PHASE:LLVM: checking local cache'
 $root=$env:DBM_DEPENDENCIES
 $name='libclang-18.1.1'
 $dest=Join-Path $root $name
@@ -984,9 +1107,11 @@ try {
  $archive=Join-Path $stage 'libclang.zip'
  [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
  $ProgressPreference='SilentlyContinue'
- Invoke-WebRequest -UseBasicParsing -Uri 'https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl' -OutFile $archive
+ Write-Output 'DBM_PHASE:LLVM: downloading verified libclang 18.1.1'
+ Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri 'https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl' -OutFile $archive
  if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb'){throw 'libclang SHA256 mismatch'}
  $source=Join-Path $stage 'out'
+ Write-Output 'DBM_PHASE:LLVM: extracting verified archive'
  Expand-Archive -LiteralPath $archive -DestinationPath $source
  $dll=Get-ChildItem -LiteralPath $source -Recurse -File | Where-Object {$_.Name -in @('libclang.dll','clang.dll')} | Select-Object -First 1
  if(!$dll){throw ('Compact archive missing clang DLL; files: '+((Get-ChildItem -LiteralPath $source -Recurse -File | Select-Object -ExpandProperty Name) -join ', '))}
@@ -1004,22 +1129,8 @@ try {
 "#;
     let mut cmd=Command::new("powershell.exe");
     cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&base).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|format!("Не удалось запустить portable LLVM: {e}"))?;
-    let mut readers=Vec::new();
-    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
-    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
-    let start=std::time::Instant::now();
-    let status=loop{
-        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(1800){
-            job.terminate()?;let _=child.wait();for t in readers{let _=t.join();}
-            return Err("Установка LLVM остановлена или истекло время ожидания".into())
-        }
-        if let Some(s)=child.try_wait().map_err(|e|e.to_string())?{break s}
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    for t in readers{let _=t.join();}
-    if !status.success(){return Err(format!("Portable LLVM: {status}"))}
-    discover_clang(hint).ok_or_else(||format!("LLVM libclang не найден после распаковки ({status})."))
+    run_preflight(&mut cmd,state,report,"Подготовка LLVM",Duration::from_secs(1800))?;
+    discover_clang(hint).ok_or_else(||"LLVM libclang не найден после распаковки".to_owned())
 }
 #[cfg(test)]
 #[test]
@@ -1036,17 +1147,21 @@ fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter,native:bool,
     std::fs::create_dir_all(&deps).map_err(|e|e.to_string())?;
     let script=r#"
 $ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+function Stage([string]$name){Write-Output "DBM_PHASE:$name"}
+Stage 'local cache and installed tools scan'
 [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
 function Ensure-Tool($exe,$folder,$relative,$url,$sha,$nested){
  $dest=Join-Path $env:DBM_DEPENDENCIES $folder
- if(Test-Path (Join-Path $dest $relative)){return}
- if(Get-Command $exe -ErrorAction SilentlyContinue){return}
+ Stage "checking ${exe}: portable cache and PATH"
+ if(Test-Path (Join-Path $dest $relative)){Stage "${exe}: portable cache hit";return}
+ if(Get-Command $exe -ErrorAction SilentlyContinue){Stage "${exe}: available on PATH";return}
  $stage=Join-Path $env:DBM_DEPENDENCIES ([guid]::NewGuid().ToString())
  New-Item -ItemType Directory -Path $stage | Out-Null
  try {
   $zip=Join-Path $stage 'tool.zip'
-  Write-Output "Downloading $exe"
-  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+  Stage "${exe}: downloading pinned SHA256 archive"
+  Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri $url -OutFile $zip
   if((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $sha){throw "$exe SHA256 mismatch"}
   $out=Join-Path $stage 'out'
   Write-Output "Verified $exe archive; extracting to $out"
@@ -1061,25 +1176,32 @@ function Ensure-Tool($exe,$folder,$relative,$url,$sha,$nested){
   Write-Output "Ready: $dest"
  } catch {Write-Output ("Dependency failure: "+$_.ToString()+"; "+$_.ScriptStackTrace);throw} finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
 }
+Stage 'Rust 1.100.1: checking installed toolchain'
 $rust=Join-Path $env:DBM_DEPENDENCIES 'rust'
 if (Get-Command rustup.exe -ErrorAction SilentlyContinue) {
+    Stage 'Rust: rustup run 1.100.1 rustc --version (no network)'
     & rustup.exe run 1.100.1 rustc --version
     if($LASTEXITCODE -ne 0){
+        Stage 'Rust: installing missing pinned 1.100.1 toolchain'
         & rustup.exe toolchain install 1.100.1 --profile minimal
         if($LASTEXITCODE -ne 0){throw 'Pinned Rust toolchain installation failed'}
     }
 }
 if(!(Test-Path (Join-Path $rust 'bin\cargo.exe')) -and !(Get-Command cargo.exe -ErrorAction SilentlyContinue)){
+ Stage 'Rust: downloading portable toolchain (local compiler missing)'
  $stage=Join-Path $env:DBM_DEPENDENCIES ([guid]::NewGuid().ToString())
  New-Item -ItemType Directory -Path $stage | Out-Null
  try {
   $url='https://static.rust-lang.org/dist/rust-1.100.1-x86_64-pc-windows-msvc.tar.xz'
   $archive=Join-Path $stage 'rust.tar.xz'
-  Invoke-WebRequest -UseBasicParsing -Uri ($url+'.sha256') -OutFile ($archive+'.sha256')
+  Stage 'Rust: obtaining SHA256 manifest'
+  Invoke-WebRequest -UseBasicParsing -TimeoutSec 90 -Uri ($url+'.sha256') -OutFile ($archive+'.sha256')
   $sha=((Get-Content -LiteralPath ($archive+'.sha256') -Raw).Trim() -split '\s+')[0]
   if($sha -notmatch '^[a-fA-F0-9]{64}$'){throw 'Invalid Rust checksum'}
-  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
+  Stage 'Rust: downloading pinned archive'
+  Invoke-WebRequest -UseBasicParsing -TimeoutSec 600 -Uri $url -OutFile $archive
   if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $sha){throw 'Rust SHA256 mismatch'}
+  Stage 'Rust: extracting verified archive'
   & tar.exe -xf $archive -C $stage
   if($LASTEXITCODE -ne 0){throw 'Rust extraction failed'}
   $source=Join-Path $stage 'rust-1.100.1-x86_64-pc-windows-msvc'
@@ -1099,13 +1221,16 @@ if(!(Test-Path (Join-Path $rust 'bin\cargo.exe')) -and !(Get-Command cargo.exe -
   Move-Item -LiteralPath $prefix -Destination $rust
  } finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
 }
+Stage 'Rust: cache-first check complete'
 if($env:DBM_NODE_VERSION){
+    Stage 'Node: checking pinned version and local cache'
     $version=$env:DBM_NODE_VERSION.TrimStart('v')
     if($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$'){throw 'Invalid Node version in profile'}
     $node=Join-Path $env:DBM_DEPENDENCIES 'node'
     $candidate=Join-Path $node 'node.exe'
     $installed=if(Test-Path $candidate){(& $candidate --version)}elseif(Get-Command node.exe -ErrorAction SilentlyContinue){(& node.exe --version)}else{''}
     if($installed -ne "v$version"){
+        Stage "Node: downloading exact v$version (installed=$installed)"
         $name="node-v$version-win-x64"
         $base="https://nodejs.org/dist/v$version"
         $stage=Join-Path $env:DBM_DEPENDENCIES ([guid]::NewGuid().ToString())
@@ -1113,42 +1238,33 @@ if($env:DBM_NODE_VERSION){
         try{
             $archive=Join-Path $stage "$name.zip"
             $sums=Join-Path $stage 'SHASUMS256.txt'
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHASUMS256.txt" -OutFile $sums
+            Stage 'Node: fetching SHA256 list'
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 90 -Uri "$base/SHASUMS256.txt" -OutFile $sums
             $lines=@(Get-Content $sums | Where-Object {$_ -match "^[a-f0-9]{64}\s+$([regex]::Escape($name+'.zip'))$"})
             if($lines.Count -ne 1){throw 'Node archive checksum unavailable'}
             $sha=($lines[0] -split '\s+')[0]
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/$name.zip" -OutFile $archive
+            Stage "Node: downloading and verifying v$version archive"
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri "$base/$name.zip" -OutFile $archive
             if((Get-FileHash $archive -Algorithm SHA256).Hash -ne $sha){throw 'Node SHA256 mismatch'}
+            Stage 'Node: extracting verified archive'
             Expand-Archive -LiteralPath $archive -DestinationPath $stage
             $source=Join-Path $stage $name
             if((& (Join-Path $source 'node.exe') --version) -ne "v$version" -or !(Test-Path (Join-Path $source 'npm.cmd'))){throw 'Node archive incomplete'}
             if(Test-Path $node){Move-Item -LiteralPath $node -Destination ($node+'.previous-'+[guid]::NewGuid().ToString())}
             Move-Item -LiteralPath $source -Destination $node
         }finally{Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue}
-    }
+    }else{Stage "Node v$version: cache or PATH hit; no download"}
 }
 if($env:DBM_NATIVE_TOOLS -eq 'true'){
+ Stage 'CMake/Ninja: checking installed binaries and cache'
 Ensure-Tool 'cmake.exe' 'cmake' 'bin\cmake.exe' 'https://github.com/Kitware/CMake/releases/download/v4.1.3/cmake-4.1.3-windows-x86_64.zip' '010d496453fdc5d11f88dbbcc0a5e54c5db7d9e04e008f516087d9d163301d89' 'cmake-4.1.3-windows-x86_64'
 Ensure-Tool 'ninja.exe' 'ninja' 'ninja.exe' 'https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-win.zip' '26a40fa8595694dec2fad4911e62d29e10525d2133c9a4230b66397774ae25bf' ''
 }
+Stage 'all toolchain probes completed'
 "#;
     let mut cmd=Command::new("powershell.exe");
     cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&deps).env("DBM_NATIVE_TOOLS",if native{"true"}else{"false"}).env("DBM_NODE_VERSION",node_version).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|e.to_string())?;
-    let mut readers=Vec::new();
-    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
-    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
-    let start=std::time::Instant::now();
-    let status=loop{
-        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(900){
-            job.terminate()?;let _=child.wait();for t in readers{let _=t.join();}return Err("Подготовка инструментов остановлена".into())
-        }
-        if let Some(s)=child.try_wait().map_err(|e|e.to_string())?{break s}
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    for t in readers{let _=t.join();}
-    if !status.success(){return Err(format!("Подготовка CMake/Ninja: {status}"))}
-    Ok(())
+    run_preflight(&mut cmd,state,report,"Подготовка Rust/Node/CMake/Ninja",Duration::from_secs(900))
 }
 #[cfg(windows)]
 fn valid_vulkan_sdk(p:&Path)->bool{
@@ -1170,7 +1286,11 @@ fn discover_vulkan_sdk()->Option<PathBuf>{
 }
 #[cfg(windows)]
 fn prepare_vulkan_sdk(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<PathBuf,String>{
-    if let Some(p)=discover_vulkan_sdk(){return Ok(p)}
+    report("info","Vulkan: поиск установленного SDK и локального кэша".into(),0);
+    if let Some(p)=discover_vulkan_sdk(){
+        report("info",format!("Vulkan SDK найден: {} (загрузка не требуется)",p.display()),0);
+        return Ok(p)
+    }
     let _=(state,report);
     Err("Vulkan SDK не найден: необходимы Include/vulkan/vulkan.h, Lib/vulkan-1.lib и Bin/glslc.exe. Автоматическая компактная загрузка пока недоступна.".into())
 }
@@ -1181,6 +1301,7 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
     let temp=cache.join("temp");
     for p in [&deps,&cache,&temp]{std::fs::create_dir_all(p).map_err(|e|e.to_string())?;}
     let mut compiler_env=Vec::new();
+    report("info","MSVC: поиск vswhere и активация установленного окружения".into(),0);
     if let Some(pf)=std::env::var_os("ProgramFiles(x86)"){
         let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
         if vswhere.is_file(){
@@ -1303,6 +1424,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         prepare_build_tools(&state,&report,false,"")?;
     }
     #[cfg(windows)]
+    report("info","Toolchain: начинается подготовка компонентов до компиляции".into(),0);
     let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
         Some(hint)=>{
             let version=match build.prerequisites.get("nodeVersionFile"){Some(file)=>std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())?,None=>String::new()};

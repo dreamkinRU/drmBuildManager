@@ -1,4 +1,4 @@
-# drmBuildManager Portable · v0.1.4 Preview
+# drmBuildManager Portable · v0.1.5 Preview
 
 Windows 10 x64, Rust/Tauri. Сохраните рядом с drmbuildmanager.exe каталог
 profiles/ с профилями обоих проектов. В настройках выбираются Fast / Production,
@@ -23,9 +23,15 @@ Windows SDK, Python, Vulkan SDK и WebView2 должны быть доступн
 preflight содержат сведения о недостающей зависимости. Нет загрузки моделей.
 Сборка Studio Portable не запускает NSIS.
 
-Опубликованный Preview v0.1.4: https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview
+Выпуск v0.1.5 Preview после Fast/Production: https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview
+
+Изменения v0.1.5: наблюдаемая подготовка Rust/Node/CMake/Ninja/LLVM, сообщения
+каждые 5 секунд с текущим этапом, ограниченные загрузки и корректная остановка
+Job Object. Старые native caches не очищаются. Физический FAIL v0.1.4 описан
+в docs/TOOLCHAIN_RECOVERY.md; приёмка v0.1.5 не объявляется до Windows тестов.
 Файлы обновления: EXE, два профиля и update.json. Старый Stable v0.1.2
-не тронут. v0.1.3: Настройки → Preview → Сохранить настройки → Обновить
-приложение. Network update с реальной кнопкой прошёл в Windows CI #50813478491.
+не тронут. v0.1.4: Настройки → Preview → Сохранить настройки → Обновить
+приложение. Предыдущий сетевой переход v0.1.3→v0.1.4 PASS в Windows CI
+#50813478491; переход v0.1.4→v0.1.5 требует отдельного теста.
 Физическая проверка на Windows 10 остаётся открытой; инструкция —
 docs/WINDOWS10_ACCEPTANCE.md. Нет необходимости загружать ZIP для обновления.
