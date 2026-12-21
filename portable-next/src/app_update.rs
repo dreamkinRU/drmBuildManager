@@ -4,6 +4,8 @@ use std::{io::Read,path::{Path,PathBuf},process::{Command,Stdio},time::{Duration
 use tauri::{AppHandle,State};
 
 const UPDATE_BASE:&str="https://github.com/dreamkinRU/drmBuildManager/releases/download/latest/";
+const PREVIEW_BASE:&str="https://github.com/dreamkinRU/drmBuildManager/releases/download/preview/";
+fn base(preview:bool)->&'static str{if preview{PREVIEW_BASE}else{UPDATE_BASE}}
 const INSTALL_SCRIPT:&str=include_str!("app_update_helper.ps1");
 const UPDATE_FILES:[(&str,&str,u64);3]=[
     ("drmbuildmanager.exe","drmbuildmanager.exe",20_000_000),
@@ -11,15 +13,15 @@ const UPDATE_FILES:[(&str,&str,u64);3]=[
     ("profile-drmllmstudio.json","profiles/drmllmstudio/profile.json",1_000_000),
 ];
 
-#[derive(Clone,Debug,Deserialize)]
+#[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(rename_all="camelCase")]
 struct UpdateFile { asset:String, path:String, sha256:String, bytes:u64 }
-#[derive(Clone,Debug,Deserialize)]
+#[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(rename_all="camelCase")]
 struct UpdateManifest { schema_version:u32, version:String, source_sha:String, files:Vec<UpdateFile> }
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
-pub(crate) struct AppUpdateCheck { available:bool, current_version:String, version:String, source_sha:String }
+pub(crate) struct AppUpdateCheck { available:bool, current_version:String, version:String, source_sha:String, manifest_id:String }
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
 pub(crate) struct AppUpdateInstall { started:bool, version:String, source_sha:String }
@@ -39,11 +41,11 @@ fn powershell(script:&str)->Command{
     }
     command
 }
-fn asset_url(asset:&str)->Result<String,String>{
+fn asset_url(preview:bool,asset:&str)->Result<String,String>{
     if asset.is_empty()||asset.len()>128||!asset.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-')){
         return Err("Недопустимое имя файла обновления".into())
     }
-    Ok(format!("{UPDATE_BASE}{asset}"))
+    Ok(format!("{}{asset}",base(preview)))
 }
 fn http_error(error:&reqwest::Error)->String{
     let mut message=format!("{error}");
@@ -102,7 +104,7 @@ fn download_with_reqwest(url:&str,partial:&Path,max_bytes:u64)->Result<(),String
     Ok(())
 }
 fn download(url:&str,destination:&Path,max_bytes:u64)->Result<(),String>{
-    if !url.starts_with(UPDATE_BASE){return Err("Отклонён адрес вне канала обновления".into())}
+    if !url.starts_with(UPDATE_BASE)&&!url.starts_with(PREVIEW_BASE){return Err("Отклонён адрес вне канала обновления".into())}
     let parent=destination.parent().ok_or("Не найден каталог загрузки")?;
     std::fs::create_dir_all(parent).map_err(|e|format!("Создание каталога загрузки: {e}"))?;
     let mut partial=destination.as_os_str().to_os_string();
@@ -149,10 +151,22 @@ fn parse_manifest(bytes:&[u8])->Result<UpdateManifest,String>{
     }
     Ok(manifest)
 }
-fn fetch_manifest()->Result<UpdateManifest,String>{
+fn version_tuple(v:&str)->Result<(u64,u64,u64),String>{
+    let numbers:Vec<_>=v.split('.').map(|s|s.parse::<u64>()).collect::<Result<_,_>>().map_err(|_|"Требуется числовая версия X.Y.Z".to_string())?;
+    if numbers.len()!=3{return Err("Требуется версия X.Y.Z".into())}
+    Ok((numbers[0],numbers[1],numbers[2]))
+}
+fn check_version(manifest:&UpdateManifest)->Result<(),String>{
+    if version_tuple(&manifest.version)?<version_tuple(env!("CARGO_PKG_VERSION"))?{return Err("Канал содержит более старую версию; автоматическое понижение запрещено".into())}
+    Ok(())
+}
+fn manifest_id(manifest:&UpdateManifest)->Result<String,String>{
+    serde_json::to_vec(manifest).map(|v|crate::build_graph::digest(&v)).map_err(|e|e.to_string())
+}
+fn fetch_manifest(preview:bool)->Result<UpdateManifest,String>{
     let path=std::env::temp_dir().join(format!("dbm-update-{}-{}.json",std::process::id(),nonce()));
     let result=(||{
-        download(&asset_url("update.json")?,&path,65_536)?;
+        download(&asset_url(preview,"update.json")?,&path,65_536)?;
         let bytes=std::fs::read(&path).map_err(|e|format!("Чтение manifest обновления: {e}"))?;
         parse_manifest(&bytes)
     })();
@@ -162,28 +176,28 @@ fn fetch_manifest()->Result<UpdateManifest,String>{
 fn entry<'a>(manifest:&'a UpdateManifest,asset:&str)->&'a UpdateFile{
     manifest.files.iter().find(|file|file.asset==asset).expect("validated update manifest")
 }
+fn matches_file(root:&Path,expected:&UpdateFile)->Result<bool,String>{
+    let path=root.join(&expected.path);
+    let metadata=match std::fs::metadata(&path){
+        Ok(value)=>value,
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok(false),
+        Err(error)=>return Err(format!("Проверка {}: {error}",path.display())),
+    };
+    Ok(metadata.is_file()&&metadata.len()==expected.bytes&&file_sha256(&path)?.eq_ignore_ascii_case(&expected.sha256))
+}
 fn update_available(root:&Path,manifest:&UpdateManifest)->Result<bool,String>{
-    for (asset,relative,_) in UPDATE_FILES {
-        let expected=entry(manifest,asset);
-        let path=root.join(relative);
-        let metadata=match std::fs::metadata(&path){
-            Ok(value)=>value,
-            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok(true),
-            Err(error)=>return Err(format!("Проверка {}: {error}",path.display())),
-        };
-        if !metadata.is_file()||metadata.len()!=expected.bytes{return Ok(true)}
-        if !file_sha256(&path)?.eq_ignore_ascii_case(&expected.sha256){return Ok(true)}
-    }
+    for expected in &manifest.files {if !matches_file(root,expected)?{return Ok(true)}}
     Ok(false)
 }
-fn stage_update(root:&Path,manifest:&UpdateManifest)->Result<PathBuf,String>{
+fn stage_update(root:&Path,manifest:&UpdateManifest,preview:bool)->Result<PathBuf,String>{
     let stage=root.join(format!(".app-update-{}-{}",std::process::id(),nonce()));
     std::fs::create_dir(&stage).map_err(|e|format!("Создание staging-каталога: {e}"))?;
     let result=(||{
         for (asset,relative,_) in UPDATE_FILES {
             let expected=entry(manifest,asset);
+            if matches_file(root,expected)?{continue}
             let destination=stage.join("new").join(relative);
-            download(&asset_url(asset)?,&destination,expected.bytes)?;
+            download(&asset_url(preview,asset)?,&destination,expected.bytes)?;
             let metadata=std::fs::metadata(&destination).map_err(|e|format!("Проверка загруженного {asset}: {e}"))?;
             if metadata.len()!=expected.bytes{return Err(format!("Размер загруженного {asset} не совпал с manifest"))}
             let actual=file_sha256(&destination)?;
@@ -197,18 +211,22 @@ fn stage_update(root:&Path,manifest:&UpdateManifest)->Result<PathBuf,String>{
     }
     Ok(stage)
 }
-fn spawn_helper(root:&Path,stage:&Path)->Result<(),String>{
+fn spawn_helper(root:&Path,stage:&Path,manifest:&UpdateManifest)->Result<(),String>{
     let logs=root.join("logs");
     std::fs::create_dir_all(&logs).map_err(|e|format!("Создание каталога журналов: {e}"))?;
     let log=logs.join(format!("app-update-{}.log",nonce()));
     let output=std::fs::File::create(&log).map_err(|e|format!("Создание журнала обновления: {e}"))?;
     let errors=output.try_clone().map_err(|e|e.to_string())?;
-    let files=UPDATE_FILES.iter().map(|(_,relative,_)|*relative).collect::<Vec<_>>().join(";");
+    let files=UPDATE_FILES.iter().filter(|(_,r,_)|stage.join("new").join(r).is_file()).map(|(_,r,_)|*r).collect::<Vec<_>>();
+    if files.is_empty(){return Err("Нет изменённых файлов для установки".into())}
+    let hashes:std::collections::BTreeMap<_,_>=manifest.files.iter().filter(|f|files.contains(&f.path.as_str())).map(|f|(f.path.clone(),f.sha256.clone())).collect();
+    let files=files.join(";");
     powershell(INSTALL_SCRIPT)
         .env("DBM_UPDATE_ROOT",root)
         .env("DBM_UPDATE_STAGE",stage)
         .env("DBM_UPDATE_PID",std::process::id().to_string())
         .env("DBM_UPDATE_FILES",files)
+        .env("DBM_UPDATE_HASHES",serde_json::to_string(&hashes).map_err(|e|e.to_string())?)
         .current_dir(root)
         .stdout(Stdio::from(output))
         .stderr(Stdio::from(errors))
@@ -218,18 +236,20 @@ fn spawn_helper(root:&Path,stage:&Path)->Result<(),String>{
 }
 
 #[tauri::command]
-pub(crate) async fn check_app_update()->Result<AppUpdateCheck,String>{
-    tauri::async_runtime::spawn_blocking(||{
-        let manifest=fetch_manifest()?;
+pub(crate) async fn check_app_update(preview:bool)->Result<AppUpdateCheck,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let manifest=fetch_manifest(preview)?;
+        check_version(&manifest)?;
         let available=update_available(&app_root()?,&manifest)?;
-        Ok(AppUpdateCheck{available,current_version:env!("CARGO_PKG_VERSION").into(),version:manifest.version,source_sha:manifest.source_sha})
+        let manifest_id=manifest_id(&manifest)?;
+        Ok(AppUpdateCheck{available,current_version:env!("CARGO_PKG_VERSION").into(),version:manifest.version,source_sha:manifest.source_sha,manifest_id})
     }).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn install_app_update(app:AppHandle,state:State<'_,AppState>,confirmed:bool,expected_source_sha:String)->Result<AppUpdateInstall,String>{
+pub(crate) async fn install_app_update(app:AppHandle,state:State<'_,AppState>,confirmed:bool,expected_source_sha:String,expected_manifest_id:String,preview:bool)->Result<AppUpdateInstall,String>{
     if !confirmed{return Err("Требуется подтверждение обновления приложения".into())}
-    if !valid_source_sha(&expected_source_sha){return Err("Некорректный ожидаемый SHA обновления".into())}
+    if !valid_source_sha(&expected_source_sha)||!valid_sha(&expected_manifest_id){return Err("Некорректный ожидаемый SHA обновления".into())}
     let shared=state.0.clone();
     {
         let mut job=shared.lock().map_err(|e|e.to_string())?;
@@ -239,16 +259,17 @@ pub(crate) async fn install_app_update(app:AppHandle,state:State<'_,AppState>,co
     }
     let worker=shared.clone();
     let result=tauri::async_runtime::spawn_blocking(move||->Result<AppUpdateInstall,String>{
-        let manifest=fetch_manifest()?;
-        if !manifest.source_sha.eq_ignore_ascii_case(&expected_source_sha){
+        let manifest=fetch_manifest(preview)?;
+        check_version(&manifest)?;
+        if !manifest.source_sha.eq_ignore_ascii_case(&expected_source_sha)||manifest_id(&manifest)?!=expected_manifest_id{
             return Err("Канал обновления изменился. Повторите проверку.".into())
         }
         let root=app_root()?;
         if !update_available(&root,&manifest)?{
             return Ok(AppUpdateInstall{started:false,version:manifest.version,source_sha:manifest.source_sha})
         }
-        let stage=stage_update(&root,&manifest)?;
-        if let Err(error)=spawn_helper(&root,&stage){
+        let stage=stage_update(&root,&manifest,preview)?;
+        if let Err(error)=spawn_helper(&root,&stage,&manifest){
             let _=std::fs::remove_dir_all(stage);
             return Err(error)
         }
@@ -269,6 +290,21 @@ pub(crate) async fn install_app_update(app:AppHandle,state:State<'_,AppState>,co
             Err(error)
         }
     }
+}
+
+#[tauri::command]
+pub(crate) fn update_boot_ready()->Result<(),String>{
+    if let Some(path)=std::env::var_os("DBM_UPDATE_HEALTH_FILE"){
+        let path=PathBuf::from(path);
+        let root=app_root()?;
+        // The helper creates the marker only within its unique staging directory.
+        let parent=path.parent().ok_or("Invalid update marker")?;
+        if parent.parent()!=Some(root.as_path()) || !parent.file_name().is_some_and(|p|p.to_string_lossy().starts_with(".app-update-")) || path.file_name().and_then(|v|v.to_str())!=Some("ready.txt"){
+            return Err("Invalid update health marker".into())
+        }
+        std::fs::write(path,b"ready").map_err(|e|e.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -319,7 +355,7 @@ mod tests{
     #[cfg(windows)]
     fn downloads_update_manifest_through_windows_powershell(){
         let path=std::env::temp_dir().join(format!("dbm-update-network-{}-{}.json",std::process::id(),nonce()));
-        let result=download(&asset_url("update.json").unwrap(),&path,65_536);
+        let result=download(&asset_url(false,"update.json").unwrap(),&path,65_536);
         if let Err(error)=&result{panic!("{error}")}
         let bytes=std::fs::read(&path).unwrap();
         let manifest=parse_manifest(&bytes).unwrap();
@@ -327,10 +363,18 @@ mod tests{
         let _=std::fs::remove_file(path);
     }
     #[test]
+    fn rejects_downgrade_and_binds_manifest_contents(){
+        let mut m=parse_manifest(&valid()).unwrap();
+        assert!(check_version(&m).is_err());
+        let id=manifest_id(&m).unwrap();
+        m.files[0].sha256="e".repeat(64);
+        assert_ne!(id,manifest_id(&m).unwrap());
+    }
+    #[test]
     fn update_url_is_fixed_and_asset_names_are_confined(){
-        assert_eq!(asset_url("update.json").unwrap(),format!("{UPDATE_BASE}update.json"));
-        assert!(asset_url("../update.json").is_err());
-        assert!(asset_url("https://example.invalid/update.json").is_err());
+        assert_eq!(asset_url(false,"update.json").unwrap(),format!("{UPDATE_BASE}update.json"));
+        assert!(asset_url(false,"../update.json").is_err());
+        assert!(asset_url(false,"https://example.invalid/update.json").is_err());
         assert!(download("https://example.invalid/update.json",Path::new("unused"),1024).is_err());
     }
 }

@@ -21,12 +21,16 @@ function Set-HelperEnvironment([string]$Root, [string]$Stage) {
     $env:DBM_UPDATE_STAGE = $Stage
     $env:DBM_UPDATE_PID = '999999'
     $env:DBM_UPDATE_FILES = $files
+    $hashes=@{}
+    foreach($relative in ($files -split ';')){$hashes[$relative]=(Get-FileHash -LiteralPath (Join-Path $Stage ("new/"+$relative))).Hash}
+    $env:DBM_UPDATE_HASHES=$hashes|ConvertTo-Json -Compress
 }
 function Clear-HelperEnvironment {
     Remove-Item Env:DBM_UPDATE_ROOT -ErrorAction SilentlyContinue
     Remove-Item Env:DBM_UPDATE_STAGE -ErrorAction SilentlyContinue
     Remove-Item Env:DBM_UPDATE_PID -ErrorAction SilentlyContinue
     Remove-Item Env:DBM_UPDATE_FILES -ErrorAction SilentlyContinue
+    Remove-Item Env:DBM_UPDATE_HASHES -ErrorAction SilentlyContinue
 }
 function New-HelperPayload([string]$Root, [string]$Stage, [string]$Marker) {
     New-Item -ItemType Directory -Force -Path $Root, (Join-Path $Root 'profiles/drmbuildmanager'), (Join-Path $Root 'profiles/drmllmstudio'), (Join-Path $Stage 'new/profiles/drmbuildmanager'), (Join-Path $Stage 'new/profiles/drmllmstudio') | Out-Null
@@ -78,7 +82,7 @@ try {
     $successStage = Join-Path $temp 'helper-success-stage'
     New-HelperPayload $successRoot $successStage 'success'
     $fixtureSource = Join-Path $temp 'fixture.rs'
-    [IO.File]::WriteAllText($fixtureSource, 'fn main() {}')
+    [IO.File]::WriteAllText($fixtureSource, 'fn main() { if let Some(p)=std::env::var_os("DBM_UPDATE_HEALTH_FILE"){std::fs::write(p,b"ready").unwrap();} }')
     & rustc $fixtureSource -o (Join-Path $successStage 'new/drmbuildmanager.exe')
     Assert-Contract ($LASTEXITCODE -eq 0) 'Could not compile helper fixture'
     $expectedHash = (Get-FileHash -LiteralPath (Join-Path $successStage 'new/drmbuildmanager.exe') -Algorithm SHA256).Hash

@@ -35,16 +35,11 @@ try {
     if($gui.liveLog -ne $true -or $gui.buildScreen -ne $true -or $gui.elapsedVisible -ne $true){throw 'Live compiler log, build page, or elapsed timer absent'}
     if(-not (($gui.events -join [Environment]::NewLine).Contains('Результат:'))){throw 'Native build output event missing'}
   }
-  Gate 'G4 Executables and NSIS' {
+  Gate 'G4 Portable desktop and worker' {
     foreach($path in @('apps/desktop/src-tauri/target/release/drmLLMstudio.exe','apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe')){
       $file=Join-Path $Workspace $path
       if(!(Test-Path $file) -or (Get-Item $file).Length -lt 100000){throw "Missing or too small: $path"}
     }
-    $folder=Join-Path $Workspace 'apps/desktop/src-tauri/target/release/bundle/nsis'
-    $installers=@(Get-ChildItem $folder -Filter '*.exe' -ErrorAction Stop)
-    if($installers.Count -ne 1 -or $installers[0].Length -lt 100000){throw 'Expected one real NSIS installer'}
-    $results['nsisBytes']=$installers[0].Length
-    $results['nsisSha256']=(Get-FileHash $installers[0].FullName).Hash
   }
   Gate 'G5 Native launch and builder integrity' {
     if(-not (($gui.events -join [Environment]::NewLine).Contains('Запущен '))){throw 'No native Studio launch event'}
@@ -64,8 +59,7 @@ try {
     (Join-Path $Workspace 'apps/desktop/src-tauri/target/release/drmLLMstudio.exe'),
     (Join-Path $Workspace 'apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe')
   )
-  $sources+=@(Get-ChildItem (Join-Path $Workspace 'apps/desktop/src-tauri/target/release/bundle/nsis') -Filter '*.exe' -File | ForEach-Object {$_.FullName})
-  if($sources.Count -ne 3){throw 'Expected desktop, worker and one installer for delivery'}
+  if($sources.Count -ne 2){throw 'Expected desktop and worker for portable delivery'}
   $manifest=@(foreach($source in $sources){
     $name=[IO.Path]::GetFileName($source)
     $destination=Join-Path $delivery $name

@@ -61,11 +61,9 @@ try {
 
   $release=Join-Path $workspace 'apps/desktop/src-tauri/target/release'
   $worker=Join-Path $workspace 'apps/desktop/src-tauri/binaries'
-  $nsis=Join-Path $release 'bundle/nsis'
-  New-Item -ItemType Directory -Force -Path $release,$worker,$nsis | Out-Null
+  New-Item -ItemType Directory -Force -Path $release,$worker | Out-Null
   New-FixtureFile (Join-Path $release 'drmLLMstudio.exe') 100001
   New-FixtureFile (Join-Path $worker 'drm-stdio-local-worker-x86_64-pc-windows-msvc.exe') 100001
-  New-FixtureFile (Join-Path $nsis 'setup.exe') 100001
 
   & $acceptance -Evidence $evidence -Workspace $workspace
   $report=Read-AcceptanceReport

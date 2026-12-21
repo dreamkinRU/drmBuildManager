@@ -24,8 +24,6 @@ try {
     if ($gui.profile.id -eq 'drmllmstudio') {
       $root=$env:DBM_CI_GUI_WORKSPACE
       foreach($rel in @('apps/desktop/src-tauri/target/release/drmLLMstudio.exe','apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe')) { if (!(Test-Path (Join-Path $root $rel))) { throw "Missing $rel" } }
-      $installers=@(Get-ChildItem (Join-Path $root 'apps/desktop/src-tauri/target/release/bundle/nsis') -Filter '*.exe')
-      if ($installers.Count -ne 1) { throw 'Expected one NSIS installer' }
       $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue
       if (!$studio) { throw 'Studio process not running after GUI launch' }
       $studio | Stop-Process -Force
@@ -62,7 +60,8 @@ try {
       if ($file.Length -ne $artifact.bytes -or $artifact.sha256 -notmatch '^[0-9a-f]{64}$' -or $artifact.sha256 -ne $hash) { throw "Manifest artifact hash mismatch: $($artifact.path)" }
     }
     if (!(Test-Path -LiteralPath $manifest.log -PathType Leaf)) { throw 'Per-run manifest log is missing' }
-    if ($manifest.toolVersionsStatus -ne 'NOT RUN' -or $manifest.productAcceptance -ne 'NOT RUN') { throw 'Per-run manifest overstates tool or product acceptance' }
+    if ($manifest.productAcceptance -ne 'NOT RUN') { throw 'Per-run manifest overstates product acceptance' }
+    if ($gui.profile.id -eq 'drmllmstudio' -and ($manifest.toolVersionsStatus -ne 'RECORDED' -or !$manifest.toolVersions)) { throw 'Effective toolchain receipt missing' }
     if ($env:DBM_CI_VERSION_CASE -eq 'true') {
       if ($gui.scenario -ne 'native-version-manager-git-update-build' -or !$gui.initialMismatch -or !$gui.postUpdateCompatible -or $gui.confirmations -ne 1 -or $gui.cancelConfirmations -ne 1 -or !$gui.cancelledWithoutChanges -or !$gui.staleShaRejected -or !$gui.technicalRefsCollapsed) { throw 'Version manager acceptance fields missing' }
       if ($gui.before.sha -eq $gui.after.sha) { throw 'SHA was not updated' }

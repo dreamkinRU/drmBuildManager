@@ -1,7 +1,7 @@
 name: Studio production acceptance
 on:
   pull_request:
-    types: [labeled]
+    types: [labeled, synchronize, reopened]
   workflow_dispatch:
     inputs:
       parallelism:
@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       publish_update:
-        description: 'Publish the rolling latest app update after acceptance'
+        description: 'Publish the prerelease preview channel after acceptance (never stable)'
         type: boolean
         default: false
 concurrency:
@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   portable:
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'product-acceptance' || github.event.label.name == 'publish-app-update'
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'publish-preview-update'
     permissions:
       contents: write
       actions: read
@@ -32,6 +32,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Test pinned Studio cache invalidation
         run: python tests/native/test-studio-times.py
       - name: Validate frontend syntax
@@ -92,6 +94,9 @@ jobs:
       - name: Prepare pinned Studio and compiler tools
         shell: pwsh
         run: ./tests/native/prepare-studio.ps1
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: ${{ runner.temp }}/studio/.github/ci/node-version
       - name: Identify runner image for native outputs
         shell: pwsh
         run: |
@@ -125,22 +130,7 @@ jobs:
         uses: ./.github/actions/dbm-cache
         with:
           phase: save
-      - name: Locate Tauri NSIS tools for the pinned CLI
-        id: nsis
-        shell: pwsh
-        run: |
-          $profile = Get-Content portable-dist/profiles/drmllmstudio/profile.json -Raw | ConvertFrom-Json
-          $cli = @($profile.steps | ForEach-Object { $_.args } | Where-Object { $_ -match '^--package=@tauri-apps/cli@[0-9]+\.[0-9]+\.[0-9]+$' })
-          if ($cli.Count -ne 1) { throw 'Expected one pinned Tauri CLI version' }
-          "version=$($cli[0].Split('@')[-1])" >> $env:GITHUB_OUTPUT
-          "path=$(Join-Path $env:LOCALAPPDATA 'tauri/NSIS')" >> $env:GITHUB_OUTPUT
-      - name: Cache NSIS compiler and Tauri plugin
-        id: nsis-cache
-        uses: actions/cache@v5
-        with:
-          path: ${{ steps.nsis.outputs.path }}
-          key: studio-nsis-v1-${{ runner.os }}-${{ runner.arch }}-tauri-${{ steps.nsis.outputs.version }}
-      - name: Prepare CI profile and require a freshly bundled installer
+      - name: Prepare CI profile and verify generated inputs
         env:
           MATCHED_TARGET: ${{ steps.studio-target.outputs.cache-hit == 'true' }}
         shell: pwsh
@@ -151,13 +141,11 @@ jobs:
             if ($step.env -and $step.env.CMAKE_BUILD_PARALLEL_LEVEL) { $step.env.CMAKE_BUILD_PARALLEL_LEVEL='${{ env.BUILD_PARALLELISM }}' }
           }
           $tauri=Join-Path $env:DBM_CI_GUI_WORKSPACE 'apps/desktop/src-tauri'
-          $bundle=Join-Path $tauri 'target/release/bundle/nsis'
-          if (Test-Path $bundle) { Get-ChildItem $bundle -File -Filter '*.exe' | Remove-Item -Force }
           # Capture the inputs before Cargo consumes them. The later Tauri CLI
           # packaging step can rewrite Cargo.toml in this disposable checkout.
           $mode=if ($env:MATCHED_TARGET -eq 'true') { 'check' } else { 'record' }
           $script=(Resolve-Path tests/native/restore-studio-times.py).Path
-          $guard=@{operation='process';cwd='.';executable='python';args=@($script,'.',(Resolve-Path $path).Path,$mode)}
+          $guard=@{operation='process';cwd='.';executable='python';component='desktop';args=@($script,'.',(Resolve-Path $path).Path,$mode)}
           $profile.steps=@(foreach ($step in $profile.steps) {
             if ($step.executable -eq 'cargo' -and $step.args -contains 'test') { $guard }
             if ($mode -eq 'check' -and $step.cwd -eq 'apps/desktop/src-tauri' -and $step.executable -eq 'cargo' -and ($step.args -contains 'test' -or $step.args -contains 'build')) {
@@ -178,18 +166,12 @@ jobs:
             $timer.Stop()
             @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
           }
-      - name: Record Studio compilation and NSIS download counts
+      - name: Record Studio compilation counts
         id: metrics
         shell: pwsh
         env:
-          NSIS_ROOT: ${{ steps.nsis.outputs.path }}
           TARGET_HIT: ${{ steps.studio-target.outputs.cache-hit == 'true' }}
-          NSIS_HIT: ${{ steps.nsis-cache.outputs.cache-hit }}
         run: |
-          $tools = foreach ($name in 'makensis.exe','Plugins/x86-unicode/additional/nsis_tauri_utils.dll') {
-            $file = Join-Path $env:NSIS_ROOT $name
-            @{file=$name; sha256=(Get-FileHash -LiteralPath $file -ErrorAction Stop).Hash}
-          }
           $log = Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
           if (!$log) { throw 'Missing Studio build log' }
           $lines = Get-Content -LiteralPath $log.FullName
@@ -200,18 +182,15 @@ jobs:
             timings=@($lines -match '^\[timing\]')
             dirty=@($lines -match 'Dirty drm-|stale:|dirty for|fingerprint error' | Select-Object -First 30)
             compile_steps=@($lines -match '\bCompiling\s')
-            nsis_hit=($env:NSIS_HIT -eq 'true')
-            nsis_downloads=@($lines -match 'Downloading .*nsis').Count
             cargo_downloaded=@($lines -match '\bDownloaded\s').Count
             cargo_compiling=@($lines -match '\bCompiling\s').Count
             gui_seconds=(Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json).seconds
-            tools=$tools
           }
           if ($lines -match 'Verified [0-9]+ generated inputs against cached SHA256 manifest') {
             'verified=true' >> $env:GITHUB_OUTPUT
           }
           $metrics | ConvertTo-Json -Depth 4 | Tee-Object -FilePath portable-dist/studio-cache.json
-          "NSIS hit=$($metrics.nsis_hit), downloads=$($metrics.nsis_downloads), Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
+          "Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
       - name: Measure immediate repeat build through GUI
         if: inputs.repeat == true
         shell: pwsh
@@ -286,36 +265,41 @@ jobs:
           name: accepted-builder-portable
           path: portable-dist/drmBuildManager-Portable-win-x64.zip
           if-no-files-found: error
-      - name: Publish rolling direct EXE update without ZIP
-        if: success() && (inputs.publish_update == true || github.event.label.name == 'publish-app-update')
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: builder-preview-update-${{ github.event.pull_request.head.sha || github.sha }}
+          path: update-channel/
+          if-no-files-found: error
+      # Stable/latest is never touched by this workflow. Publication is explicit;
+      # normal labeled acceptance and synchronize events only produce artifacts.
+      - name: Publish prerelease preview direct update
+        if: success() && ((github.event_name == 'workflow_dispatch' && inputs.publish_update == true) || github.event.label.name == 'publish-preview-update')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $sha='${{ github.event.pull_request.head.sha || github.sha }}'
-          $notes="Direct EXE update; no ZIP required. Source SHA: $sha"
-          $view = gh release view latest --repo $env:GITHUB_REPOSITORY 2>&1
+          $notes="Preview only. Source SHA: $sha. Physical Windows acceptance pending."
+          $view=gh release view preview --repo $env:GITHUB_REPOSITORY --json isPrerelease 2>&1
           if ($LASTEXITCODE -eq 0) {
-            Write-Output 'Updating the existing latest channel'
+            if (!(($view | ConvertFrom-Json).isPrerelease)) { throw 'Refusing to overwrite a non-prerelease preview tag' }
           } elseif ($view -match 'release not found|Not Found|HTTP 404') {
-            gh release create latest --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager latest' --notes $notes
-            if ($LASTEXITCODE) { throw 'Could not create latest release' }
-          } else {
-            throw "Could not inspect latest release: $view"
-          }
-          gh release upload latest --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
-          if ($LASTEXITCODE) { throw 'Could not upload update payload' }
-          gh release upload latest --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
-          if ($LASTEXITCODE) { throw 'Could not upload update manifest' }
-          gh release edit latest --repo $env:GITHUB_REPOSITORY --title 'drmBuildManager latest' --notes $notes
-          if ($LASTEXITCODE) { throw 'Could not update latest release notes' }
+            gh release create preview --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager Preview' --notes $notes
+            if ($LASTEXITCODE) { throw 'Could not create preview release' }
+          } else { throw "Could not inspect preview release: $view" }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
+          gh release edit preview --repo $env:GITHUB_REPOSITORY --prerelease --latest=false --notes $notes
+          if ($LASTEXITCODE) { throw 'Could not update preview notes' }
       - name: Cache hit/miss report
         if: always()
         shell: pwsh
         run: |
           $targetHit = '${{ steps.studio-target.outputs.cache-hit }}'
-          $nsisHit = '${{ steps.nsis-cache.outputs.cache-hit }}'
-          "cache report: target=$targetHit nsis=$nsisHit profileHash=${{ hashFiles('profiles/drmllmstudio/profile.json') }}" >> $env:GITHUB_STEP_SUMMARY
+          "cache report: target=$targetHit profileHash=${{ hashFiles('profiles/drmllmstudio/profile.json') }}" >> $env:GITHUB_STEP_SUMMARY
           if ($targetHit -ne 'true') {
-            Write-Host "::warning title=Target cache miss::Compiled Studio target was cold (target=$targetHit nsis=$nsisHit). If this profile hash was accepted before on the same runner image, the v6 key may have rotted."
+            Write-Host "::warning title=Target cache miss::Compiled Studio target was cold (target=$targetHit). If this profile hash was accepted before on the same runner image, the v6 key may have rotted."
           }
