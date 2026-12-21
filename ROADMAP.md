@@ -85,3 +85,9 @@ MVP пригоден к использованию только когда об�
 ## CI: кэш проверенного target (v6)
 
 Кэш скомпилированного Studio-target теперь работает: единая пара restore/save с идентичным exact-revision ключом `v6` (образ раннера + hash профиля + параллелизм), save — только после пяти acceptance gates. Раньше restore/save использовали разные ключи (`-tested` vs plain), и каждый прогон собирал Studio заново ~15 минут. Подход как в drmLLMstudio PR #163. PR #19.
+
+## Статус после v0.1.2 (2026-12-21)
+
+- `main` = `f6c946e`: PR #1 (foundation) + фиксы one-click update v0.1.1/v0.1.2 (PR #14/#17, релиз `latest` = v0.1.2) + CI-кэши (PR #19/#21/#22/#24) + self-build profile → `refs/remotes/origin/main` (PR #23, блокер #3 закрыт). Issue #16 закрыт.
+- Push CI на main зелёный: [fast 50753778079](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50753778079).
+- Открыто для публичного релиза: приёмка на чистой Windows 10/11 (блокер #1, владелец), GUI-уровень инъекций отказов (блокер #6), подписание/SmartScreen (блокер #7). NSIS снят решением владельца (portable-only).
