@@ -96,7 +96,7 @@ jobs:
         run: ./tests/native/prepare-studio.ps1
       - uses: actions/setup-node@v5
         with:
-          node-version-file: ${{ runner.temp }}/studio/.github/ci/node-version
+          node-version: '22.23.5' # Exact version from pinned Studio 690bdbb2 .github/ci/node-version
       - name: Identify runner image for native outputs
         shell: pwsh
         run: |
