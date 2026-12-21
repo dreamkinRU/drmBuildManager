@@ -18,7 +18,7 @@ on:
         type: boolean
         default: false
 concurrency:
-  group: studio-production-${{ github.event.pull_request.number || github.ref }}
+  group: studio-production-${{ github.event.label.name == 'verify-preview-update' && 'verify' || 'build' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 jobs:
   portable:
@@ -413,12 +413,18 @@ jobs:
           foreach ($file in Get-ChildItem update-channel -File) {
             if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
           }
-      - name: Actual v0.1.3 to v0.1.4 network update in WebView2
+      - name: Real published payload replacement and restart using production helper
         shell: pwsh
-        run: node tests/native/preview-update-e2e.mjs baseline-channel update-channel preview-update-evidence.json
+        run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-helper-evidence.json helper
+      - name: Actual v0.1.3 to v0.1.4 network update in WebView2
+        if: always() && !cancelled()
+        shell: pwsh
+        run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-update-evidence.json
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: preview-network-update-evidence
-          path: preview-update-evidence.json
+          path: |
+            preview-update-evidence.json
+            preview-helper-evidence.json
           if-no-files-found: warn

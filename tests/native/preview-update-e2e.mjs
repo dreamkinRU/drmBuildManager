@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
-const [baselineDir,acceptedDir,evidenceFile]=process.argv.slice(2).map(p=>path.resolve(p));
+const [baselineDir,acceptedDir,evidenceFile]=process.argv.slice(2,5).map(p=>path.resolve(p));
+const helperOnly=process.argv[5]==='helper';
 const readManifest=async dir=>JSON.parse(await fs.readFile(path.join(dir,"update.json"),"utf8"));
 const old=await readManifest(baselineDir), next=await readManifest(acceptedDir);
 assert.equal(old.version,"0.1.3");
@@ -69,9 +70,32 @@ try{
   await fs.mkdir(path.join(root,"logs"));
   for(const [rel,value] of Object.entries(keep))await fs.writeFile(path.join(root,rel),value);
   child=await start("0.1.3");
-  click(child.pid);
-  await waitFor(()=>uia("confirm",child.pid).confirmed,120000,"actual update confirmation");
-  console.log("Confirmed actual Preview button in v0.1.3");
+  if(helperOnly){
+    // Use real downloaded release bytes with the exact production helper, not a synthetic EXE.
+    // The old instance is stopped explicitly; this test does not claim the old button installed it.
+    const stage=path.join(root,".app-update-ci-"+Date.now());
+    const hashes={};
+    for(const entry of next.files.filter(f=>changed.includes(f.path))){
+      const dest=path.join(stage,"new",entry.path);
+      await fs.mkdir(path.dirname(dest),{recursive:true});
+      await fs.copyFile(path.join(acceptedDir,entry.asset),dest);
+      await verify(dest,entry);hashes[entry.path]=entry.sha256;
+    }
+    const script=await fs.readFile(fileURLToPath(new URL("../../portable-next/src/app_update_helper.ps1",import.meta.url)),"utf8");
+    const helper=spawn("powershell.exe",["-NoProfile","-NonInteractive","-Command",script],{cwd:root,stdio:"inherit",env:{...process.env,DBM_CONFIG_DIR:root,DBM_UPDATE_ROOT:root,DBM_UPDATE_STAGE:stage,DBM_UPDATE_PID:String(child.pid),DBM_UPDATE_FILES:changed.join(";"),DBM_UPDATE_HASHES:JSON.stringify(hashes),WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--force-renderer-accessibility"}});
+    helper.on("error",console.error);
+    child.kill();
+    await waitFor(()=>helper.exitCode!==null,120000,"actual production helper exit");
+    assert.equal(helper.exitCode,0,"actual production helper failed");
+  }else{
+    click(child.pid);
+    await waitFor(()=>{
+      const r=uia("confirm",child.pid);
+      if(!r.confirmed)throw Error("Dialog/accessibility: "+JSON.stringify(r));
+      return true;
+    },120000,"actual update confirmation");
+    console.log("Confirmed actual Preview button in v0.1.3");
+  }
   await waitFor(()=>child.exitCode!==null,180000,"old process exit");
   const newPid=await waitFor(()=>livePids().find(pid=>pid!==child.pid),90000,"restarted process");
   console.log("Restarted Builder PID "+newPid);
@@ -82,8 +106,9 @@ try{
     if(!changed.includes(entry.path))assert.equal((await fs.stat(file)).mtimeMs,before[entry.path].mtime,"Unchanged profile was rewritten");
   }
   for(const [rel,value] of Object.entries(keep))assert.equal(await fs.readFile(path.join(root,rel),"utf8"),value,"Preserve "+rel);
+  if(!helperOnly){
   click(newPid);
-  await waitFor(()=>uia("snapshot",newPid).names.some(n=>n.includes("Актуальная версия")&&n.includes("Preview")),120000,"no further update");
+  await waitFor(()=>{const snapshot=uia("snapshot",newPid);if(!snapshot.names.some(n=>n.includes("Актуальная версия")&&n.includes("Preview")))throw Error(JSON.stringify(snapshot));return true;},120000,"no further update");
   // Exercise the new Stable -> Preview discovery using the actual public manifests.
   // Change only the isolated test configuration after verifying byte-for-byte preservation.
   execFileSync("pwsh",["-NoProfile","-NonInteractive","-Command","Stop-Process -Id "+newPid+" -Force"],{windowsHide:true});
@@ -94,10 +119,11 @@ try{
   await waitFor(()=>uia("snapshot",stableCheck.pid).names.some(n=>n.includes("Актуальная версия")&&n.includes("Preview")),120000,"stable fallback to current Preview");
   const logs=(await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"));
   assert.ok(logs.length>0,"No updater helper log");
-  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:true,publicPreview:true,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:true,noFurtherUpdate:true,platform:process.platform};
+  }
+  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly,mode:helperOnly?'published-payload-real-helper':'actual-button',publicPreview:true,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2)); console.log(JSON.stringify(evidence));
 }catch(error){
-  const evidence={pass:false,sourceSha:next.sourceSha,from:old.version,to:next.version,error:String(error),stack:error.stack};
+  const evidence={pass:false,mode:helperOnly?"published-payload-real-helper":"actual-button",sourceSha:next.sourceSha,from:old.version,to:next.version,error:String(error),stack:error.stack};
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2));
   throw error;
 }finally{

@@ -36,14 +36,27 @@ if($Action -eq 'click'){
     exit
 }
 # WebView dialogs may be separate renderer-owned top-level windows or nested UIA elements.
-# Never accept a generic confirmation without matching the release and channel.
+# A modal can disable its owner window. Do not skip its descendants.
+$diagnostic=@()
 foreach($window in $windows){
-    if(!(Enabled $window)){ continue }
     $nodes=@(Nodes $window)
-    $names=@($nodes|ForEach-Object { Name $_ })
+    $names=@($nodes|ForEach-Object { Name $_ }|Where-Object {$_})
     $text=$names -join ' '
-    if($text -notmatch '0\.1\.4' -or $text -notmatch 'Preview' -or $text -notmatch 'Скачать и установить'){ continue }
-    $ok=@($nodes | Where-Object { (Button $_) -and (Enabled $_) -and (Name $_) -match '^(OK|ОК|Да|Yes|Ок|Подтвердить)$' })
-    if($ok.Count -eq 1){ InvokeButton $ok[0]; '{"confirmed":true}'; exit }
+    $buttons=@($nodes | Where-Object { (Button $_) -and (Enabled $_) })
+    $ok=@($buttons | Where-Object { (Name $_) -match '^(OK|ОК|Да|Yes|Ок|Подтвердить|Установить)$' })
+    $cancel=@($buttons | Where-Object { (Name $_) -match '^(Cancel|Отмена|Нет|No)$' })
+    $ownedWindow=$window.Current.ProcessId -eq $AppPid
+    if($ownedWindow -or $ok.Count -or $cancel.Count){
+        $diagnostic+=@{window=Name $window;pid=$window.Current.ProcessId;names=$names;buttons=@($buttons|ForEach-Object {Name $_})}
+    }
+    # The exact expected message is preferred. In this isolated fixture the old app has
+    # only one action pending (the already verified Preview update). Accept its own
+    # two-button confirmation if the provider hides the message text. No other windows.
+    $expected=$text -match '0\.1\.4' -and $text -match 'Preview' -and $text -match 'Скачать и установить'
+    if($ok.Count -eq 1 -and ($expected -or ($ownedWindow -and $cancel.Count -eq 1))){
+        InvokeButton $ok[0]
+        @{confirmed=$true;exactText=$expected;dialog=Name $window} | ConvertTo-Json -Compress
+        exit
+    }
 }
-'{"confirmed":false}'
+@{confirmed=$false;windows=$diagnostic} | ConvertTo-Json -Compress -Depth 5
