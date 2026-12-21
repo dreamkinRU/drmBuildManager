@@ -1,4 +1,4 @@
-# drmBuildManager Portable · v0.1.3 candidate
+# drmBuildManager Portable · v0.1.4 Preview
 
 Windows 10 x64, Rust/Tauri. Сохраните рядом с drmbuildmanager.exe каталог
 profiles/ с профилями обоих проектов. В настройках выбираются Fast / Production,
@@ -23,6 +23,9 @@ Windows SDK, Python, Vulkan SDK и WebView2 должны быть доступн
 preflight содержат сведения о недостающей зависимости. Нет загрузки моделей.
 Сборка Studio Portable не запускает NSIS.
 
-CI-кандидат: artifact builder-preview-update-<SHA> содержит EXE, два профиля
-и update.json. Обычная публикация latest не меняется. Статус актуального
-проверенного HEAD см. ROADMAP.md в корне, PR #26 и Actions.
+Опубликованный Preview v0.1.4: https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview
+Файлы обновления: EXE, два профиля и update.json. Старый Stable v0.1.2
+не тронут. v0.1.3: Настройки → Preview → Сохранить настройки → Обновить
+приложение. Network update с реальной кнопкой прошёл в Windows CI #50813478491.
+Физическая проверка на Windows 10 остаётся открытой; инструкция —
+docs/WINDOWS10_ACCEPTANCE.md. Нет необходимости загружать ZIP для обновления.

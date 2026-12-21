@@ -3,12 +3,12 @@
 Актуальное состояние — ROADMAP.md и [PR #26](https://github.com/dreamkinRU/drmBuildManager/pull/26/checks).
 История прежних gates находится в Git (main 0b6df2de).
 
-| Gate | Фактический статус на CI HEAD `034056d2` |
+| Gate | Актуальное состояние (21.12.2026) |
 |---|---|
 | Stable self-profile соответствует main | OPEN: опубликованный latest v0.1.2 всё ещё старый; stable не изменять |
-| Windows Fast + негативные GUI-отказы | PASS: #50798663996, 38 Rust tests, два реальных WebView2 отказа, positive GUI, dirty worktree |
-| Studio Production Portable | PASS CI: #50798664006, Studio pin 690bdbb2, G1–G5, sidecar SHA256, self-check, CPU GGUF smoke и warm reuse; не физический Windows 10 |
-| Updater | SHA-256, согласование manifest, partial download, health acknowledgement реализованы; контрактные тесты PASS; v0.1.3 пользовательский FAIL (Stable старее); v0.1.4 кандидат исправляет выбор канала; Preview разрешён, проверка сети и физический update pending |
+| Windows Fast + негативные GUI-отказы | PASS: #50813471584 на последнем тестовом HEAD; опубликованный product SHA: #50807600207 (40/40 Rust tests) |
+| Studio Production Portable | PASS CI: #50813471613, Studio pin 690bdbb2, G1–G5; опубликованный product SHA: #50807600187; не физический Windows 10 |
+| Updater | PASS CI #50813478491: настоящий v0.1.3 → v0.1.4 через кнопку и сеть, единственный изменённый EXE, SHA-256, новый PID, health-ack, settings/projects/logs сохранены, повторная проверка без скачивания, Stable → Preview fallback. Отдельный helper-тест PASS. Preview опубликован; физический Windows 10 pending. |
 | Реальная чистая Windows 10 | OPEN: Rust/Node provisioning, MSVC/SDK, WebView2, повторная сборка и launch |
 | Vulkan/GGUF физическая проверка | OPEN: запуск на RX 7800 XT; Windows Server не заменяет |
 | Подписание/SmartScreen | OPEN: текущий payload unsigned; manifest получен из того же канала, не независимая подпись |
@@ -21,11 +21,13 @@ Portable. Preview artifact — не stable approval. Не удалять ста�
 
 Production additionally verifies the runtime worker sibling by SHA-256, runs Studio self-check and the upstream pinned CPU GGUF smoke (including resident warm reuse). Physical Vulkan / RX 7800 XT still requires the owner.
 
-## Доказательства одного HEAD
+## Доказательства двух связанных SHA (продукт и тестовый стенд)
 
-- Fast: https://github.com/dreamkinRU/drmBuildManager/actions/runs/50798663996
-- Production: https://github.com/dreamkinRU/drmBuildManager/actions/runs/50798664006
+- Product SHA `3acf7ecad0e62ec7bb2e31bf0b01337871ab6aeb`: Fast https://github.com/dreamkinRU/drmBuildManager/actions/runs/50807600207, Production https://github.com/dreamkinRU/drmBuildManager/actions/runs/50807600187
+- Test harness HEAD `6f8db78b30db2667a33f814995dddbff1e491a3f`: Fast https://github.com/dreamkinRU/drmBuildManager/actions/runs/50813471584, Production https://github.com/dreamkinRU/drmBuildManager/actions/runs/50813471613, network test https://github.com/dreamkinRU/drmBuildManager/actions/runs/50813478491
+- Evidence artifact: https://github.com/dreamkinRU/drmBuildManager/actions/runs/50813478491/artifacts/17441534221
 - Артефакты: native-regression-evidence `17437390563`; studio-production-evidence `17438625784`; accepted-builder-portable `17439140813`; builder-preview-update-034056d2 `17438119925`.
 - Production log: 13 шагов сборки Studio = 1050688 мс, 312 Cargo downloads; после установки Node 22.23.5 и MSVC bootstrap PASS. CPU GGUF: `installed_cpu_gguf=1 streaming_fragments=1 stop_ack=1 sqlite_reopen=1 generations=2 warm_model_reuse=1`.
-- В Fast Rust: 38 PASS, 0 FAIL. Независимая физическая проверка не выполнялась.
+- Опубликованный продукт Fast: 40/40 Rust tests PASS. Сетевой test harness и
+  повторный Production PASS. Независимая физическая Windows 10 не выполнялась.
 - Владелец разрешил публикацию v0.1.4 Preview после CI; stable/latest и main не изменять; Draft сохранять.

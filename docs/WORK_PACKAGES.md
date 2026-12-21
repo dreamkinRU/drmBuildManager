@@ -6,11 +6,11 @@ Git main 0b6df2de. Issue #5 остаётся открытым, пока engine/a
 
 | Пакет | Состояние кандидата |
 |---|---|
-| Release Correction | v0.1.3, отдельный Preview artifact и opt-in канал; stable latest неизменен |
+| Release Correction | v0.1.4 Preview опубликован (product SHA 3acf7eca); стабильный latest v0.1.2 без изменений; network acceptance PASS #50813478491 |
 | Reliable Engine | manifest/receipt и отдельная проверка launch; Fast #50798663996 PASS |
 | Local Build Graph | три группы, Fast/Production, shared target cache сохранён; G1–G5 Production #50798664006 PASS; warm benchmark pending |
 | Toolchain | version probes, Rust/Node preparation; MSVC bootstrap CI PASS; clean Windows 10 pending |
-| Product Acceptance | Fast и Production на 034056d2 PASS; физическая Windows 10 и Preview update pending |
+| Product Acceptance | Fast/Production + реальный Preview update PASS в Windows CI; физическая Windows 10 и Vulkan RX 7800 XT остаются OPEN |
 
 Владение: MASTER интегрирует. Независимые workers только по запуску владельца.
 Не переносить старые статусы PR #1 в актуальную очередь, не выдавать предыдущий

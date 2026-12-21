@@ -10,22 +10,40 @@ drmLLMstudio, проверенную ревизию, собрать только
 
 ## Текущее состояние (21.12.2026)
 
-- Main baseline `0b6df2de314ad66a260708edb99073e7dc3b89bd`; работа ведётся в
-  Draft PR #26; проверенный CI head `034056d26eee9c167c9b74db3001c92dc55fd7ec`.
+- Main baseline `0b6df2de314ad66a260708edb99073e7dc3b89bd`; Draft PR #26,
+  тестовый HEAD `6f8db78b30db2667a33f814995dddbff1e491a3f`.
+  Опубликованная v0.1.4 Preview собрана из product commit
+  `3acf7ecad0e62ec7bb2e31bf0b01337871ab6aeb`. Последующие коммиты —
+  только CI workflow и тестовый стенд; они не заменяли опубликованный EXE.
 - Stable `latest` остаётся v0.1.2: его фактический опубликованный self-профиль
   содержит прежнюю candidate-ветку. PR #23 исправил self-профиль в main, но
   не доставил его в rolling release. Не считать это закрытым пользовательским gate.
-- Новый кандидат v0.1.3: self target — `refs/remotes/origin/main`, Studio target
+- v0.1.4 Preview (раньше кандидат v0.1.3): self target — `refs/remotes/origin/main`, Studio target
   — `690bdbb2c48558bf943064526e6171320ddb1fcd` (main Studio на момент сверки).
   Команды сверены с Portable workflow Studio; этот pin становится кандидатом,
   подтверждённым Windows CI-кандидатом, но не физической Windows 10 приёмкой.
 - Старый Studio pin `35eaf44441634af0877b64b81b8250d063b704e5` и его
   exact-target cache не удаляются. Новый профиль закономерно создаёт новый ключ.
-- Fast #50798663996 PASS (38 Rust tests, оба негативных WebView2 GUI-сценария, build manifest и защиты от stale EXE); Production #50798664006 PASS (G1–G5, реальная Studio сборка через GUI, self-check, CPU GGUF smoke с warm model reuse). Оба запуска относятся к одному head 034056d2.
+- Последний проверенный HEAD 6f8db78b: Fast #50813471584 PASS, Production
+  #50813471613 PASS, Studio G1–G5. Опубликованный продукт 3acf7eca: Fast
+  #50807600207 PASS (40/40 Rust tests), Production #50807600187 PASS
+  (G1–G5, реальная Studio сборка через GUI, CPU GGUF smoke).
+- Сетевой сценарий #50813478491 PASS: v0.1.3 → v0.1.4 через настоящую кнопку
+  WebView2, выход прежнего PID, новый PID, SHA-256 всех файлов, health-ack,
+  сохранение настроек, списка проектов и журналов, повторная проверка без
+  скачивания, fallback с отстающего Stable на Preview. Независимый тест реального
+  PowerShell-helper на опубликованных файлах тоже PASS.
 - Production log: 13 шагов профиля за 1050688 мс (cold Studio compile). Repeat build benchmark в этом запуске SKIPPED, ускорение warm не доказано.
 - Preview v0.1.4: владелец разрешил публикацию только prerelease preview после CI. Пользовательская v0.1.3 получила отказ при Stable v0.1.2; новый кандидат при отставании Stable проверяет Preview, предлагает явное согласие, сохраняет выбранный канал. Понижение запрещено в обоих каналах. Для первого перехода из старой v0.1.3: Настройки → Канал обновлений Preview → Сохранить настройки → Обновить приложение. Stable latest неизменен.
-- Приёмка v0.1.4: статус CI и публикации сверять с конкретным HEAD; до прохождения сетевого сценария и физической проверки не считать продукт принятым.
+- Приёмка v0.1.4: Preview опубликован; сетевой сценарий принят CI. Физическая
+  Windows 10 на машине владельца всё ещё OPEN, и самоприёмка MASTER запрещена.
+  Выполнять [Windows 10 acceptance](docs/WINDOWS10_ACCEPTANCE.md).
 - Физическая Windows 10, GPU Vulkan RX 7800 XT, фактическое обновление между Preview сборками, SmartScreen и recovery после отключения питания остаются OPEN.
+
+## Инструкция физической приёмки
+
+[Windows 10 — точные шаги и доказательства](docs/WINDOWS10_ACCEPTANCE.md).
+После фактического теста владельца только он выставляет итоговый вердикт.
 
 ## Очередь приёмки
 
