@@ -1253,7 +1253,7 @@ if($env:DBM_NODE_VERSION){
             if(Test-Path $node){Move-Item -LiteralPath $node -Destination ($node+'.previous-'+[guid]::NewGuid().ToString())}
             Move-Item -LiteralPath $source -Destination $node
         }finally{Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue}
-    }else{Stage "Node v$version: cache or PATH hit; no download"}
+    }else{Stage "Node v${version}: cache or PATH hit; no download"}
 }
 if($env:DBM_NATIVE_TOOLS -eq 'true'){
  Stage 'CMake/Ninja: checking installed binaries and cache'
