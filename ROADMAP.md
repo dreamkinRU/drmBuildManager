@@ -23,7 +23,8 @@ drmLLMstudio, проверенную ревизию, собрать только
   exact-target cache не удаляются. Новый профиль закономерно создаёт новый ключ.
 - Fast #50798663996 PASS (38 Rust tests, оба негативных WebView2 GUI-сценария, build manifest и защиты от stale EXE); Production #50798664006 PASS (G1–G5, реальная Studio сборка через GUI, self-check, CPU GGUF smoke с warm model reuse). Оба запуска относятся к одному head 034056d2.
 - Production log: 13 шагов профиля за 1050688 мс (cold Studio compile). Repeat build benchmark в этом запуске SKIPPED, ускорение warm не доказано.
-- Preview update artifact builder-preview-update-034056d26eee9c167c9b74db3001c92dc55fd7ec получен; prerelease preview НЕ опубликован. Stable latest неизменен.
+- Preview v0.1.4: владелец разрешил публикацию только prerelease preview после CI. Пользовательская v0.1.3 получила отказ при Stable v0.1.2; новый кандидат при отставании Stable проверяет Preview, предлагает явное согласие, сохраняет выбранный канал. Понижение запрещено в обоих каналах. Для первого перехода из старой v0.1.3: Настройки → Канал обновлений Preview → Сохранить настройки → Обновить приложение. Stable latest неизменен.
+- Приёмка v0.1.4: статус CI и публикации сверять с конкретным HEAD; до прохождения сетевого сценария и физической проверки не считать продукт принятым.
 - Физическая Windows 10, GPU Vulkan RX 7800 XT, фактическое обновление между Preview сборками, SmartScreen и recovery после отключения питания остаются OPEN.
 
 ## Очередь приёмки

@@ -8,7 +8,7 @@
 | Stable self-profile соответствует main | OPEN: опубликованный latest v0.1.2 всё ещё старый; stable не изменять |
 | Windows Fast + негативные GUI-отказы | PASS: #50798663996, 38 Rust tests, два реальных WebView2 отказа, positive GUI, dirty worktree |
 | Studio Production Portable | PASS CI: #50798664006, Studio pin 690bdbb2, G1–G5, sidecar SHA256, self-check, CPU GGUF smoke и warm reuse; не физический Windows 10 |
-| Updater | SHA-256, согласование manifest, partial download, health acknowledgement реализованы; контрактные тесты PASS; Preview artifact создан, релиз не опубликован; физический update pending |
+| Updater | SHA-256, согласование manifest, partial download, health acknowledgement реализованы; контрактные тесты PASS; v0.1.3 пользовательский FAIL (Stable старее); v0.1.4 кандидат исправляет выбор канала; Preview разрешён, проверка сети и физический update pending |
 | Реальная чистая Windows 10 | OPEN: Rust/Node provisioning, MSVC/SDK, WebView2, повторная сборка и launch |
 | Vulkan/GGUF физическая проверка | OPEN: запуск на RX 7800 XT; Windows Server не заменяет |
 | Подписание/SmartScreen | OPEN: текущий payload unsigned; manifest получен из того же канала, не независимая подпись |
@@ -28,4 +28,4 @@ Production additionally verifies the runtime worker sibling by SHA-256, runs Stu
 - Артефакты: native-regression-evidence `17437390563`; studio-production-evidence `17438625784`; accepted-builder-portable `17439140813`; builder-preview-update-034056d2 `17438119925`.
 - Production log: 13 шагов сборки Studio = 1050688 мс, 312 Cargo downloads; после установки Node 22.23.5 и MSVC bootstrap PASS. CPU GGUF: `installed_cpu_gguf=1 streaming_fragments=1 stop_ack=1 sqlite_reopen=1 generations=2 warm_model_reuse=1`.
 - В Fast Rust: 38 PASS, 0 FAIL. Независимая физическая проверка не выполнялась.
-- Публикация Preview требует отдельного решения. stable/latest и main не изменять; Draft сохранять.
+- Владелец разрешил публикацию v0.1.4 Preview после CI; stable/latest и main не изменять; Draft сохранять.

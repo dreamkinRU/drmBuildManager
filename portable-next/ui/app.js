@@ -17,11 +17,19 @@ async function updateApp(){
  appUpdating=true;$('appUpdateStatus').textContent='Проверка…';renderAppUpdate();
  try{
   const check=await invoke('check_app_update',{preview:!!settings.previewUpdates});
-  if(!check.available){$('appUpdateStatus').textContent='Актуальная версия';log('App update: уже установлена актуальная версия '+check.version+' · '+check.sourceSha.slice(0,12));return;}
-  const message='Канал '+(settings.previewUpdates?'Preview':'Stable')+'. Скачать и установить drmBuildManager '+check.version+' ('+check.sourceSha.slice(0,12)+')? Приложение перезапустится. Настройки, проекты и журналы сохранятся. ZIP не требуется.';
+  const channel=check.preview?'Preview':'Stable';
+  if(check.newerInstalled){$('appUpdateStatus').textContent='Установлена более новая версия';log('App update: установленная v'+check.currentVersion+' новее '+channel+' v'+check.version+'; понижение запрещено');return;}
+  if(!check.available){$('appUpdateStatus').textContent='Актуальная версия · '+channel;log('App update: уже установлена актуальная версия '+check.version+' · '+channel+' · '+check.sourceSha.slice(0,12));return;}
+  const switching=check.preview&&!settings.previewUpdates;
+  const message=(switching?'Stable старее установленной версии. Перейти на предварительный канал Preview?\n':'Канал '+channel+'. ' )+'Скачать и установить drmBuildManager '+check.version+' ('+check.sourceSha.slice(0,12)+')? Приложение перезапустится. Настройки, проекты и журналы сохранятся. ZIP не требуется.';
   if(!window.confirm(message)){$('appUpdateStatus').textContent='Отменено';return;}
-  $('appUpdateStatus').textContent='Загрузка…';log('App update: загрузка '+check.version+' · '+check.sourceSha);
-  const result=await invoke('install_app_update',{confirmed:true,expectedSourceSha:check.sourceSha,expectedManifestId:check.manifestId,preview:!!settings.previewUpdates});
+  if(switching){
+   // Explicit acceptance also records the Preview preference for subsequent checks.
+   settings=await invoke('save_settings',{settings:{...settings,previewUpdates:true}});
+   $('previewUpdates').checked=true;
+  }
+  $('appUpdateStatus').textContent='Загрузка…';log('App update: загрузка '+check.version+' · '+channel+' · '+check.sourceSha);
+  const result=await invoke('install_app_update',{confirmed:true,expectedSourceSha:check.sourceSha,expectedManifestId:check.manifestId,preview:check.preview});
   if(!result.started){$('appUpdateStatus').textContent='Актуальная версия';return;}
   $('appUpdateStatus').textContent='Перезапуск…';
  }catch(e){const message=String(e);$('appUpdateStatus').textContent='Ошибка обновления';log('App update failed: '+message);window.alert('Не удалось обновить приложение:\n'+message);}
