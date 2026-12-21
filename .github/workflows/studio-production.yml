@@ -154,6 +154,9 @@ jobs:
             $step
           })
           [IO.File]::WriteAllText((Resolve-Path $path).Path,($profile | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+      - name: Bootstrap MSVC x64 and export verified SDK environment
+        shell: pwsh
+        run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
       - name: Build and launch actual Studio through GUI
         env:
           CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
