@@ -84,6 +84,12 @@ jobs:
           shared-key: builder-release-v2
           cache-all-crates: true
           cache-workspace-crates: true
+      - name: Restore exact compiled target for this Builder tree
+        id: target
+        uses: actions/cache/restore@v5
+        with:
+          path: portable-next/target
+          key: dbm-target-v1-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}
       - uses: mozilla-actions/sccache-action@v0.0.11
         if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
       - name: Compile release Builder on miss
@@ -208,3 +214,20 @@ jobs:
           name: native-regression-evidence
           path: portable-dist/
           if-no-files-found: error
+      - name: Save exact compiled target for this Builder tree
+        if: success() && steps.target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: portable-next/target
+          key: dbm-target-v1-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}
+      - name: Cache hit/miss report
+        if: always()
+        shell: pwsh
+        run: |
+          $exeHit = '${{ steps.binary.outputs.cache-hit }}'
+          $targetHit = '${{ steps.target.outputs.cache-hit }}'
+          $tree = '${{ steps.source.outputs.tree }}'
+          "cache report: exe=$exeHit target=$targetHit tree=$tree" >> $env:GITHUB_STEP_SUMMARY
+          if ($exeHit -ne 'true' -or $targetHit -ne 'true') {
+            Write-Host "::warning title=Cache miss::Cold cache for tree $tree (exe=$exeHit target=$targetHit). If this tree was built before, the cache key may have rotted."
+          }

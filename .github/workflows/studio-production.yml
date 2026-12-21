@@ -309,3 +309,13 @@ jobs:
           if ($LASTEXITCODE) { throw 'Could not upload update manifest' }
           gh release edit latest --repo $env:GITHUB_REPOSITORY --title 'drmBuildManager latest' --notes $notes
           if ($LASTEXITCODE) { throw 'Could not update latest release notes' }
+      - name: Cache hit/miss report
+        if: always()
+        shell: pwsh
+        run: |
+          $targetHit = '${{ steps.studio-target.outputs.cache-hit }}'
+          $nsisHit = '${{ steps.nsis-cache.outputs.cache-hit }}'
+          "cache report: target=$targetHit nsis=$nsisHit profileHash=${{ hashFiles('profiles/drmllmstudio/profile.json') }}" >> $env:GITHUB_STEP_SUMMARY
+          if ($targetHit -ne 'true') {
+            Write-Host "::warning title=Target cache miss::Compiled Studio target was cold (target=$targetHit nsis=$nsisHit). If this profile hash was accepted before on the same runner image, the v6 key may have rotted."
+          }
