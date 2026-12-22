@@ -247,6 +247,56 @@ fn external_path(path:&Path)->PathBuf{
     }
     path.to_path_buf()
 }
+// CMake caches absolute paths; never reuse a generated tree under a different drive spelling.
+fn cmake_cache_matches(cache:&str, expected:&Path)->bool{
+    let normalize=|s:&str|s.replace('\\',"/").trim_end_matches('/').to_ascii_lowercase();
+    cache.lines().find_map(|line|line.strip_prefix("CMAKE_CACHEFILE_DIR:INTERNAL="))
+        .map(|v|normalize(v)==normalize(&expected.to_string_lossy())).unwrap_or(false)
+}
+fn migrate_native_cmake(target:&Path)->Result<Vec<PathBuf>,String>{
+    let mut moved=Vec::new();
+    let dir=target.join("release").join("build");
+    if !dir.exists(){return Ok(moved)}
+    for entry in std::fs::read_dir(&dir).map_err(|e|e.to_string())?{
+        let entry=entry.map_err(|e|e.to_string())?;
+        if !entry.file_name().to_string_lossy().starts_with("llama-cpp-sys-2-"){continue}
+        let build=entry.path().join("out").join("build");
+        let nested=build.join("ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build");
+        if !build.is_dir(){continue}
+        let mut stale=false;
+        for folder in [&build,&nested]{
+            let cache=folder.join("CMakeCache.txt");
+            if cache.is_file(){
+                let contents=std::fs::read_to_string(&cache).map_err(|e|e.to_string())?;
+                stale |= !cmake_cache_matches(&contents,folder);
+            }
+        }
+        if stale{
+            let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
+            let backup=build.with_file_name(format!("build.dbm-path-backup-{nonce}"));
+            std::fs::rename(&build,&backup).map_err(|e|format!("Native CMake migration {}: {e}",build.display()))?;
+            moved.push(backup);
+        }
+    }
+    Ok(moved)
+}
+#[test]
+fn native_cmake_path_migration_contract(){
+    assert!(!cmake_cache_matches("CMAKE_CACHEFILE_DIR:INTERNAL=C:/long/out/build\n",Path::new("Z:/out/build")));
+    assert!(cmake_cache_matches("CMAKE_CACHEFILE_DIR:INTERNAL=Z:/out/build\n",Path::new("z:/out/build")));
+    let root=std::env::temp_dir().join(format!("dbm-migration-{}",std::process::id()));
+    let build=root.join("release/build/llama-cpp-sys-2-fixture/out/build");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("CMakeCache.txt"),"CMAKE_CACHEFILE_DIR:INTERNAL=C:/old/build\n").unwrap();
+    std::fs::write(root.join("keep.txt"),"cache").unwrap();
+    let moved=migrate_native_cmake(&root).unwrap();
+    assert_eq!(moved.len(),1);
+    assert!(moved[0].join("CMakeCache.txt").is_file());
+    assert!(!build.exists());
+    assert!(root.join("keep.txt").is_file());
+    assert!(migrate_native_cmake(&root).unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
 #[cfg(windows)]
 struct NativeDrive { drive: String, root: PathBuf }
 #[cfg(windows)]
@@ -1528,6 +1578,15 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     report("info",format!("Native short path: {} -> {}",cwd.display(),mapping.root.display()),i+1);
                     Some(mapping)
                 }else{None};
+                #[cfg(windows)]
+                if let Some(mapping)=&native_drive{
+                    if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                        safe_relative(&cwd,target)?;
+                        for backup in migrate_native_cmake(&mapping.root.join(target))?{
+                            report("info",format!("Native CMake migration: preserved incompatible tree at {}",backup.display()),i+1);
+                        }
+                    }
+                }
                 let mut native_retry=0;
                 loop {
                 #[cfg(windows)]
