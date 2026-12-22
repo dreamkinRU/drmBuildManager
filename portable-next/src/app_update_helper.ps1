@@ -53,7 +53,16 @@ $backup = Join-Path $stage 'backup'
 $child = $null
 $marker = Join-Path $stage 'ready.txt'
 $oldHealth = $env:DBM_UPDATE_HEALTH_FILE
+# OS releases this exclusive handle even if the helper is killed.
+# Keep the lock file: deleting it would introduce a race between contenders.
 try {
+    $lock = [System.IO.File]::Open((Join-Path $root '.app-update.lock'), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+} catch {
+    [Console]::Error.WriteLine('Another update helper owns the installation lock.')
+    exit 2
+}
+try {
+    try {
     $deadline = [DateTime]::UtcNow.AddMinutes(2)
     while (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
         if ([DateTime]::UtcNow -gt $deadline) { throw 'Application did not exit before the update deadline' }
@@ -77,6 +86,11 @@ try {
             Move-Item -LiteralPath $partial -Destination $saved -Force -ErrorAction Stop
             $validBackup[$relative] = $saved
         }
+    }
+    # Complete and verify every backup before touching any installed file.
+    foreach ($relative in $files) {
+        $source = Join-Path (Join-Path $stage 'new') $relative
+        $target = Join-Path $root $relative
         $touched[$relative] = $true
         Copy-WithRetry $source $target
         Assert-SameContent $source $target
@@ -99,3 +113,7 @@ try {
     exit 1
 }
 Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+} finally {
+    $lock.Dispose()
+}
+
