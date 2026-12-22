@@ -8,7 +8,26 @@ drmLLMstudio, проверенную ревизию, собрать только
 целевой Windows 10. Portable-only; NSIS, универсальный CLI и произвольные
 проекты исключены из обязательного MVP. Legacy .NET/NSIS остаются историей.
 
-## Текущее состояние (21.12.2026)
+## Текущее состояние (22.12.2026)
+
+- По явному решению владельца PR #26 влит в `main`: merge-коммит `6566362`,
+  head `af45ecb` (линия Preview v0.1.3→v0.1.7). Post-merge Fast на `main`:
+  [run 51127165011](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51127165011).
+  Head-ветка `test/webview-failures-5453d51e` сохранена на origin.
+- GUI-негативные отказы (бывший блокер #6) закрыты на уровне CI:
+  `tests/native/gui-failure-tests.ps1` (реальный WebView2, manifest `FAIL`,
+  без ложного `SUCCESS`). Остаются OPEN физические gates: чистая Windows 10
+  (компиляция и запуск Studio), Vulkan/GGUF на RX 7800 XT, подписание/SmartScreen,
+  power-loss/multi-instance update, тёплый кэш на физической Windows 10 —
+  см. [docs/RELEASE_BLOCKERS.md](docs/RELEASE_BLOCKERS.md).
+- PR #11–#13 закрыты как архивные **без merge** по решению владельца; ветки
+  `experiment/visual-approval-ab-20261215`, `experiment/visual-ui-ab-20261215`,
+  `experiment/visual-approval-ab-20261216-ui` сохранены на origin. Legacy .NET CLI
+  по-прежнему история, в `main` не возвращался.
+- Stable `latest` по-прежнему v0.1.2; Preview `preview` — v0.1.7 (SHA `af45ecb`).
+  Issue #5 остаётся открытым (отдельный CLI `plan`/`history`, физическая приёмка).
+
+## Снимок состояния (21.12.2026, исторический)
 
 - Main baseline `0b6df2de314ad66a260708edb99073e7dc3b89bd`; Draft PR #26,
   тестовый HEAD `6f8db78b30db2667a33f814995dddbff1e491a3f`.

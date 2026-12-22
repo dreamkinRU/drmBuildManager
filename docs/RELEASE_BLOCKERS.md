@@ -1,7 +1,9 @@
-# Release gates — 21.12.2026
+# Release gates — обновлено 22.12.2026
 
-Актуальное состояние — ROADMAP.md и [PR #26](https://github.com/dreamkinRU/drmBuildManager/pull/26/checks).
-История прежних gates находится в Git (main 0b6df2de).
+Актуальное состояние — ROADMAP.md. 22.12.2026: PR #26 влит в `main`
+(merge-коммит `6566362`, head `af45ecb`) по явному решению владельца; merge
+**не закрывает** открытые gates таблицы ниже. Доказательства в таблице —
+снимок на 21.12.2026; история прежних gates находится в Git (main 0b6df2de).
 
 | Gate | Актуальное состояние (21.12.2026) |
 |---|---|
