@@ -10,6 +10,19 @@ inputs:
   phase:
     description: 'restore или save'
     required: true
+  git-hit:
+    description: 'Restore result from the earlier invocation'
+    default: 'false'
+  compact-hit:
+    description: 'Restore result from the earlier invocation'
+    default: 'false'
+outputs:
+  git-hit:
+    description: 'Exact Git mirror hit'
+    value: ${{ steps.studio-git.outputs.cache-hit }}
+  compact-hit:
+    description: 'Exact compact tools hit'
+    value: ${{ steps.compact-tools.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -21,7 +34,7 @@ runs:
         path: ${{ runner.temp }}/studio-git.git
         key: studio-git-v1-${{ hashFiles('profiles/drmllmstudio/profile.json') }}
     - name: Save Studio git mirror
-      if: inputs.phase == 'save' && steps.studio-git.outputs.cache-hit != 'true'
+      if: inputs.phase == 'save' && inputs.git-hit != 'true'
       uses: actions/cache/save@v5
       with:
         path: ${{ runner.temp }}/studio-git.git
@@ -48,7 +61,7 @@ runs:
           portable-dist/compact-vulkan-win-x64.zip.json
         key: compact-tools-v1-${{ runner.os }}-${{ hashFiles('tests/native/compact-clang.ps1', 'tests/native/compact-vulkan.ps1', 'tests/native/prepare-studio.ps1', 'profiles/drmllmstudio/profile.json') }}
     - name: Save compact compiler packages
-      if: inputs.phase == 'save' && steps.compact-tools.outputs.cache-hit != 'true'
+      if: inputs.phase == 'save' && inputs.compact-hit != 'true'
       uses: actions/cache/save@v5
       with:
         path: |
