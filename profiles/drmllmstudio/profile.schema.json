@@ -76,6 +76,16 @@
           },
           "execution": {
             "const": "NOT RUN"
+          },
+          "component": {
+            "enum": [
+              "frontend",
+              "worker",
+              "desktop"
+            ]
+          },
+          "productionOnly": {
+            "type": "boolean"
           }
         },
         "allOf": [

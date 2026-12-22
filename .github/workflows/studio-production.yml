@@ -1,7 +1,7 @@
 name: Studio production acceptance
 on:
   pull_request:
-    types: [labeled]
+    types: [labeled, synchronize, reopened]
   workflow_dispatch:
     inputs:
       parallelism:
@@ -14,15 +14,15 @@ on:
         type: boolean
         default: false
       publish_update:
-        description: 'Publish the rolling latest app update after acceptance'
+        description: 'Publish the prerelease preview channel after acceptance (never stable)'
         type: boolean
         default: false
 concurrency:
-  group: studio-production-${{ github.event.pull_request.number || github.ref }}
+  group: studio-production-${{ github.event.label.name == 'verify-preview-update' && 'verify' || 'build' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 jobs:
   portable:
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'product-acceptance' || github.event.label.name == 'publish-app-update'
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && contains(github.event.pull_request.labels.*.name, 'product-acceptance'))
     permissions:
       contents: write
       actions: read
@@ -32,6 +32,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Test pinned Studio cache invalidation
         run: python tests/native/test-studio-times.py
       - name: Validate frontend syntax
@@ -63,7 +65,7 @@ jobs:
                 core.info('Reusing ' + name + ' from ' + run.html_url)
                 return
               }
-              if (!runs.some(r => r.status !== 'completed') || attempt === 60) break
+              if ((runs.length && !runs.some(r => r.status !== 'completed')) || attempt === 60) break
               await new Promise(resolve => setTimeout(resolve, 20000))
             }
             throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
@@ -92,6 +94,9 @@ jobs:
       - name: Prepare pinned Studio and compiler tools
         shell: pwsh
         run: ./tests/native/prepare-studio.ps1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.23.5' # Exact version from pinned Studio 690bdbb2 .github/ci/node-version
       - name: Identify runner image for native outputs
         shell: pwsh
         run: |
@@ -125,22 +130,7 @@ jobs:
         uses: ./.github/actions/dbm-cache
         with:
           phase: save
-      - name: Locate Tauri NSIS tools for the pinned CLI
-        id: nsis
-        shell: pwsh
-        run: |
-          $profile = Get-Content portable-dist/profiles/drmllmstudio/profile.json -Raw | ConvertFrom-Json
-          $cli = @($profile.steps | ForEach-Object { $_.args } | Where-Object { $_ -match '^--package=@tauri-apps/cli@[0-9]+\.[0-9]+\.[0-9]+$' })
-          if ($cli.Count -ne 1) { throw 'Expected one pinned Tauri CLI version' }
-          "version=$($cli[0].Split('@')[-1])" >> $env:GITHUB_OUTPUT
-          "path=$(Join-Path $env:LOCALAPPDATA 'tauri/NSIS')" >> $env:GITHUB_OUTPUT
-      - name: Cache NSIS compiler and Tauri plugin
-        id: nsis-cache
-        uses: actions/cache@v5
-        with:
-          path: ${{ steps.nsis.outputs.path }}
-          key: studio-nsis-v1-${{ runner.os }}-${{ runner.arch }}-tauri-${{ steps.nsis.outputs.version }}
-      - name: Prepare CI profile and require a freshly bundled installer
+      - name: Prepare CI profile and verify generated inputs
         env:
           MATCHED_TARGET: ${{ steps.studio-target.outputs.cache-hit == 'true' }}
         shell: pwsh
@@ -151,13 +141,11 @@ jobs:
             if ($step.env -and $step.env.CMAKE_BUILD_PARALLEL_LEVEL) { $step.env.CMAKE_BUILD_PARALLEL_LEVEL='${{ env.BUILD_PARALLELISM }}' }
           }
           $tauri=Join-Path $env:DBM_CI_GUI_WORKSPACE 'apps/desktop/src-tauri'
-          $bundle=Join-Path $tauri 'target/release/bundle/nsis'
-          if (Test-Path $bundle) { Get-ChildItem $bundle -File -Filter '*.exe' | Remove-Item -Force }
           # Capture the inputs before Cargo consumes them. The later Tauri CLI
           # packaging step can rewrite Cargo.toml in this disposable checkout.
           $mode=if ($env:MATCHED_TARGET -eq 'true') { 'check' } else { 'record' }
           $script=(Resolve-Path tests/native/restore-studio-times.py).Path
-          $guard=@{operation='process';cwd='.';executable='python';args=@($script,'.',(Resolve-Path $path).Path,$mode)}
+          $guard=@{operation='process';cwd='.';executable='python';component='desktop';args=@($script,'.',(Resolve-Path $path).Path,$mode)}
           $profile.steps=@(foreach ($step in $profile.steps) {
             if ($step.executable -eq 'cargo' -and $step.args -contains 'test') { $guard }
             if ($mode -eq 'check' -and $step.cwd -eq 'apps/desktop/src-tauri' -and $step.executable -eq 'cargo' -and ($step.args -contains 'test' -or $step.args -contains 'build')) {
@@ -166,6 +154,9 @@ jobs:
             $step
           })
           [IO.File]::WriteAllText((Resolve-Path $path).Path,($profile | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+      - name: Bootstrap MSVC x64 and export verified SDK environment
+        shell: pwsh
+        run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
       - name: Build and launch actual Studio through GUI
         env:
           CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
@@ -178,18 +169,12 @@ jobs:
             $timer.Stop()
             @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
           }
-      - name: Record Studio compilation and NSIS download counts
+      - name: Record Studio compilation counts
         id: metrics
         shell: pwsh
         env:
-          NSIS_ROOT: ${{ steps.nsis.outputs.path }}
           TARGET_HIT: ${{ steps.studio-target.outputs.cache-hit == 'true' }}
-          NSIS_HIT: ${{ steps.nsis-cache.outputs.cache-hit }}
         run: |
-          $tools = foreach ($name in 'makensis.exe','Plugins/x86-unicode/additional/nsis_tauri_utils.dll') {
-            $file = Join-Path $env:NSIS_ROOT $name
-            @{file=$name; sha256=(Get-FileHash -LiteralPath $file -ErrorAction Stop).Hash}
-          }
           $log = Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
           if (!$log) { throw 'Missing Studio build log' }
           $lines = Get-Content -LiteralPath $log.FullName
@@ -200,18 +185,15 @@ jobs:
             timings=@($lines -match '^\[timing\]')
             dirty=@($lines -match 'Dirty drm-|stale:|dirty for|fingerprint error' | Select-Object -First 30)
             compile_steps=@($lines -match '\bCompiling\s')
-            nsis_hit=($env:NSIS_HIT -eq 'true')
-            nsis_downloads=@($lines -match 'Downloading .*nsis').Count
             cargo_downloaded=@($lines -match '\bDownloaded\s').Count
             cargo_compiling=@($lines -match '\bCompiling\s').Count
             gui_seconds=(Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json).seconds
-            tools=$tools
           }
           if ($lines -match 'Verified [0-9]+ generated inputs against cached SHA256 manifest') {
             'verified=true' >> $env:GITHUB_OUTPUT
           }
           $metrics | ConvertTo-Json -Depth 4 | Tee-Object -FilePath portable-dist/studio-cache.json
-          "NSIS hit=$($metrics.nsis_hit), downloads=$($metrics.nsis_downloads), Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
+          "Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
       - name: Measure immediate repeat build through GUI
         if: inputs.repeat == true
         shell: pwsh
@@ -230,7 +212,7 @@ jobs:
           }
       - name: Verify five sequential production acceptance gates
         shell: pwsh
-        run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE
+        run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE -VerifyPortableRuntime
       - name: Bind generated Tauri permissions to the accepted target
         if: steps.studio-target.outputs.cache-hit != 'true'
         shell: pwsh
@@ -286,36 +268,162 @@ jobs:
           name: accepted-builder-portable
           path: portable-dist/drmBuildManager-Portable-win-x64.zip
           if-no-files-found: error
-      - name: Publish rolling direct EXE update without ZIP
-        if: success() && (inputs.publish_update == true || github.event.label.name == 'publish-app-update')
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: builder-preview-update-${{ github.event.pull_request.head.sha || github.sha }}
+          path: update-channel/
+          if-no-files-found: error
+      # Stable/latest is never touched by this workflow. Publication is explicit;
+      # normal labeled acceptance and synchronize events only produce artifacts.
+      - name: Publish prerelease preview direct update
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.publish_update == true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $sha='${{ github.event.pull_request.head.sha || github.sha }}'
-          $notes="Direct EXE update; no ZIP required. Source SHA: $sha"
-          $view = gh release view latest --repo $env:GITHUB_REPOSITORY 2>&1
+          $notes="Preview only. Source SHA: $sha. Physical Windows acceptance pending."
+          $view=gh release view preview --repo $env:GITHUB_REPOSITORY --json isPrerelease 2>&1
           if ($LASTEXITCODE -eq 0) {
-            Write-Output 'Updating the existing latest channel'
+            if (!(($view | ConvertFrom-Json).isPrerelease)) { throw 'Refusing to overwrite a non-prerelease preview tag' }
           } elseif ($view -match 'release not found|Not Found|HTTP 404') {
-            gh release create latest --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager latest' --notes $notes
-            if ($LASTEXITCODE) { throw 'Could not create latest release' }
-          } else {
-            throw "Could not inspect latest release: $view"
-          }
-          gh release upload latest --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
-          if ($LASTEXITCODE) { throw 'Could not upload update payload' }
-          gh release upload latest --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
-          if ($LASTEXITCODE) { throw 'Could not upload update manifest' }
-          gh release edit latest --repo $env:GITHUB_REPOSITORY --title 'drmBuildManager latest' --notes $notes
-          if ($LASTEXITCODE) { throw 'Could not update latest release notes' }
+            gh release create preview --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager Preview' --notes $notes
+            if ($LASTEXITCODE) { throw 'Could not create preview release' }
+          } else { throw "Could not inspect preview release: $view" }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
+          gh release edit preview --repo $env:GITHUB_REPOSITORY --prerelease --latest=false --notes $notes
+          if ($LASTEXITCODE) { throw 'Could not update preview notes' }
       - name: Cache hit/miss report
         if: always()
         shell: pwsh
         run: |
           $targetHit = '${{ steps.studio-target.outputs.cache-hit }}'
-          $nsisHit = '${{ steps.nsis-cache.outputs.cache-hit }}'
-          "cache report: target=$targetHit nsis=$nsisHit profileHash=${{ hashFiles('profiles/drmllmstudio/profile.json') }}" >> $env:GITHUB_STEP_SUMMARY
+          "cache report: target=$targetHit profileHash=${{ hashFiles('profiles/drmllmstudio/profile.json') }}" >> $env:GITHUB_STEP_SUMMARY
           if ($targetHit -ne 'true') {
-            Write-Host "::warning title=Target cache miss::Compiled Studio target was cold (target=$targetHit nsis=$nsisHit). If this profile hash was accepted before on the same runner image, the v6 key may have rotted."
+            Write-Host "::warning title=Target cache miss::Compiled Studio target was cold (target=$targetHit). If this profile hash was accepted before on the same runner image, the v6 key may have rotted."
           }
+
+  publish-preview:
+    # Explicit label approval uses the already accepted artifact, never repeats a native build.
+    if: github.event_name == 'pull_request' && (github.event.label.name == 'publish-preview-update' || github.event.label.name == 'verify-preview-update')
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Locate matching accepted Production artifact
+        id: accepted
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const head = context.payload.pull_request.head.sha
+            core.setOutput('sha', head)
+            const name = 'builder-preview-update-' + head
+            const {data} = await github.rest.actions.listWorkflowRunsForRepo({
+              ...context.repo, head_sha: head, per_page: 100
+            })
+            for (const run of data.workflow_runs.filter(r =>
+              r.path.split('@')[0] === '.github/workflows/studio-production.yml' &&
+              r.head_sha === head && r.conclusion === 'success' &&
+              r.head_repository?.full_name === process.env.GITHUB_REPOSITORY)) {
+              const {data} = await github.rest.actions.listWorkflowRunArtifacts({...context.repo, run_id: run.id, name})
+              if (!data.artifacts.some(a => a.name === name && !a.expired)) continue
+              core.setOutput('run', String(run.id))
+              core.setOutput('name', name)
+              return
+            }
+            throw Error('Matching successful Production artifact not found; no release was changed')
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.accepted.outputs.run }}
+          name: ${{ steps.accepted.outputs.name }}
+          path: update-channel
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50843013306
+          name: builder-preview-update-99eca4d21a890e7d2adf4a58c997523166bb564b
+          path: baseline-channel
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+      - name: Verify accepted payload and release approval
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.accepted.outputs.sha }}
+          CURRENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          LABEL: ${{ github.event.label.name }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
+          ./tests/packaging/verify-update-manifest.ps1 -Destination baseline-channel
+          $manifest=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
+          $baseline=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
+          if ($manifest.sourceSha -ne $env:HEAD_SHA -or $manifest.version -ne '0.1.7' -or $baseline.version -ne '0.1.6') { throw 'Unexpected release candidate or baseline' }
+          $pr=gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:PR" | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$pr.draft -or $pr.head.sha -ne $env:CURRENT_HEAD -or $env:LABEL -notin $pr.labels.name) { throw 'Release approval or HEAD changed' }
+      - name: Publish accepted v0.1.7 prerelease only
+        if: github.event.label.name == 'publish-preview-update'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $notes="Preview v0.1.7 only. Source SHA: $env:HEAD_SHA. Physical Windows 10 acceptance pending."
+          $view=gh release view preview --repo $env:GITHUB_REPOSITORY --json isPrerelease,isDraft 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            if (!(($view | ConvertFrom-Json).isPrerelease)) { throw 'Refusing to overwrite a non-prerelease preview tag' }
+          } elseif ($view -match 'release not found|Not Found|HTTP 404') {
+            gh release create preview --draft --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $env:HEAD_SHA --title 'drmBuildManager Preview v0.1.7' --notes $notes
+            if ($LASTEXITCODE) { throw 'Could not create preview draft' }
+          } else { throw "Could not inspect preview release: $view" }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
+          gh release edit preview --repo $env:GITHUB_REPOSITORY --draft=false --prerelease --latest=false --title 'drmBuildManager Preview v0.1.7' --notes $notes
+          if ($LASTEXITCODE) { throw 'Could not publish preview' }
+          gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
+          if ($LASTEXITCODE) { throw 'Could not download published assets' }
+          ./tests/packaging/verify-update-manifest.ps1 -Destination published-channel
+          foreach ($file in Get-ChildItem update-channel -File) {
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
+          }
+      - name: Verify published release without uploading again
+        if: github.event.label.name == 'verify-preview-update'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
+          if ($LASTEXITCODE) { throw 'Could not download published assets' }
+          ./tests/packaging/verify-update-manifest.ps1 -Destination published-channel
+          foreach ($file in Get-ChildItem update-channel -File) {
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
+          }
+      - name: Real published payload replacement and restart using production helper
+        shell: pwsh
+        run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-helper-evidence.json helper
+      - name: Actual v0.1.6 to v0.1.7 network update in WebView2
+        if: always() && !cancelled()
+        shell: pwsh
+        run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-update-evidence.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: preview-network-update-evidence
+          path: |
+            preview-update-evidence.json
+            preview-helper-evidence.json
+          if-no-files-found: warn

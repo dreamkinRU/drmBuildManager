@@ -3,6 +3,7 @@ use serde::{Serialize,Deserialize};
 use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Write},time::Duration,collections::HashMap};
 use tauri::{Emitter,Manager};
 mod app_update;
+mod build_graph;
 
 
 #[cfg(windows)]
@@ -117,9 +118,11 @@ mod process_tree {
 struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool }
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
-struct Settings { theme:String, output_directory:String, close_on_success:bool, #[serde(default)] native_jobs:u8 }
+struct Settings { theme:String, output_directory:String, close_on_success:bool, #[serde(default)] native_jobs:u8,
+    #[serde(default)] production_build:bool, #[serde(default)] preview_updates:bool }
+
 impl Default for Settings {
-    fn default()->Self { Self{theme:"dark".into(),output_directory:String::new(),close_on_success:false,native_jobs:0} }
+    fn default()->Self { Self{theme:"dark".into(),output_directory:String::new(),close_on_success:false,native_jobs:0,production_build:false,preview_updates:false} }
 }
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
@@ -139,7 +142,21 @@ fn inspect(workspace:String)->Result<Project,String> {
     let root=PathBuf::from(git(&path,&["rev-parse","--show-toplevel"])?).canonicalize().map_err(|e|e.to_string())?;
     if path!=root{return Err("Выберите корневую папку Git-репозитория".into())}
     let origin=git(&path,&["remote","get-url","origin"]).unwrap_or_else(|_|"Локальный репозиторий".into());
-    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty:!git(&path,&["--no-optional-locks","status","--porcelain"])?.is_empty()})
+    let dirty=source_dirty(&path,&origin)?;
+    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty})
+}
+// Generated Studio paths are not user edits. Tracked changes are NEVER ignored.
+fn source_dirty(root:&Path, origin:&str)->Result<bool,String>{
+    if !git(root,&["status","--porcelain","--untracked-files=no"])?.is_empty(){return Ok(true)}
+    let origin=origin.to_ascii_lowercase();
+    let repo=origin.trim_end_matches('/').trim_end_matches(".git");
+    let studio=repo== "https://github.com/dreamkinru/drmllmstudio" || repo=="git@github.com:dreamkinru/drmllmstudio" || repo=="ssh://git@github.com/dreamkinru/drmllmstudio";
+    let builder=repo=="https://github.com/dreamkinru/drmbuildmanager" || repo=="git@github.com:dreamkinru/drmbuildmanager" || repo=="ssh://git@github.com/dreamkinru/drmbuildmanager";
+    let untracked=git(root,&["ls-files","--others","--exclude-standard"])?;
+    Ok(untracked.lines().any(|p| !(studio && (p.starts_with(".dbm-vk/") ||
+        p=="apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe" ||
+        p.starts_with("apps/desktop/src-tauri/permissions/")) || builder && p.starts_with("portable-next/target/"))))
+
 }
 #[tauri::command]
 async fn git_revisions(workspace:String)->Result<Vec<String>,String>{
@@ -243,7 +260,16 @@ fn config_file(file:&str)->Result<PathBuf,String>{
 }
 fn write_json<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
     let bytes=serde_json::to_vec_pretty(value).map_err(|e|e.to_string())?;
-    std::fs::write(path,bytes).map_err(|e|e.to_string())
+    let parent=path.parent().ok_or("Нет родительского каталога JSON")?;
+    let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
+    let tmp=parent.join(format!(".dbm-json-{}-{nonce}.part",std::process::id()));
+    let result=(||->std::io::Result<()>{
+        let mut f=std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        f.write_all(&bytes)?;f.sync_all()?;drop(f);
+        std::fs::rename(&tmp,path)
+    })();
+    if result.is_err(){let _=std::fs::remove_file(&tmp);}
+    result.map_err(|e|e.to_string())
 }
 #[tauri::command]
 fn runtime_info()->String { format!("{} / {}",std::env::consts::OS,std::env::consts::ARCH) }
@@ -341,10 +367,13 @@ struct BuildProfile {
     #[serde(default)] source_ref:Option<String>,
     steps:Vec<BuildStep>,
     outputs:Vec<BuildOutput>,
+    #[serde(default)] prerequisites:HashMap<String,String>,
 }
 impl BuildProfile {
     fn matches_repository(&self,origin:&str)->bool {
-        let Some(expected)=&self.repository else{return true};
+        let Some(expected)=&self.repository else{
+            return cfg!(test) || (std::env::var("CI").as_deref()==Ok("true") && std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some())
+        };
         let normalize=|value:&str|{
             let normalized=value.trim().to_ascii_lowercase();
             normalized.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/').to_string()
@@ -374,7 +403,8 @@ impl BuildProfile {
 }
 #[derive(Deserialize)]
 struct BuildOutput {kind:String,path:String}
-#[derive(Deserialize)]
+#[derive(Deserialize,Serialize)]
+#[serde(rename_all="camelCase")]
 struct BuildStep {
     operation:String,cwd:String,
     #[serde(default)] executable:String,
@@ -382,6 +412,8 @@ struct BuildStep {
     #[serde(default)] env:HashMap<String,String>,
     #[serde(default)] to:String,
     #[serde(default)] from:String,
+    #[serde(default)] component:String,
+    #[serde(default)] production_only:bool,
 }
 fn emit(app:&tauri::AppHandle,kind:&str,message:String,step:usize){
     let _=app.emit("builder-event",BuildEvent{kind:kind.to_string(),message,step});
@@ -645,11 +677,14 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     let project=inspect(workspace)?;
     let root=PathBuf::from(&project.workspace);
     notify("info",format!("Чтение профиля: {}",profile_id),0);
-    let mut build=read_profile(&profile_id)?;
-    if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
     let profile_path=profile_file(&profile_id)?;
-    let profile_sha256=file_sha256(&profile_path)?;
-    let jobs=load_settings()?.native_jobs;
+    let bytes=std::fs::read(&profile_path).map_err(|e|e.to_string())?;
+    let profile_sha256=build_graph::digest(&bytes);
+    let mut build:BuildProfile=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+    if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
+    if build.repository.is_some() && project.dirty{return Err("Есть локальные изменения: требуется отдельный чистый worktree".into())}
+    let settings=load_settings()?;
+    let jobs=settings.native_jobs;
     if ![0,1,2,4].contains(&jobs){return Err("Некорректное число задач в настройках".into())}
     for step in &mut build.steps {
         if jobs!=0 && step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") {
@@ -688,11 +723,29 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         sink(kind,message,step);
     });
     reporter("info",format!("Профиль {} · Журнал сборки: {}",profile_id,log_path.display()),0);
-    let mut result=execute_profile(&root,&build,state,launch,reporter.clone());
+    // Previous local output without a matching verified receipt is never accepted
+    // merely because the file exists. Keep it in a per-run backup, not delete it.
+    let mut result=(||->Result<(),String>{
+        if build.steps.iter().all(|s|s.component.is_empty()) && !build.outputs.is_empty() &&
+            verified_receipt(&project,&profile_id,&profile_sha256,&build).is_err(){
+            let backup=if build.repository.is_some(){root.join("portable-next/target/dbm-backups").join(&run_id)}else{config_file("cache")?.join("backups").join(&run_id)};
+            for output in &build.outputs {
+                if !output.path.ends_with("/*.exe"){build_graph::quarantine(&root,&output.path,&backup)?;}
+            }
+        }
+        execute_profile(&root,&build,state.clone(),false,reporter.clone())
+    })();
     if result.is_ok(){
         match file_sha256(&profile_path){
             Ok(current) if current==profile_sha256=>{},
             Ok(_)=>result=Err("Профиль изменился во время сборки; результаты не приняты".into()),
+            Err(error)=>result=Err(error)
+        }
+    }
+    if result.is_ok(){
+        match inspect(project.workspace.clone()){
+            Ok(current) if current.sha==project.sha && (build.repository.is_none() || !current.dirty)=>{},
+            Ok(_)=>result=Err("Исходники изменились во время сборки; результат не принят".into()),
             Err(error)=>result=Err(error)
         }
     }
@@ -722,7 +775,8 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             "artifacts":artifacts,
             "log":log_path.to_string_lossy(),
             "error":error,
-            "toolVersionsStatus":"NOT RUN",
+            "toolVersionsStatus":if snapshot.iter().any(|e|e["kind"]=="toolchain"){"RECORDED"}else{"NOT RUN"},
+            "toolVersions":snapshot.iter().filter(|e|e["kind"]=="toolchain").map(|e|e["message"].clone()).collect::<Vec<_>>(),
             "productAcceptance":"NOT RUN"
         });
         write_json(&manifest_path,&manifest).map_err(|error|format!("Запись манифеста запуска {}: {error}",manifest_path.display()))
@@ -740,6 +794,31 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     if let Some(error)=write_error.lock().map_err(|e|e.to_string())?.take(){
         result=merge_run_error(result,format!("Ошибка сохранения журнала: {error}"));
         if manifest_written{let _=std::fs::remove_file(&manifest_path);}
+    }
+    if result.is_ok() && launch {
+        result=(||->Result<(),String>{
+            if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Сборка остановлена".into())}
+            let current=inspect(project.workspace.clone())?;
+            if current.sha!=project.sha || (build.repository.is_some()&&current.dirty) || file_sha256(&profile_path)?!=profile_sha256{
+                return Err("Исходники или профиль изменились перед запуском".into())
+            }
+            verified_receipt(&current,&profile_id,&profile_sha256,&build)?;
+            let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
+            let executable=safe_relative(&root,&output.path)?;
+            if executable.extension().and_then(|v|v.to_str()).map(|v|!v.eq_ignore_ascii_case("exe")).unwrap_or(true){return Err("Результат не является EXE".into())}
+            Command::new(&executable).current_dir(executable.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|format!("Ошибка запуска: {e}"))?;
+            reporter("info",format!("Запущен {}",executable.display()),build.steps.len());
+            Ok(())
+        })();
+        if result.is_err(){
+            reporter("error",format!("Launch rejected: {}",result.as_ref().err().unwrap()),build.steps.len());
+            let _=std::fs::remove_file(&manifest_path);
+            let _=write_manifest(&result,&snapshot);
+        }
+    }
+    if result.is_err() && build.steps.iter().any(|s|!s.component.is_empty()){
+        // Only receipt metadata is invalidated, not the native target cache.
+        if let Ok(path)=safe_relative(&root,"apps/desktop/src-tauri/target/dbm-graph-v1.json"){let _=std::fs::remove_file(path);}
     }
     result
 }
@@ -768,6 +847,123 @@ fn log_lines<R:std::io::Read>(reader:R,report:Reporter,step:usize){
         }
     }
 }
+
+#[cfg(windows)]
+fn preflight_log_lines<R:std::io::Read>(reader:R,report:Reporter,phase:Arc<Mutex<String>>){
+    let mut buffered=BufReader::new(reader);
+    let mut buf=Vec::new();
+    loop{
+        buf.clear();
+        match buffered.read_until(b'\n',&mut buf){
+            Ok(0)=>break,
+            Ok(_)=>{
+                let line=decode_output(&buf);
+                if let Some(stage)=line.strip_prefix("DBM_PHASE:"){
+                    let stage=stage.trim();
+                    if !stage.is_empty(){
+                        if let Ok(mut current)=phase.lock(){*current=stage.to_owned();}
+                        report("info",format!("Подготовка инструментов · {stage}"),0);
+                    }
+                }else if !line.is_empty(){report("log",line,0);}
+            }
+            Err(error)=>{
+                report("error",format!("Чтение журнала подготовки инструментов: {error}"),0);
+                break
+            }
+        }
+    }
+}
+#[cfg(windows)]
+fn run_preflight(cmd:&mut Command,state:&Arc<Mutex<JobState>>,report:&Reporter,label:&str,timeout:Duration)->Result<(),String>{
+    if state.lock().map_err(|e|e.to_string())?.cancel{return Err(format!("{label} остановлена пользователем до запуска"))}
+    report("info",format!("{label}: запуск изолированного процесса; кэши не очищаются"),0);
+    let (mut child,job)=process_tree::Job::spawn(cmd).map_err(|e|format!("{label}: запуск PowerShell: {e}"))?;
+    let phase=Arc::new(Mutex::new("инициализация PowerShell".to_owned()));
+    let mut readers=Vec::new();
+    if let Some(out)=child.stdout.take(){
+        let r=report.clone();let p=phase.clone();
+        readers.push(std::thread::spawn(move||preflight_log_lines(out,r,p)));
+    }
+    if let Some(out)=child.stderr.take(){
+        let r=report.clone();let p=phase.clone();
+        readers.push(std::thread::spawn(move||preflight_log_lines(out,r,p)));
+    }
+    let started=std::time::Instant::now();
+    let mut last_beat=std::time::Instant::now();
+    let status=loop{
+        let cancel=state.lock().map_err(|e|e.to_string())?.cancel;
+        if cancel||started.elapsed()>timeout{
+            let timed_out=!cancel;
+            let phase=phase.lock().map(|p|p.clone()).unwrap_or_default();
+            let terminated=job.terminate();
+            let _=child.kill();
+            let _=child.wait();
+            for reader in readers{let _=reader.join();}
+            if let Err(error)=terminated{report("error",format!("Остановка дочерних процессов: {error}"),0);}
+            let elapsed=started.elapsed().as_secs();
+            if timed_out {
+                return Err(format!("{label}: таймаут через {elapsed} с; последняя операция: {phase}"))
+            }
+            return Err(format!("{label} остановлена пользователем через {elapsed} с; последняя операция: {phase}"))
+        }
+        if let Some(status)=child.try_wait().map_err(|e|e.to_string())?{break status}
+        if last_beat.elapsed()>=Duration::from_secs(5){
+            let phase=phase.lock().map(|p|p.clone()).unwrap_or_default();
+            report("info",format!("{label}: {} с · выполняется: {phase}",started.elapsed().as_secs()),0);
+            last_beat=std::time::Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    for reader in readers{let _=reader.join();}
+    if !status.success(){
+        let phase=phase.lock().map(|p|p.clone()).unwrap_or_default();
+        return Err(format!("{label}: сбой {status}; последняя операция: {phase}"))
+    }
+    report("info",format!("{label}: PASS за {} с",started.elapsed().as_secs()),0);
+    Ok(())
+}
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn preflight_reports_phase_and_cancels_user_job(){
+    let state=Arc::new(Mutex::new(JobState::default()));
+    let messages=Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured=messages.clone();
+    let report:Reporter=Arc::new(move|_,message,_|captured.lock().unwrap().push(message));
+    let mut cmd=Command::new("powershell.exe");
+    cmd.args(["-NoProfile","-NonInteractive","-Command","Write-Output 'DBM_PHASE:Rust toolchain'; Start-Sleep -Seconds 30"])
+       .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let stopper=state.clone();
+    let observed=messages.clone();
+    let signal=std::thread::spawn(move||{
+        let start=std::time::Instant::now();
+        while start.elapsed()<Duration::from_secs(12) {
+            if observed.lock().unwrap().iter().any(|message|message.contains("Rust toolchain")){break}
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stopper.lock().unwrap().cancel=true;
+    });
+    let started=std::time::Instant::now();
+    let error=run_preflight(&mut cmd,&state,&report,"Toolchain regression",Duration::from_secs(20)).unwrap_err();
+    signal.join().unwrap();
+    assert!(error.contains("остановлена пользователем"),"{error}");
+    assert!(error.contains("Rust toolchain"),"{error}");
+    assert!(started.elapsed()<Duration::from_secs(17),"Stop did not terminate native job");
+    assert!(messages.lock().unwrap().iter().any(|m|m.contains("Rust toolchain")));
+}
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn preflight_timeout_reports_active_stage(){
+    let state=Arc::new(Mutex::new(JobState::default()));
+    let report:Reporter=Arc::new(|_,_,_|{});
+    let mut cmd=Command::new("powershell.exe");
+    cmd.args(["-NoProfile","-NonInteractive","-Command","Write-Output 'DBM_PHASE:Network probe'; Start-Sleep -Seconds 30"])
+       .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let error=run_preflight(&mut cmd,&state,&report,"Toolchain timeout test",Duration::from_millis(3500)).unwrap_err();
+    assert!(error.contains("таймаут")&&error.contains("Network probe"),"{error}");
+}
+
 fn merge_run_error(result:Result<(),String>,error:String)->Result<(),String>{
     match result{Ok(())=>Err(error),Err(original)=>Err(format!("{original}; {error}"))}
 }
@@ -793,23 +989,48 @@ fn manifest_steps(build:&BuildProfile,events:&[serde_json::Value],result:&Result
         let started=start(number);
         let finished=timing(number);
         let last=events.iter().filter(|event|event["step"].as_u64()==Some(number as u64)).last();
-        let (status,duration)=match(started,finished){
+        let omitted=events.iter().find(|e|e["step"].as_u64()==Some(number as u64) && (e["kind"]=="cached"||e["kind"]=="skipped"));
+        let (status,duration)=if let Some(e)=omitted {
+            (if e["kind"]=="cached"{"CACHED"}else{"SKIPPED"},Some(0))
+        }else{match(started,finished){
             (None,_)=>("NOT RUN",None),
             (Some(_),Some(end))=>("PASS",Some(end["elapsedMs"].as_u64().unwrap_or(0).saturating_sub(started.unwrap()["elapsedMs"].as_u64().unwrap_or(0)))),
             (Some(begin),None) if cancelled&&first_incomplete==Some(number)=>("CANCELLED",Some(last.and_then(|event|event["elapsedMs"].as_u64()).unwrap_or(0).saturating_sub(begin["elapsedMs"].as_u64().unwrap_or(0)))),
             (Some(begin),None)=>("FAIL",Some(last.and_then(|event|event["elapsedMs"].as_u64()).unwrap_or(0).saturating_sub(begin["elapsedMs"].as_u64().unwrap_or(0))))
-        };
+        }};
         let exit_code=if step.operation=="process"{if status=="PASS"{serde_json::json!(0)}else{process_exit_code(error,number)}}else{serde_json::Value::Null};
         serde_json::json!({"operation":step.operation.clone(),"executable":step.executable.clone(),"args":step.args.clone(),"cwd":step.cwd.clone(),"status":status,"exitCode":exit_code,"durationMs":duration})
     }).collect()
 }
 fn file_sha256(path:&Path)->Result<String,String>{
-    let output=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",r#"$path=$env:DBM_HASH_PATH; try{if([string]::IsNullOrWhiteSpace($path)){exit 2}; $stream=[System.IO.File]::OpenRead($path); $sha=[System.Security.Cryptography.SHA256]::Create(); try{$hash=$sha.ComputeHash($stream)}finally{$sha.Dispose();$stream.Dispose()}; [System.BitConverter]::ToString($hash).Replace('-','').ToLowerInvariant()}catch{[Console]::Error.WriteLine($_.Exception.Message); exit 1}"#])
-        .env("DBM_HASH_PATH",path).output().map_err(|error|format!("SHA-256 {}: {error}",path.display()))?;
-    if !output.status.success(){return Err(format!("SHA-256 {}: {}",path.display(),String::from_utf8_lossy(&output.stderr).trim()))}
-    let hash=String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
-    if hash.len()!=64||!hash.bytes().all(|byte|byte.is_ascii_hexdigit()){return Err(format!("SHA-256 {}: некорректный ответ PowerShell",path.display()))}
-    Ok(hash)
+    use sha2::{Digest,Sha256};
+    use std::io::Read;
+    let mut file=std::fs::File::open(path).map_err(|e|format!("SHA-256 {}: {e}",path.display()))?;
+    let mut hasher=Sha256::new();
+    let mut buffer=[0u8;65536];
+    loop{let len=file.read(&mut buffer).map_err(|e|e.to_string())?;if len==0{break}hasher.update(&buffer[..len]);}
+    Ok(hasher.finalize().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""))
+}
+// Select the latest matching run, including failures. A failure invalidates
+// launch eligibility, and every artifact hash is rechecked before a launch.
+fn verified_receipt(project:&Project,profile_id:&str,profile_hash:&str,build:&BuildProfile)->Result<(),String>{
+    let logs=config_file("logs")?;
+    let mut candidates=std::fs::read_dir(logs).map_err(|_|"Нет подтверждённой сборки; сначала соберите приложение".to_string())?
+        .filter_map(Result::ok).map(|e|e.path()).filter(|p|p.file_name().is_some_and(|n|n.to_string_lossy().ends_with(".manifest.json"))).collect::<Vec<_>>();
+    candidates.sort();candidates.reverse();
+    for path in candidates{
+        let record:serde_json::Value=match std::fs::read(&path).ok().and_then(|b|serde_json::from_slice(&b).ok()){Some(v)=>v,None=>continue};
+        if record["source"]["workspace"].as_str()!=Some(project.workspace.as_str()) || record["profile"]["id"].as_str()!=Some(profile_id){continue}
+        if record["status"]!="PASS" || record["source"]["sha"].as_str()!=Some(project.sha.as_str()) ||
+           record["profile"]["sha256"].as_str()!=Some(profile_hash) || (build.repository.is_some()&&project.dirty) {
+            return Err("Последняя сборка не соответствует текущим исходникам и профилю".into())
+        }
+        let current=collect_artifacts(verify_outputs(Path::new(&project.workspace),&build.outputs)?)?;
+        if record["artifacts"]!=serde_json::json!(current){return Err("Артефакты изменились после сборки".into())}
+        if !record["log"].as_str().is_some_and(|v|Path::new(v).is_file()){return Err("Журнал подтверждённой сборки отсутствует".into())}
+        return Ok(())
+    }
+    Err("Нет подтверждённой сборки для проекта и профиля".into())
 }
 fn collect_artifacts(outputs:Vec<(PathBuf,u64)>)->Result<Vec<serde_json::Value>,String>{
     outputs.into_iter().map(|(path,bytes)|{
@@ -864,12 +1085,18 @@ fn discover_clang(hint:&str)->Option<PathBuf>{
 }
 #[cfg(windows)]
 fn prepare_clang(hint:&str,state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<PathBuf,String>{
-    if let Some(p)=discover_clang(hint){return Ok(p)}
+    report("info","Toolchain: проверка установленного libclang и локального кэша".into(),0);
+    if let Some(p)=discover_clang(hint){
+        report("info",format!("libclang найден: {} (скачивание пропущено)",p.display()),0);
+        return Ok(p)
+    }
     let base=config_file("dependencies")?;
     std::fs::create_dir_all(&base).map_err(|e|e.to_string())?;
     report("info","LLVM отсутствует. Загрузка Compact libclang 18.1.1 x64 (26.4 MB).".into(),0);
     let script=r#"
 $ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+Write-Output 'DBM_PHASE:LLVM: checking local cache'
 $root=$env:DBM_DEPENDENCIES
 $name='libclang-18.1.1'
 $dest=Join-Path $root $name
@@ -880,9 +1107,11 @@ try {
  $archive=Join-Path $stage 'libclang.zip'
  [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
  $ProgressPreference='SilentlyContinue'
- Invoke-WebRequest -UseBasicParsing -Uri 'https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl' -OutFile $archive
+ Write-Output 'DBM_PHASE:LLVM: downloading verified libclang 18.1.1'
+ Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri 'https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl' -OutFile $archive
  if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb'){throw 'libclang SHA256 mismatch'}
  $source=Join-Path $stage 'out'
+ Write-Output 'DBM_PHASE:LLVM: extracting verified archive'
  Expand-Archive -LiteralPath $archive -DestinationPath $source
  $dll=Get-ChildItem -LiteralPath $source -Recurse -File | Where-Object {$_.Name -in @('libclang.dll','clang.dll')} | Select-Object -First 1
  if(!$dll){throw ('Compact archive missing clang DLL; files: '+((Get-ChildItem -LiteralPath $source -Recurse -File | Select-Object -ExpandProperty Name) -join ', '))}
@@ -900,22 +1129,8 @@ try {
 "#;
     let mut cmd=Command::new("powershell.exe");
     cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&base).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|format!("Не удалось запустить portable LLVM: {e}"))?;
-    let mut readers=Vec::new();
-    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
-    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
-    let start=std::time::Instant::now();
-    let status=loop{
-        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(1800){
-            job.terminate()?;let _=child.wait();for t in readers{let _=t.join();}
-            return Err("Установка LLVM остановлена или истекло время ожидания".into())
-        }
-        if let Some(s)=child.try_wait().map_err(|e|e.to_string())?{break s}
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    for t in readers{let _=t.join();}
-    if !status.success(){return Err(format!("Portable LLVM: {status}"))}
-    discover_clang(hint).ok_or_else(||format!("LLVM libclang не найден после распаковки ({status})."))
+    run_preflight(&mut cmd,state,report,"Подготовка LLVM",Duration::from_secs(1800))?;
+    discover_clang(hint).ok_or_else(||"LLVM libclang не найден после распаковки".to_owned())
 }
 #[cfg(test)]
 #[test]
@@ -927,87 +1142,13 @@ fn clang_resolver_skips_missing_directory(){
     std::fs::remove_dir_all(root).unwrap();
 }
 #[cfg(windows)]
-fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<(),String>{
+fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter,native:bool,node_version:&str)->Result<(),String>{
     let deps=config_file("dependencies")?;
     std::fs::create_dir_all(&deps).map_err(|e|e.to_string())?;
-    let script=r#"
-$ErrorActionPreference='Stop'
-[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
-function Ensure-Tool($exe,$folder,$relative,$url,$sha,$nested){
- $dest=Join-Path $env:DBM_DEPENDENCIES $folder
- if(Test-Path (Join-Path $dest $relative)){return}
- if(Get-Command $exe -ErrorAction SilentlyContinue){return}
- $stage=Join-Path $env:DBM_DEPENDENCIES ([guid]::NewGuid().ToString())
- New-Item -ItemType Directory -Path $stage | Out-Null
- try {
-  $zip=Join-Path $stage 'tool.zip'
-  Write-Output "Downloading $exe"
-  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
-  if((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $sha){throw "$exe SHA256 mismatch"}
-  $out=Join-Path $stage 'out'
-  Write-Output "Verified $exe archive; extracting to $out"
-  New-Item -ItemType Directory -Path $out | Out-Null
-  & tar.exe -xf $zip -C $out
-  if($LASTEXITCODE -ne 0){throw "$exe extraction failed: $out"}
-  $source=$out
-  if($nested){$source=Join-Path $out $nested}
-  if(!(Test-Path (Join-Path $source $relative))){throw "$exe missing from archive"}
-  if(Test-Path $dest){$backup=$dest+".incomplete-"+[guid]::NewGuid().ToString(); Move-Item -LiteralPath $dest -Destination $backup; Write-Output "Preserved incomplete dependency: $backup"}
-  Move-Item -LiteralPath $source -Destination $dest
-  Write-Output "Ready: $dest"
- } catch {Write-Output ("Dependency failure: "+$_.ToString()+"; "+$_.ScriptStackTrace);throw} finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
-}
-$rust=Join-Path $env:DBM_DEPENDENCIES 'rust'
-if(!(Test-Path (Join-Path $rust 'bin\cargo.exe')) -and !(Get-Command cargo.exe -ErrorAction SilentlyContinue)){
- $stage=Join-Path $env:DBM_DEPENDENCIES ([guid]::NewGuid().ToString())
- New-Item -ItemType Directory -Path $stage | Out-Null
- try {
-  $url='https://static.rust-lang.org/dist/rust-1.100.1-x86_64-pc-windows-msvc.tar.xz'
-  $archive=Join-Path $stage 'rust.tar.xz'
-  Invoke-WebRequest -UseBasicParsing -Uri ($url+'.sha256') -OutFile ($archive+'.sha256')
-  $sha=((Get-Content -LiteralPath ($archive+'.sha256') -Raw).Trim() -split '\s+')[0]
-  if($sha -notmatch '^[a-fA-F0-9]{64}$'){throw 'Invalid Rust checksum'}
-  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
-  if((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $sha){throw 'Rust SHA256 mismatch'}
-  & tar.exe -xf $archive -C $stage
-  if($LASTEXITCODE -ne 0){throw 'Rust extraction failed'}
-  $source=Join-Path $stage 'rust-1.100.1-x86_64-pc-windows-msvc'
-  $prefix=Join-Path $stage 'prefix'
-  New-Item -ItemType Directory -Path $prefix | Out-Null
-  foreach($component in @('rustc','cargo','rust-std-x86_64-pc-windows-msvc')){
-   $part=Join-Path $source $component
-   if(!(Test-Path $part)){throw "Rust component missing: $component"}
-   foreach($entry in Get-ChildItem -LiteralPath $part -Directory){
-    Copy-Item -LiteralPath $entry.FullName -Destination $prefix -Recurse -Force
-   }
-  }
-  if(!(Test-Path (Join-Path $prefix 'bin\cargo.exe')) -or !(Test-Path (Join-Path $prefix 'bin\rustc.exe'))){throw 'Rust toolchain incomplete'}
-  & (Join-Path $prefix 'bin\rustc.exe') --version
-  if($LASTEXITCODE -ne 0){throw 'Rust compiler failed'}
-  if(Test-Path $rust){throw 'Existing Rust directory incomplete'}
-  Move-Item -LiteralPath $prefix -Destination $rust
- } finally {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
-}
-Ensure-Tool 'cmake.exe' 'cmake' 'bin\cmake.exe' 'https://github.com/Kitware/CMake/releases/download/v4.1.3/cmake-4.1.3-windows-x86_64.zip' '010d496453fdc5d11f88dbbcc0a5e54c5db7d9e04e008f516087d9d163301d89' 'cmake-4.1.3-windows-x86_64'
-Ensure-Tool 'ninja.exe' 'ninja' 'ninja.exe' 'https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-win.zip' '26a40fa8595694dec2fad4911e62d29e10525d2133c9a4230b66397774ae25bf' ''
-"#;
+    let script=include_str!("prepare-build-tools.ps1");
     let mut cmd=Command::new("powershell.exe");
-    cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&deps).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child,job)=process_tree::Job::spawn(&mut cmd).map_err(|e|e.to_string())?;
-    let mut readers=Vec::new();
-    if let Some(out)=child.stdout.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
-    if let Some(out)=child.stderr.take(){let r=report.clone();readers.push(std::thread::spawn(move||log_lines(out,r,0)));}
-    let start=std::time::Instant::now();
-    let status=loop{
-        if state.lock().map_err(|e|e.to_string())?.cancel||start.elapsed()>Duration::from_secs(900){
-            job.terminate()?;let _=child.wait();for t in readers{let _=t.join();}return Err("Подготовка инструментов остановлена".into())
-        }
-        if let Some(s)=child.try_wait().map_err(|e|e.to_string())?{break s}
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    for t in readers{let _=t.join();}
-    if !status.success(){return Err(format!("Подготовка CMake/Ninja: {status}"))}
-    Ok(())
+    cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&deps).env("DBM_NATIVE_TOOLS",if native{"true"}else{"false"}).env("DBM_NODE_VERSION",node_version).stdout(Stdio::piped()).stderr(Stdio::piped());
+    run_preflight(&mut cmd,state,report,"Подготовка Rust/Node/CMake/Ninja",Duration::from_secs(900))
 }
 #[cfg(windows)]
 fn valid_vulkan_sdk(p:&Path)->bool{
@@ -1029,9 +1170,70 @@ fn discover_vulkan_sdk()->Option<PathBuf>{
 }
 #[cfg(windows)]
 fn prepare_vulkan_sdk(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<PathBuf,String>{
-    if let Some(p)=discover_vulkan_sdk(){return Ok(p)}
+    report("info","Vulkan: поиск установленного SDK и локального кэша".into(),0);
+    if let Some(p)=discover_vulkan_sdk(){
+        report("info",format!("Vulkan SDK найден: {} (загрузка не требуется)",p.display()),0);
+        return Ok(p)
+    }
     let _=(state,report);
     Err("Vulkan SDK не найден: необходимы Include/vulkan/vulkan.h, Lib/vulkan-1.lib и Bin/glslc.exe. Автоматическая компактная загрузка пока недоступна.".into())
+}
+#[cfg(windows)]
+fn msvc_setup_script()->Result<PathBuf,String>{
+    let pf=std::env::var_os("ProgramFiles(x86)").ok_or("ProgramFiles(x86) не задан")?;
+    let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
+    if !vswhere.is_file(){return Err(format!("vswhere.exe не найден: {}",vswhere.display()))}
+    let out=Command::new(&vswhere).args(["-latest","-prerelease","-products","*","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-utf8","-property","installationPath"]).output().map_err(|e|format!("vswhere: {e}"))?;
+    if !out.status.success(){return Err(format!("vswhere: {}",String::from_utf8_lossy(&out.stderr)))}
+    let root=String::from_utf8(out.stdout).map_err(|e|format!("vswhere UTF-8: {e}"))?;
+    let root=root.trim_start_matches('\u{feff}').trim();
+    if root.is_empty(){return Err("vswhere не нашёл Visual Studio с компонентом MSVC x64/x86".into())}
+    let vc=PathBuf::from(root).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
+    if !vc.is_file(){return Err(format!("vcvars64.bat не найден: {}",vc.display()))}
+    Ok(vc)
+}
+#[cfg(windows)]
+fn msvc_activation_command(vc:&Path)->Result<Command,String>{
+    use std::os::windows::process::CommandExt;
+    let vc=vc.to_str().ok_or("Некорректный Unicode в пути vcvars64.bat")?;
+    // cmd's /s /c quoting is not the standard Windows argv quoting.
+    // Reject shell metacharacters in the installer-provided path before raw_arg.
+    if vc.chars().any(|c|matches!(c,'"'|'%'|'!'|'^'|'&'|'|'|'<'|'>'|'\r'|'\n')){
+        return Err("Неподдерживаемые символы в пути vcvars64.bat".into())
+    }
+    let system=std::env::var_os("SystemRoot").ok_or("SystemRoot не задан")?;
+    let mut cmd=Command::new(PathBuf::from(system).join("System32").join("cmd.exe"));
+    cmd.args(["/d","/u","/s","/c"]).raw_arg(format!("\"call \"{vc}\" >nul && set\"")).creation_flags(0x08000000);
+    Ok(cmd)
+}
+#[cfg(windows)]
+fn read_msvc_environment(cmd:&mut Command)->Result<Vec<(String,std::ffi::OsString)>,String>{
+    let out=cmd.output().map_err(|e|format!("Запуск vcvars64: {e}"))?;
+    if !out.status.success(){return Err(format!("vcvars64 exit {}: {}",out.status,String::from_utf8_lossy(&out.stderr)))}
+    let decoded=String::from_utf16_lossy(&out.stdout.chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>());
+    let mut env=Vec::new();
+    for line in decoded.trim_start_matches('\u{feff}').lines(){
+        if let Some((key,value))=line.split_once('='){
+            if ["PATH","INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion","VCINSTALLDIR","VSINSTALLDIR","UniversalCRTSdkDir","UCRTVersion"].iter().any(|k|k.eq_ignore_ascii_case(key)){
+                env.push((key.to_owned(),std::ffi::OsString::from(value)));
+            }
+        }
+    }
+    for required in ["PATH","INCLUDE","LIB","LIBPATH","WindowsSdkDir","VCToolsInstallDir"]{
+        if !env.iter().any(|(key,value)|key.eq_ignore_ascii_case(required)&&!value.is_empty()){
+            return Err(format!("vcvars64 не предоставил {required}"))
+        }
+    }
+    let cl=resolve_env_exe(&env,"cl.exe").ok_or("vcvars64 PATH не содержит cl.exe")?;
+    if !cl.to_string_lossy().to_ascii_lowercase().ends_with("\\bin\\hostx64\\x64\\cl.exe"){
+        return Err(format!("vcvars64 выбрал не MSVC x64: {}",cl.display()))
+    }
+    Ok(env)
+}
+#[cfg(windows)]
+fn resolve_env_exe(env:&[(String,std::ffi::OsString)],name:&str)->Option<PathBuf>{
+    let path=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("PATH"))?.1.as_os_str();
+    std::env::split_paths(path).map(|dir|dir.join(name)).find(|p|p.is_file())
 }
 #[cfg(windows)]
 fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString)>,String>{
@@ -1040,32 +1242,13 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
     let temp=cache.join("temp");
     for p in [&deps,&cache,&temp]{std::fs::create_dir_all(p).map_err(|e|e.to_string())?;}
     let mut compiler_env=Vec::new();
-    if let Some(pf)=std::env::var_os("ProgramFiles(x86)"){
-        let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
-        if vswhere.is_file(){
-            if let Ok(out)=Command::new(vswhere).args(["-latest","-prerelease","-products","*","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-property","installationPath"]).output(){
-                if out.status.success(){
-                    let root=String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                    let vc=PathBuf::from(root).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
-                    if vc.is_file(){
-                        let command=format!("call \"{}\" >nul && set",vc.display());
-                        if let Ok(out)=Command::new("cmd.exe").args(["/d","/u","/c",&command]).output(){
-                            if out.status.success(){
-                                let decoded=String::from_utf16_lossy(&out.stdout.chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>());
-                                for line in decoded.lines(){
-                                    if let Some((key,value))=line.split_once('='){
-                                        if ["PATH","INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion","VCINSTALLDIR","VSINSTALLDIR","UniversalCRTSdkDir","UCRTVersion"].iter().any(|k|k.eq_ignore_ascii_case(key)){
-                                            compiler_env.push((key.to_owned(),std::ffi::OsString::from(value)));
-                                        }
-                                    }
-                                }
-                                report("info",format!("MSVC: {}",vc.display()),0);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    report("info","MSVC: поиск vswhere и активация установленного окружения".into(),0);
+    match msvc_setup_script().and_then(|vc|{
+        let mut cmd=msvc_activation_command(&vc)?;
+        read_msvc_environment(&mut cmd).map(|env|(vc,env))
+    }){
+        Ok((vc,env))=>{compiler_env=env;report("info",format!("MSVC: {}",vc.display()),0);}
+        Err(error)=>report("info",format!("MSVC: {error}; проверяем унаследованный PATH"),0),
     }
     let mut paths=Vec::new();
     for p in [deps.join("rust").join("bin"),deps.join("cmake").join("bin"),deps.join("ninja"),deps.join("node"),deps.join("python")]{
@@ -1090,10 +1273,171 @@ fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString
     report("info",format!("Portable cache: {}",cache.display()),0);
     Ok(env)
 }
-fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,launch:bool,report:Reporter)->Result<(),String>{
+// Cargo, not rustc, distinguishes a rustup proxy from a standalone binary.
+// Standalone rustc can report --version even when passed an unsupported +toolchain.
+fn select_rust_invocation(required:&str,mut probe:impl FnMut(&str,&[&str])->Result<String,String>)->Result<(String,String,bool),String>{
+    let plus=format!("+{required}");
+    let (rust,cargo,standalone)=match probe("cargo",&[&plus,"--version"]){
+        Ok(cargo)=>(probe("rustc",&[&plus,"--version"])?,cargo,false),
+        Err(pinned_error)=>{
+            let cargo=probe("cargo",&["--version"]).map_err(|error|format!("{pinned_error}; standalone Cargo: {error}"))?;
+            (probe("rustc",&["--version"])?,cargo,true)
+        }
+    };
+    if rust.split_whitespace().nth(1)!=Some(required){return Err(format!("Нужен Rust {required}, обнаружен {rust}"))}
+    if cargo.split_whitespace().nth(1)!=Some(required){return Err(format!("Нужен Cargo {required}, обнаружен {cargo}"))}
+    Ok((rust,cargo,standalone))
+}
+fn rust_step_args<'a>(executable:&str,args:&'a [String],standalone:bool,required:Option<&str>)->Result<&'a [String],String>{
+    if standalone&&matches!(executable,"cargo"|"rustc"){
+        if let Some(pin)=args.first().and_then(|a|a.strip_prefix('+')){
+            if Some(pin)!=required{return Err(format!("Portable Rust: профиль запрашивает неподтверждённый toolchain +{pin}"))}
+            return Ok(&args[1..])
+        }
+    }
+    Ok(args)
+}
+#[cfg(test)]
+#[test]
+fn rust_mode_is_decided_by_cargo_not_rustc(){
+    let mut calls=Vec::new();
+    let (rust,cargo,standalone)=select_rust_invocation("1.100.1",|exe,args|{
+        calls.push(format!("{exe} {}",args.join(" ")));
+        if exe=="cargo"&&args[0]=="+1.100.1"{return Err("no such command: +1.100.1".into())}
+        Ok(format!("{exe} 1.100.1 (fixture)"))
+    }).unwrap();
+    assert!(standalone);
+    assert_eq!(rust,"rustc 1.100.1 (fixture)");
+    assert_eq!(cargo,"cargo 1.100.1 (fixture)");
+    assert_eq!(calls,["cargo +1.100.1 --version","cargo --version","rustc --version"]);
+    let args=vec!["+1.100.1".to_string(),"metadata".to_string(),"--locked".to_string()];
+    assert_eq!(rust_step_args("cargo",&args,true,Some("1.100.1")).unwrap(),&args[1..]);
+    assert_eq!(rust_step_args("rustc",&args,true,Some("1.100.1")).unwrap(),&args[1..]);
+    assert_eq!(rust_step_args("cargo",&args,false,Some("1.100.1")).unwrap(),&args[..]);
+    assert!(rust_step_args("cargo",&args,true,Some("1.99.0")).is_err());
+}
+#[cfg(test)]
+#[test]
+fn rust_mode_rejects_mismatched_cargo_and_preserves_rustup(){
+    let (_,_,standalone)=select_rust_invocation("1.100.1",|exe,_|Ok(format!("{exe} 1.100.1 (fixture)"))).unwrap();
+    assert!(!standalone);
+    let mismatch=select_rust_invocation("1.100.1",|exe,args|{
+        if exe=="cargo"&&args[0].starts_with('+'){return Err("not a proxy".into())}
+        Ok(if exe=="cargo"{"cargo 1.99.0".into()}else{"rustc 1.100.1".into()})
+    }).unwrap_err();
+    assert!(mismatch.contains("Нужен Cargo 1.100.1"));
+}
+#[cfg(all(test,windows))]
+#[test]
+fn actual_standalone_cargo_executes_pinned_profile_without_rustup_directive(){
+    // rustup which returns the actual binaries, not the rustup proxy in .cargo/bin.
+    let which=Command::new("rustup").args(["which","--toolchain","1.100.1","cargo"]).output().expect("rustup in Windows CI");
+    assert!(which.status.success(),"{}",String::from_utf8_lossy(&which.stderr));
+    let cargo=PathBuf::from(String::from_utf8(which.stdout).unwrap().trim());
+    let rustc=cargo.with_file_name("rustc.exe");
+    let probe=|exe:&str,args:&[&str]|{
+        let out=Command::new(if exe=="cargo"{&cargo}else{&rustc}).args(args).output().map_err(|e|e.to_string())?;
+        if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).into_owned())}
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    assert!(probe("cargo",&["+1.100.1","--version"]).is_err());
+    let (_,_,standalone)=select_rust_invocation("1.100.1",probe).unwrap();
+    assert!(standalone);
+    let directory=std::env::temp_dir().join(format!("dbm-direct-cargo-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(directory.join("src")).unwrap();
+    std::fs::write(directory.join("Cargo.toml"),"[package]\nname=\"dbm_direct_cargo\"\nversion=\"0.0.0\"\nedition=\"2021\"\n").unwrap();
+    std::fs::write(directory.join("src/main.rs"),"fn main(){}").unwrap();
+    let args=["+1.100.1","metadata","--offline","--no-deps","--format-version","1"].map(str::to_string);
+    let out=Command::new(&cargo).args(rust_step_args("cargo",&args,standalone,Some("1.100.1")).unwrap()).current_dir(&directory).env("RUSTC",&rustc).output().unwrap();
+    let _=std::fs::remove_dir_all(&directory);
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("dbm_direct_cargo"));
+}
+#[cfg(all(test,windows))]
+#[test]
+fn actual_msvc_activation_from_non_developer_shell(){
+    let vc=msvc_setup_script().unwrap();
+    let mut cmd=msvc_activation_command(&vc).unwrap();
+    let system=PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    cmd.env("PATH",std::env::join_paths([system.join("System32"),system.clone()]).unwrap());
+    for key in ["INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion","VCINSTALLDIR","VSINSTALLDIR","UniversalCRTSdkDir","UCRTVersion","VSCMD_VER","VSCMD_ARG_HOST_ARCH","VSCMD_ARG_TGT_ARCH","__VSCMD_PREINIT_PATH"]{cmd.env_remove(key);}
+    let env=read_msvc_environment(&mut cmd).unwrap();
+    let cl=resolve_env_exe(&env,"cl.exe").unwrap();
+    assert!(cl.with_file_name("link.exe").is_file());
+    println!("Cold MSVC activation PASS: {}",cl.display());
+}
+#[cfg(windows)]
+fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsString)],report:&Reporter)->Result<(String,bool),String>{
+    use std::os::windows::process::CommandExt;
+    let probe=|exe:&str,args:&[&str]|->Result<String,String>{
+        let resolved=if matches!(exe,"cargo"|"rustc"){
+            resolve_env_exe(env,&format!("{exe}.exe")).ok_or_else(||format!("Не найден {exe} в PATH сборки"))?
+        }else{PathBuf::from(exe)};
+        let out=Command::new(resolved).args(args).envs(env.iter().map(|(k,v)|(k,v))).current_dir(external_path(root))
+            .creation_flags(0x08000000).output().map_err(|e|format!("Не найден {exe}: {e}"))?;
+        if !out.status.success(){return Err(format!("Проверка {exe} {:?}: {}",args,String::from_utf8_lossy(&out.stderr)))}
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let mut versions=std::collections::BTreeMap::new();
+    let required=build.prerequisites.get("rust").map(String::as_str).ok_or("Профиль не содержит версию Rust")?;
+    let (rust,cargo,standalone)=select_rust_invocation(required,|exe,args|probe(exe,args))?;
+    report("info",format!("Rust mode: {}",if standalone{"portable/standalone (без +toolchain)"}else{"rustup (+toolchain)"}),0);
+    versions.insert("rustc".to_owned(),rust);
+    versions.insert("cargo".into(),cargo);
+    versions.insert("git".into(),probe("git",&["--version"])?);
+    let cl=resolve_env_exe(env,"cl.exe").ok_or("MSVC x64: cl.exe не найден после активации Visual Studio. Проверьте компонент C++ Build Tools (MSVC x64/x86) и журнал MSVC/vswhere выше.")?;
+    versions.insert("where.exe".into(),cl.to_string_lossy().into_owned());
+    versions.insert("msvc-sha256".into(),file_sha256(&cl)?);
+    for key in ["RUSTFLAGS","CARGO_ENCODED_RUSTFLAGS","CC","CXX","CFLAGS","CXXFLAGS","CARGO_TARGET_DIR","CARGO_BUILD_TARGET","RUSTUP_TOOLCHAIN","CMAKE_PREFIX_PATH","CMAKE_TOOLCHAIN_FILE","RUSTC_WRAPPER","RUSTC_WORKSPACE_WRAPPER"]{
+        if let Some(value)=std::env::var_os(key){versions.insert(format!("env:{key}"),value.to_string_lossy().into_owned());}
+    }
+    if let Some(node_file)=build.prerequisites.get("nodeVersionFile"){
+        let expected=std::fs::read_to_string(safe_relative(root,node_file)?).map_err(|e|e.to_string())?;
+        let actual=probe("node",&["--version"])?;
+        if actual.trim_start_matches('v')!=expected.trim().trim_start_matches('v'){
+            return Err(format!("Нужен Node.js {}, обнаружен {actual}. Установите указанную версию Node.js.",expected.trim()))
+        }
+        versions.insert("node".into(),actual);
+        for (tool,args) in [("npm.cmd",vec!["--version"]),("python",vec!["--version"]),("cmake",vec!["--version"]),("ninja",vec!["--version"])]{
+            versions.insert(tool.into(),probe(tool,&args)?);
+        }
+    }
+    if let Some(expected)=build.prerequisites.get("vulkanSdk"){
+        let sdk=env.iter().find(|(k,_)|k=="VULKAN_SDK").map(|(_,v)|PathBuf::from(v)).ok_or("Vulkan SDK не найден")?;
+        if !valid_vulkan_sdk(&sdk){return Err("Vulkan SDK неполный".into())}
+        // Compact CI bundle is validated by its SHA manifest in compact-vulkan.ps1;
+        // other SDK installs must expose the expected version in their headers.
+        let header=std::fs::read_to_string(sdk.join("Include/vulkan/vulkan_core.h")).map_err(|e|e.to_string())?;
+        let patch=expected.rsplit('.').nth(1).ok_or("Неверная версия Vulkan SDK")?;
+        if !header.lines().any(|l|l.split_whitespace().collect::<Vec<_>>()==["#define","VK_HEADER_VERSION",patch]){
+            return Err(format!("Нужен Vulkan SDK {expected}; версия headers не соответствует"))
+        }
+        versions.insert("vulkan-sdk".into(),format!("{} · glslc {}",sdk.display(),file_sha256(&sdk.join("Bin/glslc.exe"))?));
+    }
+    for (k,v) in env.iter().filter(|(k,_)|!matches!(k.as_str(),"TEMP"|"TMP")){
+        versions.insert(format!("env:{k}"),v.to_string_lossy().into_owned());
+    }
+    if let Some(hint)=build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
+        let clang=discover_clang(hint).ok_or("Libclang не найден")?;
+        let dll=if clang.join("libclang.dll").is_file(){clang.join("libclang.dll")}else{clang.join("clang.dll")};
+        versions.insert("libclang".into(),file_sha256(&dll)?);
+    }
+    // Record tool versions, not the full inherited process environment.
+    for (k,v) in versions.iter().filter(|(k,_)|!k.starts_with("env:")){report("toolchain",format!("{k}: {v}"),0);}
+    let encoded=serde_json::to_string(&versions).map_err(|e|e.to_string())?;
+    Ok((build_graph::digest(encoded.as_bytes()),standalone))
+}
+fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_launch:bool,report:Reporter)->Result<(),String>{
     #[cfg(windows)]
+    if build.repository.is_some() && !build.steps.iter().any(|s|s.env.contains_key("LIBCLANG_PATH")){
+        prepare_build_tools(&state,&report,false,"")?;
+    }
+    #[cfg(windows)]
+    report("info","Toolchain: начинается подготовка компонентов до компиляции".into(),0);
     let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
-        Some(hint)=>{prepare_build_tools(&state,&report)?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
+        Some(hint)=>{
+            let version=match build.prerequisites.get("nodeVersionFile"){Some(file)=>std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())?,None=>String::new()};
+            prepare_build_tools(&state,&report,true,version.trim())?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
         None=>None
     };
     #[cfg(windows)]
@@ -1110,11 +1454,35 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
         portable_env.push(("CMAKE_PREFIX_PATH".into(),std::env::join_paths(prefix).map_err(|e|e.to_string())?));
         portable_env.push(("VULKAN_SDK".into(),sdk.into_os_string()));
     }
+    let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some());
+    #[cfg(windows)]
+    let (tools,standalone_rust)=if build.repository.is_some(){verify_toolchain(root,build,&portable_env,&report)?}else{(String::new(),false)};
+    #[cfg(not(windows))]
+    let (tools,standalone_rust)=(String::new(),false);
+    let mut graph=build_graph::Graph::new(root,build,tools,production)?;
+    let mut current_group=String::new();
+    let mut group_key=String::new();
+    let mut group_cached=false;
     let total=build.steps.len();
     let build_started=std::time::Instant::now();
     report("info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
     for (i,step) in build.steps.iter().enumerate(){
         if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Остановлено пользователем".into())}
+        if let Some(graph)=graph.as_mut(){
+            if step.component!=current_group{
+                if !current_group.is_empty() && !group_cached{graph.finish(&current_group,std::mem::take(&mut group_key))?;}
+                current_group=step.component.clone();
+                (group_key,group_cached)=graph.start(&current_group,&build.steps)?;
+            }
+        }
+        if group_cached {
+            report("step",format!("{}/{} · {}: проверенный кэш",i+1,total,step.component),i+1);
+            report("cached",format!("{}: SHA входов и результатов совпали",step.component),i+1);continue
+        }
+        if step.production_only && !production {
+            report("step",format!("{}/{} · Production only",i+1,total),i+1);
+            report("skipped","Fast: тестовый шаг не выполнялся".into(),i+1);continue
+        }
         report("step",format!("{}/{} · {} {} {}",i+1,total,step.operation,step.executable,step.args.join(" ")),i+1);
         let cwd=safe_relative(&root,&step.cwd)?;
         let step_started=std::time::Instant::now();
@@ -1123,14 +1491,19 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
                 let allowed=["cargo","npm","python","dotnet","rustc"];
                 if !allowed.contains(&step.executable.as_str()){return Err(format!("Команда не разрешена: {}",step.executable))}
                 let executable=if step.executable=="npm"{"npm.cmd"}else{step.executable.as_str()};
+                #[cfg(windows)]
+                let executable=if matches!(executable,"cargo"|"rustc"){
+                    resolve_env_exe(&portable_env,&format!("{executable}.exe")).ok_or_else(||format!("Не найден {executable} в PATH сборки"))?
+                }else{PathBuf::from(executable)};
                 let mut cmd=Command::new(executable);
-                cmd.args(&step.args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
+                let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
+                cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]
                 cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
                 let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
                 if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
-                    let limit=if std::env::var("CI").as_deref()==Ok("true") && std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some(){4}else{2};
+                    let limit=4;
                     let jobs=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL").and_then(|v|v.parse::<usize>().ok()).unwrap_or(2).clamp(1,limit).to_string();
                     cmd.env("CARGO_BUILD_JOBS",&jobs).env("NUM_JOBS",&jobs).env("CMAKE_BUILD_PARALLEL_LEVEL",&jobs).env("CMAKE_BUILD_VERBOSE","1");
                     cmd.env_remove("CARGO_MAKEFLAGS").env_remove("MAKEFLAGS").env_remove("MFLAGS");
@@ -1214,16 +1587,10 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,lau
         }
         report("timing",format!("Шаг {}/{}: {} мс",i+1,total,step_started.elapsed().as_millis()),i+1);
     }
+    if let Some(graph)=graph.as_mut(){if !current_group.is_empty()&&!group_cached{graph.finish(&current_group,group_key)?;}}
     report("timing",format!("Все шаги профиля: {} мс",build_started.elapsed().as_millis()),total);
     for (path,bytes) in verify_outputs(&root,&build.outputs)? {
         report("info",format!("Результат: {} · {} bytes",path.display(),bytes),total);
-    }
-    if launch {
-        let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("В профиле не указан исполняемый файл desktop")?;
-        let executable=safe_relative(&root,&output.path)?;
-        if !executable.is_file()||executable.extension().and_then(|v|v.to_str()).map(|v|!v.eq_ignore_ascii_case("exe")).unwrap_or(true){return Err("Собранный EXE не обнаружен, запуск невозможен".into())}
-        Command::new(&executable).current_dir(executable.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|format!("Ошибка запуска: {e}"))?;
-        report("info",format!("Запущен {}",executable.display()),total);
     }
     Ok(())
 }
@@ -1290,10 +1657,13 @@ fn window_action(window:tauri::Window,action:String)->Result<(),String>{
 fn folder_exists(workspace:String)->bool{Path::new(&workspace).is_dir()}
 fn existing_output(workspace:String,profile_id:String)->Result<(PathBuf,BuildProfile),String>{
  let project=inspect(workspace)?;
- let build=read_profile(&profile_id)?;
+ let bytes=std::fs::read(profile_file(&profile_id)?).map_err(|e|e.to_string())?;
+ let hash=build_graph::digest(&bytes);
+ let build:BuildProfile=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
  if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
  let expected_sha=build.resolve_source_sha(Path::new(&project.workspace))?;
  if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err("Профиль не соответствует SHA проекта".into())}
+ verified_receipt(&project,&profile_id,&hash,&build)?;
  let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
  let exe=safe_relative(Path::new(&project.workspace),&output.path)?;
  Ok((exe,build))
@@ -1305,15 +1675,17 @@ async fn output_info(workspace:String,profile_id:String)->Result<OutputInfo,Stri
  tauri::async_runtime::spawn_blocking(move||{
  let (exe,build)=existing_output(workspace,profile_id)?;
  let bytes=std::fs::metadata(&exe).ok().filter(|m|m.is_file()).map(|m|m.len());
- let mode=if build.steps.iter().any(|s|s.executable=="cargo"&&s.args.iter().any(|a|a=="--release")){Some("Release".into())}else{None};
+ let mode=Some(if load_settings()?.production_build{"Production".into()}else{"Fast".into()});
  Ok(OutputInfo{bytes,mode})
  }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn launch_existing(workspace:String,profile_id:String,state:tauri::State<'_,AppState>)->Result<(),String>{
- if state.0.lock().map_err(|e|e.to_string())?.running{return Err("Сборка выполняется".into())}
+ let shared=state.0.clone();
  tauri::async_runtime::spawn_blocking(move||{
- let (exe,_)=existing_output(workspace,profile_id)?;
+  let guard=shared.lock().map_err(|e|e.to_string())?;
+  if guard.running||guard.updating{return Err("Сборка или обновление приложения выполняется".into())}
+  let (exe,_)=existing_output(workspace,profile_id)?;
  if !exe.is_file()||!exe.extension().and_then(|v|v.to_str()).map(|v|v.eq_ignore_ascii_case("exe")).unwrap_or(false){return Err("EXE не найден".into())}
  Command::new(&exe).current_dir(exe.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|e.to_string())?;Ok(())
  }).await.map_err(|e|e.to_string())?
@@ -1517,7 +1889,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,app_version,app_update::check_app_update,app_update::install_app_update])
+        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
@@ -1610,6 +1982,41 @@ mod failure_injection_tests {
         assert_eq!(m["steps"][0]["exitCode"].as_i64(), Some(0));
         assert_eq!(m["artifacts"].as_array().map(|a| a.len()), Some(1));
         assert!(log_text(&logs).contains("Build finished successfully"));
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_existing_unproven_exe_cannot_satisfy_successful_no_output_step() {
+        let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("stale-output");
+        std::fs::write(f.root.join("stale.exe"),b"old executable").unwrap();
+        write_profile(&f,"stale",serde_json::json!([
+            {"operation":"process","cwd":".","executable":"python","args":["-c","print('no output')"]}
+        ]),serde_json::json!([{"kind":"desktop","path":"stale.exe"}]));
+        let (result,logs)=run(&f,"stale");
+        assert!(result.is_err());
+        assert_eq!(manifest(&logs)["status"],"FAIL");
+        assert!(!f.root.join("stale.exe").exists());
+        assert!(f.config.join("cache/backups").is_dir());
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_launch_receipt_rejects_modified_artifact() {
+        let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("receipt");
+        std::fs::write(f.root.join("main.rs"),"fn main(){}").unwrap();
+        write_profile(&f,"receipt",serde_json::json!([
+            {"operation":"process","cwd":".","executable":"rustc","args":["main.rs","-o","fixture.exe"]}
+        ]),serde_json::json!([{"kind":"desktop","path":"fixture.exe"}]));
+        let (result,_)=run(&f,"receipt");
+        assert!(result.is_ok(),"{result:?}");
+        std::env::set_var("DBM_CONFIG_DIR",&f.config);
+        let workspace=f.root.to_string_lossy().into_owned();
+        assert!(existing_output(workspace.clone(),"receipt".into()).is_ok());
+        std::fs::write(f.root.join("fixture.exe"),b"changed").unwrap();
+        assert!(existing_output(workspace,"receipt".into()).is_err());
+        std::env::remove_var("DBM_CONFIG_DIR");
         cleanup(&f);
     }
 

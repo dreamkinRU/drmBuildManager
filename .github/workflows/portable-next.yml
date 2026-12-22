@@ -7,6 +7,7 @@ on:
       - 'tests/native/**'
       - 'tests/packaging/**'
       - '.github/workflows/**'
+      - '.github/actions/**'
   push:
     branches: [main]
     paths:
@@ -15,6 +16,7 @@ on:
       - 'tests/native/**'
       - 'tests/packaging/**'
       - '.github/workflows/**'
+      - '.github/actions/**'
   workflow_dispatch:
     inputs:
       regression:
@@ -36,11 +38,13 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Select regression scope
         id: scope
         shell: pwsh
         run: |
           $required=$true
+          $toolchain=$true
           if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
             $event=Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
             $before=$event.before
@@ -48,11 +52,17 @@ jobs:
             $head=$event.pull_request.head.sha
             $changed=@(git diff --name-only $before $head)
             if ($LASTEXITCODE) { throw 'Cannot determine changed paths' }
-            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|ui/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/(native|packaging)/|^\.github/workflows/' })
+            $toolchain=[bool]($changed | Where-Object { $_ -in @('portable-next/src/prepare-build-tools.ps1','tests/native/portable-rust-preflight.ps1') })
+            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|ui/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/(native|packaging)/|^\.github/(workflows|actions)/' })
           } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             $required=[bool](ConvertFrom-Json '${{ inputs.regression }}')
           }
           "regression=$($required.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "toolchain=$($toolchain.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Cold portable Rust provisioning without Rust or XZ on PATH
+        if: steps.scope.outputs.toolchain == 'true'
+        shell: pwsh
+        run: ./tests/native/portable-rust-preflight.ps1
       - name: Validate frontend syntax
         run: node --check portable-next/ui/app.js
       - name: Identify tracked Builder inputs
@@ -109,11 +119,6 @@ jobs:
           $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
           if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
           "Builder cache hit=${{ steps.binary.outputs.cache-hit == 'true' }} tree=${{ steps.source.outputs.tree }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
-      - uses: actions/cache/save@v5
-        if: steps.binary.outputs.cache-hit != 'true'
-        with:
-          path: builder-output
-          key: ${{ steps.binary.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v6
         with:
           name: builder-release-exe-${{ steps.source.outputs.tree }}
@@ -180,6 +185,10 @@ jobs:
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Verify WebView2 rejects compiler and missing-output failures
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/gui-failure-tests.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Prepare version manager mismatch, local origin and pinned target
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
@@ -214,6 +223,11 @@ jobs:
           name: native-regression-evidence
           path: portable-dist/
           if-no-files-found: error
+      - uses: actions/cache/save@v5
+        if: success() && steps.binary.outputs.cache-hit != 'true'
+        with:
+          path: builder-output
+          key: ${{ steps.binary.outputs.cache-primary-key }}
       - name: Save exact compiled target for this Builder tree
         if: success() && steps.target.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5

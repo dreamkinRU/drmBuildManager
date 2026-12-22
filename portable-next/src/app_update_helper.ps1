@@ -3,7 +3,9 @@ $root = $env:DBM_UPDATE_ROOT
 $stage = $env:DBM_UPDATE_STAGE
 $processId = [int]$env:DBM_UPDATE_PID
 $files = @($env:DBM_UPDATE_FILES -split ';' | Where-Object { $_ })
-if ([string]::IsNullOrWhiteSpace($root) -or [string]::IsNullOrWhiteSpace($stage) -or $files.Count -ne 3) { throw 'Update helper arguments are incomplete' }
+$hashes = $env:DBM_UPDATE_HASHES | ConvertFrom-Json
+$allowed = @('drmbuildmanager.exe','profiles/drmbuildmanager/profile.json','profiles/drmllmstudio/profile.json')
+if ([string]::IsNullOrWhiteSpace($root) -or [string]::IsNullOrWhiteSpace($stage) -or $files.Count -lt 1 -or $files.Count -gt 3 -or @($files | Select-Object -Unique).Count -ne $files.Count -or @($files | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Update helper arguments are incomplete' }
 $validBackup = @{}
 $existed = @{}
 $touched = @{}
@@ -48,6 +50,9 @@ function Restore-Files {
 }
 
 $backup = Join-Path $stage 'backup'
+$child = $null
+$marker = Join-Path $stage 'ready.txt'
+$oldHealth = $env:DBM_UPDATE_HEALTH_FILE
 try {
     $deadline = [DateTime]::UtcNow.AddMinutes(2)
     while (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
@@ -60,6 +65,8 @@ try {
         $target = Join-Path $root $relative
         $saved = Join-Path $backup $relative
         if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Staged file is missing: $relative" }
+        $entry=$hashes.PSObject.Properties[$relative]
+        if (!$entry -or $entry.Value -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $entry.Value) { throw "Staged SHA-256 mismatch: $relative" }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $saved) | Out-Null
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
         $existed[$relative] = Test-Path -LiteralPath $target -PathType Leaf
@@ -74,9 +81,19 @@ try {
         Copy-WithRetry $source $target
         Assert-SameContent $source $target
     }
-    Start-Process -FilePath (Join-Path $root 'drmbuildmanager.exe') -WorkingDirectory $root -ErrorAction Stop
+    $env:DBM_UPDATE_HEALTH_FILE=$marker
+    $child=Start-Process -FilePath (Join-Path $root 'drmbuildmanager.exe') -WorkingDirectory $root -PassThru -ErrorAction Stop
+    $deadline=[DateTime]::UtcNow.AddSeconds(45)
+    while (!(Test-Path -LiteralPath $marker -PathType Leaf)) {
+        if ($child.HasExited -or [DateTime]::UtcNow -gt $deadline) { throw 'New application did not acknowledge WebView readiness' }
+        Start-Sleep -Milliseconds 250
+    }
+    if ((Get-Content -LiteralPath $marker -Raw) -ne 'ready') { throw 'Invalid startup acknowledgement' }
+    $env:DBM_UPDATE_HEALTH_FILE=$oldHealth
 } catch {
     [Console]::Error.WriteLine($_.Exception.ToString())
+    $env:DBM_UPDATE_HEALTH_FILE=$oldHealth
+    if ($child -and !$child.HasExited) { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue; $child.WaitForExit(5000) | Out-Null }
     Restore-Files
     Start-Process -FilePath (Join-Path $root 'drmbuildmanager.exe') -WorkingDirectory $root -ErrorAction SilentlyContinue
     exit 1

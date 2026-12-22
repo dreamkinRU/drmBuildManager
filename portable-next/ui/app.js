@@ -1,6 +1,6 @@
 const $=id=>document.getElementById(id);
 const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
-const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false;
+const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0,productionBuild:false,previewUpdates:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false;
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
 function stamp(){return new Date().toLocaleTimeString('ru-RU');}
 function log(message){const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').slice(-9).join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
@@ -16,12 +16,20 @@ async function updateApp(){
  if(appUpdating||building||busy)return;
  appUpdating=true;$('appUpdateStatus').textContent='Проверка…';renderAppUpdate();
  try{
-  const check=await invoke('check_app_update');
-  if(!check.available){$('appUpdateStatus').textContent='Актуальная версия';log('App update: уже установлена актуальная версия '+check.version+' · '+check.sourceSha.slice(0,12));return;}
-  const message='Скачать и установить drmBuildManager '+check.version+' ('+check.sourceSha.slice(0,12)+')? Приложение перезапустится. Настройки, проекты и журналы сохранятся. ZIP не требуется.';
+  const check=await invoke('check_app_update',{preview:!!settings.previewUpdates});
+  const channel=check.preview?'Preview':'Stable';
+  if(check.newerInstalled){$('appUpdateStatus').textContent='Установлена более новая версия';log('App update: установленная v'+check.currentVersion+' новее '+channel+' v'+check.version+'; понижение запрещено');return;}
+  if(!check.available){$('appUpdateStatus').textContent='Актуальная версия · '+channel;log('App update: уже установлена актуальная версия '+check.version+' · '+channel+' · '+check.sourceSha.slice(0,12));return;}
+  const switching=check.preview&&!settings.previewUpdates;
+  const message=(switching?'Stable старее установленной версии. Перейти на предварительный канал Preview?\n':'Канал '+channel+'. ' )+'Скачать и установить drmBuildManager '+check.version+' ('+check.sourceSha.slice(0,12)+')? Приложение перезапустится. Настройки, проекты и журналы сохранятся. ZIP не требуется.';
   if(!window.confirm(message)){$('appUpdateStatus').textContent='Отменено';return;}
-  $('appUpdateStatus').textContent='Загрузка…';log('App update: загрузка '+check.version+' · '+check.sourceSha);
-  const result=await invoke('install_app_update',{confirmed:true,expectedSourceSha:check.sourceSha});
+  if(switching){
+   // Explicit acceptance also records the Preview preference for subsequent checks.
+   settings=await invoke('save_settings',{settings:{...settings,previewUpdates:true}});
+   $('previewUpdates').checked=true;
+  }
+  $('appUpdateStatus').textContent='Загрузка…';log('App update: загрузка '+check.version+' · '+channel+' · '+check.sourceSha);
+  const result=await invoke('install_app_update',{confirmed:true,expectedSourceSha:check.sourceSha,expectedManifestId:check.manifestId,preview:check.preview});
   if(!result.started){$('appUpdateStatus').textContent='Актуальная версия';return;}
   $('appUpdateStatus').textContent='Перезапуск…';
  }catch(e){const message=String(e);$('appUpdateStatus').textContent='Ошибка обновления';log('App update failed: '+message);window.alert('Не удалось обновить приложение:\n'+message);}
@@ -44,9 +52,9 @@ function renderVersions(){
  $('quickUpdate').textContent=updating?'Обновление…':'Обновить версию';
 }
 function profileTarget(profile){return profile?.sourceRef||profile?.sourceSha||'';}
-function updateCandidate(){if(!active||availableProfiles.some(p=>p.compatible))return null;const candidate=availableProfiles.length===1?availableProfiles[0]:null;return candidate&&profileTarget(candidate)?candidate:null;}
+function updateCandidate(){if(!active||(!active.dirty&&availableProfiles.some(p=>p.compatible)))return null;const candidate=availableProfiles.find(p=>p.compatible)||(availableProfiles.length===1?availableProfiles[0]:null);return candidate&&profileTarget(candidate)?candidate:null;}
 function renderBuildActions(){const ready=!!active&&!!selectedProfile&&!profileError;const candidate=updateCandidate();for(const id of ['overviewBuildOnly','runBuild','quickBuild','projectBuild','buildOnly']){const el=$(id),only=id==='overviewBuildOnly'||id==='buildOnly';el.disabled=busy||building||(!ready&&!candidate);el.textContent=candidate?(active.dirty?(only?'Собрать в отдельной копии':'Собрать и запустить в отдельной копии'):(only?'Обновить и собрать':'Обновить, собрать и запустить')):(only?'Только собрать':'Собрать и запустить');}if(candidate)$('buildProfileHint').textContent='Локальный SHA '+active.sha.slice(0,12)+' → профиль '+profileTarget(candidate).slice(0,12)+ (active.dirty?'. Локальные изменения сохранятся; сборка в отдельной папке.':'. Обновление после подтверждения.');}
-async function buildWithUpdate(launch=true){if(busy||building||!active)return;if(selectedProfile&&!profileError)return runBuild(launch);const candidate=updateCandidate();if(!candidate)return;const workspace=active.workspace,expectedSha=active.sha,requestedTarget=profileTarget(candidate);if(!requestedTarget){hint('В профиле нет sourceSha или sourceRef.');return;}lock(true);let target;try{target=await invoke('resolve_project_revision',{workspace,target:requestedTarget});}catch(e){hint('Не удалось разрешить ревизию: '+String(e));log(String(e));lock(false);return;}lock(false);if(!window.confirm(active.dirty?'Создать отдельную чистую копию ревизии '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Все локальные файлы и текущая ветка останутся на месте.':'Переключить чистую рабочую копию с '+expectedSha+' на '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Текущая ветка сохранится.'))return;let ready=false;lock(true);try{const updated=await invoke('update_project',{workspace,expectedSha,target,confirmed:true});profiles=await invoke('list_projects');await show(updated);ready=active?.sha===updated.sha&&availableProfiles.some(p=>p.id===candidate.id&&p.compatible);if(!ready)throw Error('После обновления профиль не совместим');selectedProfile=candidate.id;profileError='';log('Git update: '+updated.sha);hint(updated.workspace!==workspace?'Создана отдельная рабочая копия. Исходная папка сохранена.':'Ревизия обновлена, профиль совместим.');}catch(e){hint('Обновление не выполнено: '+String(e));log(String(e));}finally{lock(false);}if(ready)await runBuild(launch);}
+async function buildWithUpdate(launch=true){if(busy||building||!active)return;if(selectedProfile&&!profileError&&!active.dirty)return runBuild(launch);const candidate=updateCandidate();if(!candidate)return;const workspace=active.workspace,expectedSha=active.sha,requestedTarget=profileTarget(candidate);if(!requestedTarget){hint('В профиле нет sourceSha или sourceRef.');return;}lock(true);let target;try{target=await invoke('resolve_project_revision',{workspace,target:requestedTarget});}catch(e){hint('Не удалось разрешить ревизию: '+String(e));log(String(e));lock(false);return;}lock(false);if(!window.confirm(active.dirty?'Создать отдельную чистую копию ревизии '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Все локальные файлы и текущая ветка останутся на месте.':'Переключить чистую рабочую копию с '+expectedSha+' на '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Текущая ветка сохранится.'))return;let ready=false;lock(true);try{const updated=await invoke('update_project',{workspace,expectedSha,target,confirmed:true});profiles=await invoke('list_projects');await show(updated);ready=active?.sha===updated.sha&&availableProfiles.some(p=>p.id===candidate.id&&p.compatible);if(!ready)throw Error('После обновления профиль не совместим');selectedProfile=candidate.id;profileError='';log('Git update: '+updated.sha);hint(updated.workspace!==workspace?'Создана отдельная рабочая копия. Исходная папка сохранена.':'Ревизия обновлена, профиль совместим.');}catch(e){hint('Обновление не выполнено: '+String(e));log(String(e));}finally{lock(false);}if(ready)await runBuild(launch);}
 function render(){renderVersions();
  $('projectCount').textContent=String(profiles.length);
  $('currentName').textContent=active?name(active.workspace):'Не выбран';
@@ -97,7 +105,7 @@ async function chooseOutput(){try{const output=await invoke('choose_output');if(
 async function runBuild(launch=true){if(!active||!selectedProfile||profileError||building||busy)return;building=true;stopRequested=false;buildStartedAt=Date.now();buildFinishedAt=0;stepTimings=[];lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildLiveLog').textContent='';$('buildCurrentOperation').textContent='Подготовка · '+name(active.workspace);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile);$('stepLabel').textContent='Проверка среды';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;buildFinishedAt=Date.now();lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));render();navigate('build');}}
 async function stopBuild(){if(!building||stopRequested)return;stopRequested=true;$('buildCurrentOperation').textContent='Останавливаем текущий процесс и дочерние процессы…';render();try{await invoke('stop_build');log('Запрошена остановка процесса; ожидаем завершения Job Object.');}catch(e){stopRequested=false;log('Ошибка Stop: '+String(e));$('buildCurrentOperation').textContent='Ошибка остановки: '+String(e);render();}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
-async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked,nativeJobs:Number($('nativeJobs').value)};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
+async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked,nativeJobs:Number($('nativeJobs').value),productionBuild:$('productionBuild').checked,previewUpdates:$('previewUpdates').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
 document.querySelectorAll('.nav-link').forEach(b=>b.onclick=()=>navigate(b.dataset.view));
 for(const id of ['new','overviewAdd','heroBrowse'])$(id).onclick=browse;
 $('browse').onclick=browse;$('project-form').onsubmit=e=>{e.preventDefault();inspect(false);};$('save').onclick=()=>inspect(true);
@@ -152,7 +160,7 @@ async function init(){
   if(loaded[2].status==='fulfilled')$('runtime').textContent='Portable · '+loaded[2].value;
   if(loaded[3].status==='fulfilled')building=loaded[3].value;
   if(loaded[4].status==='fulfilled')$('footerVersion').textContent='v'+loaded[4].value;
-  $('theme').value=settings.theme;$('output').value=settings.outputDirectory;$('closeOnSuccess').checked=settings.closeOnSuccess;$('nativeJobs').value=String(settings.nativeJobs||0);
+  $('theme').value=settings.theme;$('output').value=settings.outputDirectory;$('closeOnSuccess').checked=settings.closeOnSuccess;$('nativeJobs').value=String(settings.nativeJobs||0);$('productionBuild').checked=!!settings.productionBuild;$('previewUpdates').checked=!!settings.previewUpdates;
   applyTheme();await refreshFolders();
   const listen=window.__TAURI__.event?.listen;
   if(listen)await listen('builder-event',({payload:e})=>{
@@ -164,6 +172,7 @@ async function init(){
    if(e.kind==='done'||e.kind==='error'){building=false;buildFinishedAt=Date.now();stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;if(e.kind==='done')$('overviewProgress').style.width='100%';navigate('build');render();}
   });
   render();navigate('overview');if(profiles.length&&!building){lock(false);await loadProject(profiles[0].workspace);navigate('overview');}
+  if(loaded[0].status==='fulfilled'&&loaded[1].status==='fulfilled'&&loaded[4].status==='fulfilled')await invoke('update_boot_ready');
  }catch(e){log(String(e));}finally{lock(false);}
 }
 function displayPath(p){const bs=String.fromCharCode(92),prefix=bs+bs+'?'+bs;return p?.startsWith(prefix+'UNC'+bs)?bs+bs+p.slice(8):p?.startsWith(prefix)?p.slice(4):p||'—';}
