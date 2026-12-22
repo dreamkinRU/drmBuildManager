@@ -1579,10 +1579,11 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     Some(mapping)
                 }else{None};
                 #[cfg(windows)]
-                if let Some(mapping)=&native_drive{
+                if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
                     if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
                         safe_relative(&cwd,target)?;
-                        for backup in migrate_native_cmake(&mapping.root.join(target))?{
+                        let native_root=native_drive.as_ref().map(|mapping|mapping.root.clone()).unwrap_or_else(||external_path(&cwd));
+                        for backup in migrate_native_cmake(&native_root.join(target))?{
                             report("info",format!("Native CMake migration: preserved incompatible tree at {}",backup.display()),i+1);
                         }
                     }
