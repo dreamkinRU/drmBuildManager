@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       parallelism:
-        description: 'Native CMake jobs (1 baseline, 4 experimental)'
+        description: 'Native CMake jobs (1 baseline, 2 local parity, 4 experimental)'
         type: choice
-        options: ['1', '4']
+        options: ['1', '2', '4']
         default: '1'
       repeat:
         description: 'Measure a second build in the same workspace'
@@ -22,13 +22,17 @@ concurrency:
   cancel-in-progress: false
 jobs:
   portable:
-    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && contains(github.event.pull_request.labels.*.name, 'product-acceptance'))
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
     permissions:
       contents: write
       actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || '1')) }}
     runs-on: windows-latest
     env:
-      BUILD_PARALLELISM: ${{ inputs.parallelism || '1' }}
+      BUILD_PARALLELISM: ${{ matrix.jobs }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -256,7 +260,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: studio-production-evidence
+          name: studio-production-evidence${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
           path: |
             portable-dist/
             !portable-dist/cache/**
@@ -265,13 +269,13 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v6
         with:
-          name: accepted-builder-portable
+          name: accepted-builder-portable${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
           path: portable-dist/drmBuildManager-Portable-win-x64.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         if: success()
         with:
-          name: builder-preview-update-${{ github.event.pull_request.head.sha || github.sha }}
+          name: builder-preview-update-${{ github.event.pull_request.head.sha || github.sha }}${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
           path: update-channel/
           if-no-files-found: error
       # Stable/latest is never touched by this workflow. Publication is explicit;
