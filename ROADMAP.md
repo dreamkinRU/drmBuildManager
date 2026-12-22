@@ -16,16 +16,23 @@ drmLLMstudio, проверенную ревизию, собрать только
   Head-ветка `test/webview-failures-5453d51e` сохранена на origin.
 - GUI-негативные отказы (бывший блокер #6) закрыты на уровне CI:
   `tests/native/gui-failure-tests.ps1` (реальный WebView2, manifest `FAIL`,
-  без ложного `SUCCESS`). Остаются OPEN физические gates: чистая Windows 10
-  (компиляция и запуск Studio), Vulkan/GGUF на RX 7800 XT, подписание/SmartScreen,
-  power-loss/multi-instance update, тёплый кэш на физической Windows 10 —
-  см. [docs/RELEASE_BLOCKERS.md](docs/RELEASE_BLOCKERS.md).
+  без ложного `SUCCESS`). Статус физических gates — ниже и в
+  [docs/RELEASE_BLOCKERS.md](docs/RELEASE_BLOCKERS.md).
 - PR #11–#13 закрыты как архивные **без merge** по решению владельца; ветки
   `experiment/visual-approval-ab-20261215`, `experiment/visual-ui-ab-20261215`,
   `experiment/visual-approval-ab-20261216-ui` сохранены на origin. Legacy .NET CLI
   по-прежнему история, в `main` не возвращался.
-- Stable `latest` по-прежнему v0.1.2; Preview `preview` — v0.1.7 (SHA `af45ecb`).
-  Issue #5 остаётся открытым (отдельный CLI `plan`/`history`, физическая приёмка).
+- Владелец подтвердил (22.12.2026): на физической Windows 10 через билдер v0.1.7
+  **собрана и запущена Studio** (pin `690bdbb2`). Gate «Реальная Windows 10:
+  компиляция + запуск» закрыт свидетельством владельца. Остаются OPEN: Vulkan/GGUF
+  на RX 7800 XT, тёплый кэш, power-loss/multi-instance update, подписание/SmartScreen.
+- Issue #5 закрыт как **descope** по решению владельца: отдельный CLI
+  `plan`/`history` не требуется.
+- Stable `latest` остаётся v0.1.2: публикация stable v0.1.7 подготовлена (биты
+  preview, все SHA-256 сверены с манифестом), но заблокирована правами GitHub App
+  («Uploading GitHub release assets is not allowed»). Требуется ручная публикация
+  владельцем; gate stable self-profile остаётся OPEN. Preview `preview` — v0.1.7
+  (SHA `af45ecb`).
 
 ## Снимок состояния (21.12.2026, исторический)
 
