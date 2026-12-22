@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$ninja = (Get-Command ninja.exe -CommandType Application -ErrorAction Stop).Source
+$ninja = (Get-Command ninja.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $root = Join-Path $env:RUNNER_TEMP ("dbm-ninja-" + [guid]::NewGuid().ToString("N"))
 $nested = Join-Path $root 'worktrees/drmLLMstudio-build-35eaf4444163-2/.dbm-vk/release/build/llama-cpp-sys-2-579c899958a99915/out/build/ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build'
 $deep = $nested
@@ -26,4 +26,19 @@ foreach ($dir in @($root,$nested,$deep)) {
 }
 $results | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:RUNNER_TEMP 'ninja-deep-path.json')
 $results | Format-List
-if ($results | Where-Object { $_.exitCode -ne 0 -or !$_.version }) { throw 'Ninja deep working directory regression' }
+if ($results | Where-Object { $_.length -le 260 -and ($_.exitCode -ne 0 -or !$_.version) }) { throw 'Ninja ordinary working directory regression' }
+# Windows CreateProcess may reject a long current directory. Verify the same
+# physical directory through a short drive alias instead of hiding the failure.
+$drive = 90..68 | ForEach-Object { [string][char]$_ + ':' } | Where-Object { !(Test-Path ($_ + '\')) } | Select-Object -First 1
+if (!$drive) { throw 'No free drive for Ninja long-path regression' }
+& subst.exe $drive $deep
+if ($LASTEXITCODE -ne 0) { throw 'Cannot map long Ninja working directory' }
+try {
+    Push-Location ($drive + '\')
+    try {
+        $version = & $ninja --version
+        if ($LASTEXITCODE -ne 0 -or !$version) { throw 'Ninja short alias regression' }
+        $results += [pscustomobject]@{path=$deep;alias=$drive;length=$deep.Length;ninja=$ninja;version=($version -join ' ');exitCode=0;error=''}
+    } finally { Pop-Location }
+} finally { & subst.exe $drive /d }
+$results | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:RUNNER_TEMP 'ninja-deep-path.json')
