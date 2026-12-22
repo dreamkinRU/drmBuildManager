@@ -32,6 +32,7 @@ function Assert-SameContent([string]$First, [string]$Second) {
     if ($firstHash -ne $secondHash) { throw "Content hash mismatch: $First and $Second" }
 }
 function Restore-Files {
+    $restoreFailed = $false
     foreach ($relative in $files) {
         if (!$touched[$relative]) { continue }
         try {
@@ -39,14 +40,18 @@ function Restore-Files {
             $target = Join-Path $root $relative
             if ($existed[$relative]) {
                 $saved = $validBackup[$relative]
-                if ($saved) { Copy-Item -LiteralPath $saved -Destination $target -Force -ErrorAction Stop }
+                if (!$saved) { throw "Missing verified backup: $relative" }
+                Copy-WithRetry $saved $target
+                Assert-SameContent $saved $target
             } elseif (Test-Path -LiteralPath $target) {
                 Remove-Item -LiteralPath $target -Force -ErrorAction Stop
             }
         } catch {
+            $restoreFailed = $true
             [Console]::Error.WriteLine($_.Exception.ToString())
         }
     }
+    if ($restoreFailed) { throw 'Rollback incomplete; refusing to launch application. Backups retained.' }
 }
 
 $backup = Join-Path $stage 'backup'
