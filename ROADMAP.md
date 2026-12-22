@@ -28,11 +28,12 @@ drmLLMstudio, проверенную ревизию, собрать только
   на RX 7800 XT, тёплый кэш, power-loss/multi-instance update, подписание/SmartScreen.
 - Issue #5 закрыт как **descope** по решению владельца: отдельный CLI
   `plan`/`history` не требуется.
-- Stable `latest` остаётся v0.1.2: публикация stable v0.1.7 подготовлена (биты
-  preview, все SHA-256 сверены с манифестом), но заблокирована правами GitHub App
-  («Uploading GitHub release assets is not allowed»). Требуется ручная публикация
-  владельцем; gate stable self-profile остаётся OPEN. Preview `preview` — v0.1.7
-  (SHA `af45ecb`).
+- Stable `latest` — **v0.1.7** (опубликован владельцем вручную 22.12.2026:
+  сессионные креденшалы не имеют права на release-ассеты). Read-back проверка
+  пройдена: SHA-256 всех ассетов совпали с `update.json`, self-профиль указывает
+  на `refs/remotes/origin/main`, Studio pin `690bdbb2`. Gate stable self-profile
+  закрыт. Preview `preview` — v0.1.7 (те же биты, SHA `af45ecb`). Предыдущий
+  stable v0.1.2 (sourceSha `409e98f7`) сохранён владельцем локально.
 
 ## Снимок состояния (21.12.2026, исторический)
 

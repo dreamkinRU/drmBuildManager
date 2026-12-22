@@ -5,12 +5,12 @@
 **не закрывает** открытые gates таблицы ниже. Доказательства в таблице —
 снимок на 21.12.2026; история прежних gates находится в Git (main 0b6df2de).
 22.12.2026: владелец подтвердил сборку и запуск Studio на физической Windows 10
-(gate ниже отмечен CLOSED); публикация stable v0.1.7 заблокирована правами
-GitHub App — `latest` остаётся v0.1.2.
+(gate ниже отмечен CLOSED); stable v0.1.7 опубликован владельцем вручную,
+read-back проверка пройдена — `latest` = v0.1.7.
 
 | Gate | Актуальное состояние (21.12.2026) |
 |---|---|
-| Stable self-profile соответствует main | OPEN: опубликованный latest v0.1.2 всё ещё старый. 22.12.2026: stable v0.1.7 подготовлен (биты preview, SHA-256 сверены с манифестом), публикация заблокирована правами GitHub App («Uploading GitHub release assets is not allowed»); требуется ручная публикация владельцем |
+| Stable self-profile соответствует main | **CLOSED 22.12.2026**: `latest` = v0.1.7 (sourceSha `af45ecb`), опубликован владельцем вручную; read-back: SHA-256 всех ассетов совпали с `update.json`, self-профиль → `refs/remotes/origin/main` |
 | Windows Fast + негативные GUI-отказы | PASS: #50813471584 на последнем тестовом HEAD; опубликованный product SHA: #50807600207 (40/40 Rust tests) |
 | Studio Production Portable | PASS CI: #50813471613, Studio pin 690bdbb2, G1–G5; опубликованный product SHA: #50807600187; не физический Windows 10 |
 | Updater | PASS CI #50813478491: настоящий v0.1.3 → v0.1.4 через кнопку и сеть, единственный изменённый EXE, SHA-256, новый PID, health-ack, settings/projects/logs сохранены, повторная проверка без скачивания, Stable → Preview fallback. Отдельный helper-тест PASS. Preview опубликован; физический Windows 10 pending. |
