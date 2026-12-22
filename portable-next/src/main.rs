@@ -1495,7 +1495,19 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let executable=if matches!(executable,"cargo"|"rustc"){
                     resolve_env_exe(&portable_env,&format!("{executable}.exe")).ok_or_else(||format!("Не найден {executable} в PATH сборки"))?
                 }else{PathBuf::from(executable)};
-                let mut cmd=Command::new(executable);
+                let mut native_retry=0;
+                loop {
+                #[cfg(windows)]
+                if step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
+                    let ninja=resolve_env_exe(&portable_env,"ninja.exe").ok_or("Native Doctor: ninja.exe not found")?;
+                    let cmake=resolve_env_exe(&portable_env,"cmake.exe").ok_or("Native Doctor: cmake.exe not found")?;
+                    let mut probe=Command::new(&ninja);
+                    probe.arg("--version").current_dir(external_path(&cwd)).envs(portable_env.iter().map(|(k,v)|(k,v)));
+                    let result=probe.output().map_err(|e|format!("Native Doctor: {}: {e}",ninja.display()))?;
+                    if !result.status.success(){return Err("Native Doctor: ninja --version failed".into())}
+                    report("info",format!("Native Doctor: Ninja {} at {}; CMake {}",decode_output(&result.stdout).trim(),ninja.display(),cmake.display()),i+1);
+                }
+                let mut cmd=Command::new(&executable);
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
                 cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]
@@ -1505,6 +1517,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
                     let limit=4;
                     let jobs=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL").and_then(|v|v.parse::<usize>().ok()).unwrap_or(2).clamp(1,limit).to_string();
+                    #[cfg(windows)]
+                    {
+                        let ninja=resolve_env_exe(&portable_env,"ninja.exe").ok_or("Ninja unavailable")?;
+                        let cmake=resolve_env_exe(&portable_env,"cmake.exe").ok_or("CMake unavailable")?;
+                        cmd.env("CMAKE",external_path(&cmake)).env("CMAKE_MAKE_PROGRAM",external_path(&ninja));
+                    }
                     cmd.arg("-vv"); // Cargo otherwise hides failing native build-script stdout.
                     cmd.env("CARGO_BUILD_JOBS",&jobs).env("NUM_JOBS",&jobs).env("CMAKE_BUILD_PARALLEL_LEVEL",&jobs).env("CMAKE_BUILD_VERBOSE","1");
                     cmd.env_remove("CARGO_MAKEFLAGS").env_remove("MAKEFLAGS").env_remove("MFLAGS");
@@ -1574,7 +1592,41 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                             }
                         }
                     }
+                    #[cfg(windows)]
+                    if native_retry==0 && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
+                        if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                            let dir=safe_relative(&cwd,target)?.join("release").join("build");
+                            let ninja=resolve_env_exe(&portable_env,"ninja.exe").ok_or("Ninja unavailable")?;
+                            let mut repaired=false;
+                            if let Ok(entries)=std::fs::read_dir(dir){
+                                for entry in entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("llama-cpp-sys-2-")){
+                                    let nested=entry.path().join("out/build/ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build");
+                                    let cache=nested.join("CMakeCache.txt");
+                                    if !cache.is_file(){continue}
+                                    let mut probe=Command::new(&ninja);
+                                    probe.arg("--version").current_dir(external_path(&nested)).envs(portable_env.iter().map(|(k,v)|(k,v)));
+                                    match probe.output(){
+                                        Ok(o) if o.status.success()=>{},
+                                        other=>{report("info",format!("Native Doctor: nested Ninja probe failed at {}: {:?}",nested.display(),other),i+1);continue}
+                                    }
+                                    let contents=std::fs::read_to_string(&cache).map_err(|e|e.to_string())?;
+                                    let expected=external_path(&ninja).to_string_lossy().replace('\\',"/");
+                                    let stale=contents.lines().find_map(|line|line.strip_prefix("CMAKE_MAKE_PROGRAM:FILEPATH=")).map(|v|!v.eq_ignore_ascii_case(&expected)).unwrap_or(false);
+                                    if stale {
+                                        let backup=nested.join(format!("CMakeCache.dbm-backup-{}.txt",std::process::id()));
+                                        if backup.exists(){continue}
+                                        std::fs::rename(&cache,&backup).map_err(|e|e.to_string())?;
+                                        report("info",format!("Native Recovery: stale nested CMake cache preserved at {}",backup.display()),i+1);
+                                        repaired=true;
+                                    }
+                                }
+                            }
+                            if repaired{native_retry+=1;report("info","Native Recovery: retry once after targeted cache repair".into(),i+1);continue}
+                        }
+                    }
                     return Err(format!("Шаг {} завершился с кодом {:?}",i+1,status.code()))
+                }
+                break;
                 }
             }
             "mkdir"=>std::fs::create_dir_all(safe_relative(&cwd,&step.to)?).map_err(|e|e.to_string())?,
