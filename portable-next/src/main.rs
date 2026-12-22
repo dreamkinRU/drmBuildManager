@@ -1505,6 +1505,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
                     let limit=4;
                     let jobs=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL").and_then(|v|v.parse::<usize>().ok()).unwrap_or(2).clamp(1,limit).to_string();
+                    cmd.arg("-vv"); // Cargo otherwise hides failing native build-script stdout.
                     cmd.env("CARGO_BUILD_JOBS",&jobs).env("NUM_JOBS",&jobs).env("CMAKE_BUILD_PARALLEL_LEVEL",&jobs).env("CMAKE_BUILD_VERBOSE","1");
                     cmd.env_remove("CARGO_MAKEFLAGS").env_remove("MAKEFLAGS").env_remove("MFLAGS");
                     report("info",format!("Native build: Cargo / CMake jobs={jobs}"),i+1);
