@@ -4,14 +4,17 @@
 (merge-коммит `6566362`, head `af45ecb`) по явному решению владельца; merge
 **не закрывает** открытые gates таблицы ниже. Доказательства в таблице —
 снимок на 21.12.2026; история прежних gates находится в Git (main 0b6df2de).
+22.12.2026: владелец подтвердил сборку и запуск Studio на физической Windows 10
+(gate ниже отмечен CLOSED); публикация stable v0.1.7 заблокирована правами
+GitHub App — `latest` остаётся v0.1.2.
 
 | Gate | Актуальное состояние (21.12.2026) |
 |---|---|
-| Stable self-profile соответствует main | OPEN: опубликованный latest v0.1.2 всё ещё старый; stable не изменять |
+| Stable self-profile соответствует main | OPEN: опубликованный latest v0.1.2 всё ещё старый. 22.12.2026: stable v0.1.7 подготовлен (биты preview, SHA-256 сверены с манифестом), публикация заблокирована правами GitHub App («Uploading GitHub release assets is not allowed»); требуется ручная публикация владельцем |
 | Windows Fast + негативные GUI-отказы | PASS: #50813471584 на последнем тестовом HEAD; опубликованный product SHA: #50807600207 (40/40 Rust tests) |
 | Studio Production Portable | PASS CI: #50813471613, Studio pin 690bdbb2, G1–G5; опубликованный product SHA: #50807600187; не физический Windows 10 |
 | Updater | PASS CI #50813478491: настоящий v0.1.3 → v0.1.4 через кнопку и сеть, единственный изменённый EXE, SHA-256, новый PID, health-ack, settings/projects/logs сохранены, повторная проверка без скачивания, Stable → Preview fallback. Отдельный helper-тест PASS. Preview опубликован; физический Windows 10 pending. |
-| Реальная чистая Windows 10 | v0.1.6 physical Rust/Node provisioning PASS (186 s), LLVM/Vulkan cache hit. FAIL subsequent Cargo +toolchain on standalone; cl.exe missing from PATH. v0.1.7 candidate fixes mode detection and MSVC activation/diagnostics; physical compilation and launch OPEN |
+| Реальная чистая Windows 10 | v0.1.6 physical Rust/Node provisioning PASS (186 s), LLVM/Vulkan cache hit. FAIL subsequent Cargo +toolchain on standalone; cl.exe missing from PATH. v0.1.7 candidate fixes mode detection and MSVC activation/diagnostics; physical compilation and launch **CLOSED 22.12.2026** (свидетельство владельца: Studio собрана и запущена через билдер v0.1.7 на физической Windows 10, pin 690bdbb2) |
 | Vulkan/GGUF физическая проверка | OPEN: запуск на RX 7800 XT; Windows Server не заменяет |
 | Подписание/SmartScreen | OPEN: текущий payload unsigned; manifest получен из того же канала, не независимая подпись |
 | Сбой питания / несколько экземпляров при update | OPEN: helper rollback обрабатывает обычные ошибки, не транзакцию после прерывания ОС |
