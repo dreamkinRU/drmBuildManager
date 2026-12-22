@@ -31,14 +31,15 @@ if ($results | Where-Object { $_.length -le 260 -and ($_.exitCode -ne 0 -or !$_.
 # physical directory through a short drive alias instead of hiding the failure.
 $drive = 90..68 | ForEach-Object { [string][char]$_ + ':' } | Where-Object { !(Test-Path ($_ + '\')) } | Select-Object -First 1
 if (!$drive) { throw 'No free drive for Ninja long-path regression' }
-& subst.exe $drive $deep
+& subst.exe $drive $nested
 if ($LASTEXITCODE -ne 0) { throw 'Cannot map long Ninja working directory' }
 try {
-    Push-Location ($drive + '\')
+    $aliasPath = Join-Path ($drive + '\') ($deep.Substring($nested.Length).TrimStart('\'))
+    Push-Location $aliasPath
     try {
         $version = & $ninja --version
         if ($LASTEXITCODE -ne 0 -or !$version) { throw 'Ninja short alias regression' }
-        $results += [pscustomobject]@{path=$deep;alias=$drive;length=$deep.Length;ninja=$ninja;version=($version -join ' ');exitCode=0;error=''}
+        $results += [pscustomobject]@{path=$deep;alias=$aliasPath;length=$deep.Length;ninja=$ninja;version=($version -join ' ');exitCode=0;error=''}
     } finally { Pop-Location }
 } finally { & subst.exe $drive /d }
 $results | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:RUNNER_TEMP 'ninja-deep-path.json')
