@@ -247,6 +247,33 @@ fn external_path(path:&Path)->PathBuf{
     }
     path.to_path_buf()
 }
+#[cfg(windows)]
+struct NativeDrive { drive: String, root: PathBuf }
+#[cfg(windows)]
+impl NativeDrive {
+    fn new(root:&Path)->Result<Self,String>{
+        use std::os::windows::process::CommandExt;
+        let root=external_path(root);
+        for letter in (b'R'..=b'Z').rev(){
+            let drive=format!("{}:",letter as char);
+            let alias=PathBuf::from(format!("{}\\",drive));
+            if alias.exists(){continue}
+            let status=Command::new("subst.exe").arg(&drive).arg(&root).creation_flags(0x08000000).status().map_err(|e|e.to_string())?;
+            if !status.success(){continue}
+            let guard=Self{drive,root:alias};
+            if guard.root.canonicalize().ok()==root.canonicalize().ok() && guard.root.is_dir(){return Ok(guard)}
+            return Err("Native short drive mapping verification failed".into())
+        }
+        Err("Native short drive: no available drive letter".into())
+    }
+}
+#[cfg(windows)]
+impl Drop for NativeDrive {
+    fn drop(&mut self){
+        use std::os::windows::process::CommandExt;
+        let _=Command::new("subst.exe").arg(&self.drive).arg("/d").creation_flags(0x08000000).status();
+    }
+}
 #[test]
 fn external_windows_path_normalization(){
     assert_eq!(external_path(Path::new(r"\\?\C:\Builder\dependencies")),PathBuf::from(r"C:\Builder\dependencies"));
@@ -1495,6 +1522,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let executable=if matches!(executable,"cargo"|"rustc"){
                     resolve_env_exe(&portable_env,&format!("{executable}.exe")).ok_or_else(||format!("Не найден {executable} в PATH сборки"))?
                 }else{PathBuf::from(executable)};
+                #[cfg(windows)]
+                let native_drive=if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") && external_path(&cwd).as_os_str().to_string_lossy().len()>65 {
+                    let mapping=NativeDrive::new(&cwd)?;
+                    report("info",format!("Native short path: {} -> {}",cwd.display(),mapping.root.display()),i+1);
+                    Some(mapping)
+                }else{None};
                 let mut native_retry=0;
                 loop {
                 #[cfg(windows)]
@@ -1511,7 +1544,10 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
                 cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]
-                cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
+                {
+                    cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
+                    if let Some(mapping)=&native_drive{cmd.current_dir(&mapping.root);}
+                }
                 let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
                 if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
