@@ -21,27 +21,20 @@ concurrency:
   group: studio-production-${{ github.event.label.name == 'verify-preview-update' && 'verify' || 'build' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 jobs:
-  portable:
+  fast-gate:
     if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
-      contents: write
+      contents: read
       actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || '1')) }}
-    runs-on: windows-latest
-    env:
-      BUILD_PARALLELISM: ${{ matrix.jobs }}
-    timeout-minutes: 90
+    outputs:
+      run: ${{ steps.producer.outputs.run }}
+      name: ${{ steps.producer.outputs.name }}
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Test pinned Studio cache invalidation
-        run: python tests/native/test-studio-times.py
-      - name: Validate frontend syntax
-        run: node --check portable-next/ui/app.js
       - name: Find successful Fast artifact for this revision
         id: producer
         uses: actions/github-script@v8
@@ -73,18 +66,40 @@ jobs:
               await new Promise(resolve => setTimeout(resolve, 20000))
             }
             throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
+  portable:
+    needs: fast-gate
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
+    permissions:
+      contents: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || '1')) }}
+    runs-on: windows-latest
+    env:
+      BUILD_PARALLELISM: ${{ matrix.jobs }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Test pinned Studio cache invalidation
+        run: python tests/native/test-studio-times.py
+      - name: Validate frontend syntax
+        run: node --check portable-next/ui/app.js
       - uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ steps.producer.outputs.run }}
-          name: ${{ steps.producer.outputs.name }}
+          run-id: ${{ needs.fast-gate.outputs.run }}
+          name: ${{ needs.fast-gate.outputs.name }}
           path: builder-output
       - name: Verify Fast checksum before execution
         shell: pwsh
         run: |
           $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
           if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
-          "Reused Builder from Fast ${{ steps.producer.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+          "Reused Builder from Fast ${{ needs.fast-gate.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
       - name: Stage portable EXE, profiles, ZIP and release manifest
         shell: pwsh
         run: |
