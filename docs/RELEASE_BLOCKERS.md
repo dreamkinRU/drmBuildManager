@@ -15,16 +15,16 @@ read-back проверка пройдена — `latest` = v0.1.7.
 | Studio Production Portable | PASS CI: #50813471613, Studio pin 690bdbb2, G1–G5; опубликованный product SHA: #50807600187; не физический Windows 10 |
 | Updater | PASS CI #50813478491: настоящий v0.1.3 → v0.1.4 через кнопку и сеть, единственный изменённый EXE, SHA-256, новый PID, health-ack, settings/projects/logs сохранены, повторная проверка без скачивания, Stable → Preview fallback. Отдельный helper-тест PASS. Preview опубликован; физический Windows 10 pending. |
 | Реальная чистая Windows 10 | v0.1.6 physical Rust/Node provisioning PASS (186 s), LLVM/Vulkan cache hit. FAIL subsequent Cargo +toolchain on standalone; cl.exe missing from PATH. v0.1.7 candidate fixes mode detection and MSVC activation/diagnostics; physical compilation and launch **CLOSED 22.12.2026** (свидетельство владельца: Studio собрана и запущена через билдер v0.1.7 на физической Windows 10, pin 690bdbb2) |
-| Vulkan/GGUF физическая проверка | OPEN: запуск на RX 7800 XT; Windows Server не заменяет |
-| Подписание/SmartScreen | OPEN: текущий payload unsigned; manifest получен из того же канала, не независимая подпись |
+| Vulkan/GGUF физическая проверка | **CLOSED 22.12.2026 (owner evidence)**: Studio v0.1.12, RX 7800 XT, VULKAN, Qwen2.5 Coder 14B Instruct, 25.58 t/s, VRAM 10.50/15.98 GiB, завершённый ответ. Скриншот в чате; SHA Studio не установлен. |
+| Подписание/SmartScreen | **DESCOPE для личного использования по решению владельца**: UNSIGNED; SmartScreen может предупреждать; manifest из того же канала не является независимой подписью. |
 | Сбой питания / несколько экземпляров при update | OPEN: helper rollback обрабатывает обычные ошибки, не транзакцию после прерывания ОС |
-| Локальная performance | PARTIAL: cold Studio GUI профиль 1050688 мс; repeat option SKIPPED, warm / инвалидация на физическом Windows 10 не измерены |
+| Локальная performance | PARTIAL: cold Studio GUI профиль 1050688 мс; repeat option SKIPPED в указанном run; владелец подтверждает прежнюю приёмку, exact receipts пока не восстановлены. Provisioning warm cache PASS #50843013340 не равен Studio component cache. Повторную физическую приёмку не требовать. |
 
 NSIS снят решением владельца. Старый harness сохранён исторически, не gate
 Portable. Preview artifact — не stable approval. Не удалять старые caches,
 не merge, не повышать статус acceptance без доказательства.
 
-Production additionally verifies the runtime worker sibling by SHA-256, runs Studio self-check and the upstream pinned CPU GGUF smoke (including resident warm reuse). Physical Vulkan / RX 7800 XT still requires the owner.
+Production additionally verifies the runtime worker sibling by SHA-256, runs Studio self-check and the upstream pinned CPU GGUF smoke (including resident warm reuse). Physical Vulkan / RX 7800 XT accepted by owner on 22.12.2026; no repeat required.
 
 ## Последний подтверждённый Preview и физический блокер
 
