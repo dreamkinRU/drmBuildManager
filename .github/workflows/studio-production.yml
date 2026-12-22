@@ -107,6 +107,7 @@ jobs:
           if (!$env:ImageVersion) { throw 'Missing Windows runner image version' }
           "STUDIO_IMAGE=$env:ImageVersion" >> $env:GITHUB_ENV
       - uses: actions/cache/restore@v5
+        if: github.event.label.name != 'native-regression'
         id: studio-target
         with:
           path: |
@@ -161,6 +162,18 @@ jobs:
       - name: Bootstrap MSVC x64 and export verified SDK environment
         shell: pwsh
         run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
+      - name: Seed incompatible CMake cache for migration regression
+        if: github.event.label.name == 'native-regression'
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:DBM_CI_GUI_WORKSPACE '.dbm-vk/release/build'
+          $fixture=Join-Path $root 'llama-cpp-sys-2-migration-fixture/out/build'
+          New-Item -ItemType Directory -Force $fixture | Out-Null
+          'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content (Join-Path $fixture 'CMakeCache.txt')
+          Get-ChildItem $root -Directory -Filter 'llama-cpp-sys-2-*' | Where-Object Name -ne 'llama-cpp-sys-2-migration-fixture' | ForEach-Object {
+            $cache=Join-Path $_.FullName 'out/build/CMakeCache.txt'
+            if (Test-Path $cache) { Add-Content $cache 'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' }
+          }
       - name: Build and launch actual Studio through GUI
         env:
           CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
@@ -173,6 +186,14 @@ jobs:
             $timer.Stop()
             @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
           }
+      - name: Verify migration and native compilation evidence
+        if: github.event.label.name == 'native-regression'
+        shell: pwsh
+        run: |
+          $log=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          $lines=Get-Content $log.FullName
+          if (!($lines -match 'Native CMake migration: preserved incompatible tree')) { throw 'Migration not exercised' }
+          if (!($lines -match 'Compiling llama-cpp-sys-2')) { throw 'Native compilation not exercised' }
       - name: Record Studio compilation counts
         id: metrics
         shell: pwsh
@@ -226,7 +247,7 @@ jobs:
       # the five acceptance gates passed, so the next run restores a validated
       # build instead of an untested intermediate.
       - name: Save validated target after five acceptance gates
-        if: steps.studio-target.outputs.cache-hit != 'true'
+        if: steps.studio-target.outputs.cache-hit != 'true' && github.event.label.name != 'native-regression'
         uses: actions/cache/save@v5
         with:
           path: |
