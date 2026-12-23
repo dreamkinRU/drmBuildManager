@@ -66,6 +66,10 @@ jobs:
       - name: Test real Ninja in nested Windows working directories
         shell: pwsh
         run: ./tests/native/ninja-deep-path.ps1
+      - name: Targeted CMake ExternalProject path regression
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/cmake-path-regression.ps1
       - name: Publish Ninja path evidence
         if: always()
         uses: actions/upload-artifact@v6

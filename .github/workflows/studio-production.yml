@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   fast-gate:
-    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (github.event.label.name == 'product-acceptance' || github.event.label.name == 'native-regression'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -68,7 +68,7 @@ jobs:
             throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
   portable:
     needs: fast-gate
-    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (github.event.label.name == 'product-acceptance' || github.event.label.name == 'native-regression'))
     permissions:
       contents: write
       actions: read
@@ -177,6 +177,26 @@ jobs:
       - name: Bootstrap MSVC x64 and export verified SDK environment
         shell: pwsh
         run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
+      - name: Seed incompatible CMake cache for migration regression
+        if: github.event.label.name == 'native-regression'
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:DBM_CI_GUI_WORKSPACE '.dbm-vk/release/build'
+          $fixture=Join-Path $root 'llama-cpp-sys-2-migration-fixture/out/build'
+          New-Item -ItemType Directory -Force $fixture | Out-Null
+          'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content (Join-Path $fixture 'CMakeCache.txt')
+          Get-ChildItem $root -Directory -Filter 'llama-cpp-sys-2-*' | Where-Object Name -ne 'llama-cpp-sys-2-migration-fixture' | ForEach-Object {
+            $cache=Join-Path $_.FullName 'out/build/CMakeCache.txt'
+            if (Test-Path $cache) { (Get-Content $cache) -replace '^CMAKE_CACHEFILE_DIR:INTERNAL=.* }
+          }
+,'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content $cache }
+          }
+          $fingerprints=Join-Path $env:DBM_CI_GUI_WORKSPACE '.dbm-vk/release/.fingerprint'
+          if (Test-Path $fingerprints) {
+            Get-ChildItem $fingerprints -Directory -Filter 'llama-cpp-sys-2-*' | ForEach-Object {
+              Get-ChildItem $_.FullName -File -Filter 'run-build-script-*' | Remove-Item -Force
+            }
+          }
       - name: Build and launch actual Studio through GUI
         env:
           CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
@@ -189,6 +209,14 @@ jobs:
             $timer.Stop()
             @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
           }
+      - name: Verify migration and native compilation evidence
+        if: github.event.label.name == 'native-regression'
+        shell: pwsh
+        run: |
+          $log=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          $lines=Get-Content $log.FullName
+          if (!($lines -match 'Native CMake migration: preserved incompatible tree')) { throw 'Migration not exercised' }
+          if (!($lines -match 'Compiling llama-cpp-sys-2')) { throw 'Native compilation not exercised' }
       - name: Record Studio compilation counts
         id: metrics
         shell: pwsh
@@ -242,7 +270,7 @@ jobs:
       # the five acceptance gates passed, so the next run restores a validated
       # build instead of an untested intermediate.
       - name: Save validated target after five acceptance gates
-        if: steps.studio-target.outputs.cache-hit != 'true'
+        if: steps.studio-target.outputs.cache-hit != 'true' && github.event.label.name != 'native-regression'
         uses: actions/cache/save@v5
         with:
           path: |
