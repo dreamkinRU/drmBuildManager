@@ -243,7 +243,7 @@ jobs:
           $metrics | ConvertTo-Json -Depth 4 | Tee-Object -FilePath portable-dist/studio-cache.json
           "Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
       - name: Measure immediate repeat build through GUI
-        if: inputs.repeat == true
+        if: inputs.repeat == true || github.event.label.name == 'product-acceptance'
         shell: pwsh
         run: |
           $first=Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json
@@ -279,7 +279,7 @@ jobs:
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/permissions
           key: studio-compiled-compact-vulkan-v6-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
       - name: Capture layout preview (static browser render)
-        if: inputs.repeat == true
+        if: inputs.repeat == true || github.event.label.name == 'product-acceptance'
         continue-on-error: true
         shell: pwsh
         run: |
