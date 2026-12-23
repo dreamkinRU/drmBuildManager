@@ -263,7 +263,7 @@ fn migrate_native_cmake(target:&Path)->Result<Vec<PathBuf>,String>{
         let build=entry.path().join("out").join("build");
         let nested=build.join("ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build");
         if !build.is_dir(){continue}
-        let mut stale=false;
+        let mut stale=!build.join("CMakeCache.txt").is_file();
         for folder in [&build,&nested]{
             let cache=folder.join("CMakeCache.txt");
             if cache.is_file(){
@@ -1583,6 +1583,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
                         safe_relative(&cwd,target)?;
                         let native_root=native_drive.as_ref().map(|mapping|mapping.root.clone()).unwrap_or_else(||external_path(&cwd));
+                        report("info",format!("Native target audit: {}",native_root.join(target).display()),i+1);
                         for backup in migrate_native_cmake(&native_root.join(target))?{
                             report("info",format!("Native CMake migration: preserved incompatible tree at {}",backup.display()),i+1);
                         }
@@ -1618,6 +1619,13 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                         let ninja=resolve_env_exe(&portable_env,"ninja.exe").ok_or("Ninja unavailable")?;
                         let cmake=resolve_env_exe(&portable_env,"cmake.exe").ok_or("CMake unavailable")?;
                         cmd.env("CMAKE",external_path(&cmake)).env("CMAKE_MAKE_PROGRAM",external_path(&ninja));
+                    }
+                    #[cfg(windows)]
+                    if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                        let root=native_drive.as_ref().map(|m|m.root.clone()).unwrap_or_else(||external_path(&cwd));
+                        let absolute=root.join(target);
+                        cmd.env("CARGO_TARGET_DIR",&absolute);
+                        report("info",format!("Native Cargo target override: {}",absolute.display()),i+1);
                     }
                     cmd.arg("-vv"); // Cargo otherwise hides failing native build-script stdout.
                     cmd.env("CARGO_BUILD_JOBS",&jobs).env("NUM_JOBS",&jobs).env("CMAKE_BUILD_PARALLEL_LEVEL",&jobs).env("CMAKE_BUILD_VERBOSE","1");
