@@ -306,7 +306,12 @@ fn write_journal(stage:&Path,journal:&UpdateJournal)->Result<(),String>{
     let mut partial=path.as_os_str().to_os_string();
     partial.push(".part");
     let partial=PathBuf::from(partial);
-    std::fs::write(&partial,&bytes).map_err(|e|format!("Запись journal обновления: {e}"))?;
+    {
+        use std::io::Write;
+        let mut file=std::fs::File::create(&partial).map_err(|e|e.to_string())?;
+        file.write_all(&bytes).map_err(|e|e.to_string())?;
+        file.sync_all().map_err(|e|format!("Синхронизация journal обновления: {e}"))?;
+    }
     std::fs::rename(&partial,&path).map_err(|e|format!("Финализация journal обновления: {e}"))?;
     Ok(())
 }
@@ -387,7 +392,8 @@ fn update_stages(root:&Path)->Result<Vec<PathBuf>,String>{
         let entry=entry.map_err(|e|e.to_string())?;
         let name=entry.file_name();
         let name=name.to_string_lossy();
-        if name.starts_with(".app-update-")&&!name.ends_with(".quarantine")&&entry.file_type().map(|t|t.is_dir()).unwrap_or(false){
+        if name.starts_with(".app-update-")&&entry.file_type().map(|t|t.is_dir()).unwrap_or(false){
+            if name.ends_with(".quarantine"){return Err(format!("Обнаружен карантин обновления: {name}. Требуется восстановление."))}
             stages.push(entry.path());
         }
     }
@@ -445,7 +451,10 @@ fn recover_interrupted_update(root:&Path,lock_timeout:Duration)->Result<Recovery
             match assessment.verdict{
                 StageVerdict::Clean=>clean_stage(root,&stage,assessment.journal.as_ref())?,
                 StageVerdict::Skip=>wait_for_helper=true,
-                StageVerdict::Quarantine=>quarantine_stage(&stage)?,
+                StageVerdict::Quarantine=>{
+                    quarantine_stage(&stage)?;
+                    return Err("Повреждён journal обновления; запуск заблокирован, данные сохранены в карантине".into())
+                },
                 StageVerdict::Rollback=>{
                     spawn_rollback_helper(root,&stage)?;
                     return Ok(RecoveryOutcome::HelperSpawned)
@@ -806,8 +815,8 @@ mod tests{
         let corrupt=root.join(".app-update-corrupt");
         std::fs::create_dir_all(&corrupt).unwrap();
         std::fs::write(corrupt.join("journal.json"),b"garbage").unwrap();
-        let outcome=recover_interrupted_update(&root,Duration::from_secs(5)).unwrap();
-        assert!(matches!(outcome,RecoveryOutcome::None));
+        assert!(recover_interrupted_update(&root,Duration::from_secs(5)).is_err());
+        assert!(recover_interrupted_update(&root,Duration::from_secs(5)).is_err());
         assert!(!clean.exists());
         assert!(!corrupt.exists());
         assert!(root.join(".app-update-corrupt.quarantine").is_dir());
