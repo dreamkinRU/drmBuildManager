@@ -53,9 +53,17 @@ function Move-WithRetry([string]$Source, [string]$Target) {
     }
     throw $lastError
 }
+function Get-UpdateSha256([string]$Path) {
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '') }
+        finally { $stream.Dispose() }
+    } finally { $algorithm.Dispose() }
+}
 function Assert-SameContent([string]$First, [string]$Second) {
-    $firstHash = (Get-FileHash -LiteralPath $First -Algorithm SHA256).Hash
-    $secondHash = (Get-FileHash -LiteralPath $Second -Algorithm SHA256).Hash
+    $firstHash = (Get-UpdateSha256 $First)
+    $secondHash = (Get-UpdateSha256 $Second)
     if ($firstHash -ne $secondHash) { throw "Content hash mismatch: $First and $Second" }
 }
 function Save-Journal {
@@ -92,7 +100,7 @@ function Restore-Files {
             if ($existed[$relative]) {
                 $saved = $validBackup[$relative]
                 if (!$saved) { throw "Missing verified backup: $relative" }
-                if (!$backupHashes[$relative] -or (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -ne $backupHashes[$relative]) { throw "Backup SHA-256 mismatch: $relative" }
+                if (!$backupHashes[$relative] -or (Get-UpdateSha256 $saved) -ne $backupHashes[$relative]) { throw "Backup SHA-256 mismatch: $relative" }
                 $pending = $target + '.restore'
                 Copy-WithRetry $saved $pending
                 Assert-SameContent $saved $pending
@@ -144,7 +152,7 @@ try {
                         $saved = Join-Path (Join-Path $stage 'backup') $relative
                         if (!(Test-Path -LiteralPath $saved -PathType Leaf)) { throw "Missing verified backup: $relative" }
                         $recordHash = $state.backupHashes.PSObject.Properties[$relative]
-                        if (!$recordHash -or $recordHash.Value -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -ne $recordHash.Value) { throw "Backup SHA-256 mismatch: $relative" }
+                        if (!$recordHash -or $recordHash.Value -notmatch '^[a-fA-F0-9]{64}$' -or (Get-UpdateSha256 $saved) -ne $recordHash.Value) { throw "Backup SHA-256 mismatch: $relative" }
                         $backupHashes[$relative] = $recordHash.Value
                         $validBackup[$relative] = $saved
                     }
@@ -191,7 +199,7 @@ try {
         $saved = Join-Path $backup $relative
         if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Staged file is missing: $relative" }
         $entry=$hashes.PSObject.Properties[$relative]
-        if (!$entry -or $entry.Value -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $entry.Value) { throw "Staged SHA-256 mismatch: $relative" }
+        if (!$entry -or $entry.Value -notmatch '^[a-fA-F0-9]{64}$' -or (Get-UpdateSha256 $source) -ne $entry.Value) { throw "Staged SHA-256 mismatch: $relative" }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $saved) | Out-Null
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
         $existed[$relative] = Test-Path -LiteralPath $target -PathType Leaf
@@ -200,7 +208,7 @@ try {
             Copy-WithRetry $target $partial
             Assert-SameContent $target $partial
             Move-Item -LiteralPath $partial -Destination $saved -Force -ErrorAction Stop
-            $backupHashes[$relative] = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+            $backupHashes[$relative] = (Get-UpdateSha256 $target)
             $validBackup[$relative] = $saved
         }
     }
