@@ -33,6 +33,10 @@ drmLLMstudio, проверенную ревизию, собрать только
   на `refs/remotes/origin/main`, Studio pin `690bdbb2`. Gate stable self-profile
   закрыт. Preview `preview` — v0.1.7 (те же биты, SHA `af45ecb`). Предыдущий
   stable v0.1.2 (sourceSha `409e98f7`) сохранён владельцем локально.
+- **23.12.2026 — кандидат v0.1.11**: main `666ef99` (PR #30, сериализация
+  updater-хелперов и verified backups). Последующие коммиты готовят native Cargo
+  target к аудированному absolute drive path и миграцию несовместимых CMake-деревьев
+  перед Cargo build. Preview v0.1.11 публикуется после CI green на PR.
 
 ## Решение владельца 22.12.2026 — финальная приёмка
 
@@ -85,6 +89,12 @@ drmLLMstudio, проверенную ревизию, собрать только
 - v0.1.6 опубликована из `99eca4d21a890e7d2adf4a58c997523166bb564b`; Fast #50843013340 (42/42, cold Rust and warm cache PASS), Production #50843013306 (G1–G5), publish/update/read-back #50845706447 PASS.
 - Физический запуск 19:29:03–19:32:10: Rust gzip скачан и распакован, Node 22.23.5 подготовлен, CMake/Ninja, LLVM и Vulkan SDK из кэша. Preflight PASS за 186 с. Следующий блокер: standalone Cargo ошибочно получил `+1.100.1`; cl.exe отсутствовал в PATH. Компиляция не началась.
 - v0.1.7: режим определяется проверкой Cargo, оба бинарника проверяются на точную версию, исполняются из того же PATH сборки по полным путям, проверенный +pin снимается только для standalone. MSVC: vswhere UTF-8, cmd /s /c, UTF-16LE SET, проверка x64 среды и явная диагностика отсутствующих компонентов. Новые нативные тесты фактического standalone Cargo и активации MSVC без Developer Shell. Кэши сохраняются; физический gate OPEN, CI pending.
+
+### Build Recovery — v0.1.11 (кандидат, 23.12.2026)
+
+- Main `666ef99` (PR #30): сериализация updater-хелперов и verified backups перед заменой EXE. Fast CI green: run 51348711774.
+- Кандидат готовит: pin native Cargo target к аудированному absolute drive path (`f73b8f3`), миграцию несовместимых native CMake-деревьев перед Cargo build с сохранением старых outputs (`6cc0dc0`, `570f5a4`), regression evidence для cold native migration (`0080ba4`).
+- CI: Fast + Production на PR ветке. Публикация в preview — после green CI и решения владельца.
 
 ## Инструкция физической приёмки
 
