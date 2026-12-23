@@ -382,7 +382,8 @@ fn assess_stage(stage:&Path)->StageAssessment{
         Ok(journal)=>journal,
         Err(_)=>return StageAssessment{verdict:StageVerdict::Quarantine,journal:None},
     };
-    let verdict=if matches!(journal.phase.as_str(),"committed"|"rolled-back")||ready_marker_valid(stage){
+    let recovery_alive=std::fs::read_to_string(stage.join("recovery-owner")).ok().and_then(|v|v.trim().parse::<u32>().ok()).map(process_alive).unwrap_or(false);
+    let verdict=if recovery_alive{StageVerdict::Skip}else if matches!(journal.phase.as_str(),"committed"|"rolled-back")||ready_marker_valid(stage){
         StageVerdict::Clean
     }else{
         match journal.phase.as_str(){
@@ -435,7 +436,7 @@ fn spawn_rollback_helper(root:&Path,stage:&Path)->Result<(),String>{
     let log=logs.join(format!("app-update-recovery-{}.log",nonce()));
     let output=std::fs::File::create(&log).map_err(|e|format!("Создание журнала восстановления: {e}"))?;
     let errors=output.try_clone().map_err(|e|e.to_string())?;
-    update_helper_command(stage)?
+    let mut child=update_helper_command(stage)?
         .env("DBM_UPDATE_MODE","rollback")
         .env("DBM_UPDATE_ROOT",root)
         .env("DBM_UPDATE_STAGE",stage)
@@ -444,6 +445,13 @@ fn spawn_rollback_helper(root:&Path,stage:&Path)->Result<(),String>{
         .stderr(Stdio::from(errors))
         .spawn()
         .map_err(|e|format!("Запуск helper восстановления: {e}"))?;
+    let reservation=(|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file=std::fs::File::create(stage.join("recovery-owner"))?;
+        write!(file,"{}",child.id())?;
+        file.sync_all()
+    })();
+    if let Err(e)=reservation{let _=child.kill();let _=child.wait();return Err(format!("Резервирование восстановления: {e}"))}
     Ok(())
 }
 enum RecoveryOutcome{None,HelperSpawned}

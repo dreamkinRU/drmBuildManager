@@ -4,7 +4,7 @@ if ($mode -notin @('install','rollback')) { throw "Unknown update helper mode: $
 $root = $env:DBM_UPDATE_ROOT
 $stage = $env:DBM_UPDATE_STAGE
 if ([string]::IsNullOrWhiteSpace($root) -or [string]::IsNullOrWhiteSpace($stage)) { throw 'Update helper arguments are incomplete' }
-if (!(Test-Path -LiteralPath $stage -PathType Container)) { throw "Update staging catalog is missing: $stage" }
+if (!(Test-Path -LiteralPath $stage -PathType Container)) { if ($mode -eq "rollback") { exit 0 }; throw "Update staging catalog is missing: $stage" }
 $allowed = @('drmbuildmanager.exe','profiles/drmbuildmanager/profile.json','profiles/drmllmstudio/profile.json')
 $files = @()
 $hashes = $null
@@ -32,6 +32,8 @@ function Copy-WithRetry([string]$Source, [string]$Target) {
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         try {
             Copy-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
+            $durable = [IO.File]::Open($Target, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            try { $durable.Flush($true) } finally { $durable.Dispose() }
             return
         } catch {
             $lastError = $_

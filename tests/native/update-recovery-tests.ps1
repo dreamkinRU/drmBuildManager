@@ -90,6 +90,20 @@ try {
     Wait-Converged $rollbackRoot $rollbackStage 'rollback'
     Write-Host 'PASS power loss mid-apply rolls back through the boot guard and helper'
 
+    $parallelRoot = Join-Path $out 'recovery-parallel'
+    $parallelStage = New-InterruptedFixture $parallelRoot 'parallel'
+    $env:CI = 'true'
+    $env:DBM_CI_UPDATE_RECOVERY_ROOT = $parallelRoot
+    $env:DBM_CI_UPDATE_LOCK_TIMEOUT_MS = '30000'
+    $env:DBM_CI_UPDATE_RECOVERY_EVIDENCE = Join-Path $out 'recovery-parallel-a.txt'
+    $first = Start-Process -FilePath $app -PassThru
+    $env:DBM_CI_UPDATE_RECOVERY_EVIDENCE = Join-Path $out 'recovery-parallel-b.txt'
+    $second = Start-Process -FilePath $app -PassThru
+    foreach ($proc in @($first,$second)) { if (!$proc.WaitForExit(60000)) { $proc.Kill(); throw 'Parallel boot timed out' }; if ($proc.ExitCode -ne 0) { throw 'Parallel boot failed' } }
+    Wait-Converged $parallelRoot $parallelStage 'parallel'
+    if (@(Get-ChildItem -LiteralPath (Join-Path $parallelRoot 'logs') -Filter 'app-update-recovery-*.log').Count -ne 1) { throw 'Duplicate recovery helper spawned' }
+    Write-Host 'PASS simultaneous recovery boots spawn exactly one helper'
+
     $committedRoot = Join-Path $out 'recovery-committed'
     $committedStage = New-InterruptedFixture $committedRoot 'committed'
     $journal = Get-Content -LiteralPath (Join-Path $committedStage 'journal.json') -Raw | ConvertFrom-Json
