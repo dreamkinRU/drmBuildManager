@@ -247,6 +247,83 @@ fn external_path(path:&Path)->PathBuf{
     }
     path.to_path_buf()
 }
+// CMake caches absolute paths; never reuse a generated tree under a different drive spelling.
+fn cmake_cache_matches(cache:&str, expected:&Path)->bool{
+    let normalize=|s:&str|s.replace('\\',"/").trim_end_matches('/').to_ascii_lowercase();
+    cache.lines().find_map(|line|line.strip_prefix("CMAKE_CACHEFILE_DIR:INTERNAL="))
+        .map(|v|normalize(v)==normalize(&expected.to_string_lossy())).unwrap_or(false)
+}
+fn migrate_native_cmake(target:&Path)->Result<Vec<PathBuf>,String>{
+    let mut moved=Vec::new();
+    let dir=target.join("release").join("build");
+    if !dir.exists(){return Ok(moved)}
+    for entry in std::fs::read_dir(&dir).map_err(|e|e.to_string())?{
+        let entry=entry.map_err(|e|e.to_string())?;
+        if !entry.file_name().to_string_lossy().starts_with("llama-cpp-sys-2-"){continue}
+        let build=entry.path().join("out").join("build");
+        let nested=build.join("ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build");
+        if !build.is_dir(){continue}
+        let mut stale=!build.join("CMakeCache.txt").is_file();
+        for folder in [&build,&nested]{
+            let cache=folder.join("CMakeCache.txt");
+            if cache.is_file(){
+                let contents=std::fs::read_to_string(&cache).map_err(|e|e.to_string())?;
+                stale |= !cmake_cache_matches(&contents,folder);
+            }
+        }
+        if stale{
+            let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
+            let backup=build.with_file_name(format!("build.dbm-path-backup-{nonce}"));
+            std::fs::rename(&build,&backup).map_err(|e|format!("Native CMake migration {}: {e}",build.display()))?;
+            moved.push(backup);
+        }
+    }
+    Ok(moved)
+}
+#[test]
+fn native_cmake_path_migration_contract(){
+    assert!(!cmake_cache_matches("CMAKE_CACHEFILE_DIR:INTERNAL=C:/long/out/build\n",Path::new("Z:/out/build")));
+    assert!(cmake_cache_matches("CMAKE_CACHEFILE_DIR:INTERNAL=Z:/out/build\n",Path::new("z:/out/build")));
+    let root=std::env::temp_dir().join(format!("dbm-migration-{}",std::process::id()));
+    let build=root.join("release/build/llama-cpp-sys-2-fixture/out/build");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("CMakeCache.txt"),"CMAKE_CACHEFILE_DIR:INTERNAL=C:/old/build\n").unwrap();
+    std::fs::write(root.join("keep.txt"),"cache").unwrap();
+    let moved=migrate_native_cmake(&root).unwrap();
+    assert_eq!(moved.len(),1);
+    assert!(moved[0].join("CMakeCache.txt").is_file());
+    assert!(!build.exists());
+    assert!(root.join("keep.txt").is_file());
+    assert!(migrate_native_cmake(&root).unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[cfg(windows)]
+struct NativeDrive { drive: String, root: PathBuf }
+#[cfg(windows)]
+impl NativeDrive {
+    fn new(root:&Path)->Result<Self,String>{
+        use std::os::windows::process::CommandExt;
+        let root=external_path(root);
+        for letter in (b'R'..=b'Z').rev(){
+            let drive=format!("{}:",letter as char);
+            let alias=PathBuf::from(format!("{}\\",drive));
+            if alias.exists(){continue}
+            let status=Command::new("subst.exe").arg(&drive).arg(&root).creation_flags(0x08000000).status().map_err(|e|e.to_string())?;
+            if !status.success(){continue}
+            let guard=Self{drive,root:alias};
+            if guard.root.canonicalize().ok()==root.canonicalize().ok() && guard.root.is_dir(){return Ok(guard)}
+            return Err("Native short drive mapping verification failed".into())
+        }
+        Err("Native short drive: no available drive letter".into())
+    }
+}
+#[cfg(windows)]
+impl Drop for NativeDrive {
+    fn drop(&mut self){
+        use std::os::windows::process::CommandExt;
+        let _=Command::new("subst.exe").arg(&self.drive).arg("/d").creation_flags(0x08000000).status();
+    }
+}
 #[test]
 fn external_windows_path_normalization(){
     assert_eq!(external_path(Path::new(r"\\?\C:\Builder\dependencies")),PathBuf::from(r"C:\Builder\dependencies"));
@@ -1495,16 +1572,62 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let executable=if matches!(executable,"cargo"|"rustc"){
                     resolve_env_exe(&portable_env,&format!("{executable}.exe")).ok_or_else(||format!("Не найден {executable} в PATH сборки"))?
                 }else{PathBuf::from(executable)};
-                let mut cmd=Command::new(executable);
+                #[cfg(windows)]
+                let native_drive=if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") && external_path(&cwd).as_os_str().to_string_lossy().len()>65 {
+                    let mapping=NativeDrive::new(&cwd)?;
+                    report("info",format!("Native short path: {} -> {}",cwd.display(),mapping.root.display()),i+1);
+                    Some(mapping)
+                }else{None};
+                #[cfg(windows)]
+                if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
+                    if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                        safe_relative(&cwd,target)?;
+                        let native_root=native_drive.as_ref().map(|mapping|mapping.root.clone()).unwrap_or_else(||external_path(&cwd));
+                        report("info",format!("Native target audit: {}",native_root.join(target).display()),i+1);
+                        for backup in migrate_native_cmake(&native_root.join(target))?{
+                            report("info",format!("Native CMake migration: preserved incompatible tree at {}",backup.display()),i+1);
+                        }
+                    }
+                }
+                let mut native_retry=0;
+                loop {
+                #[cfg(windows)]
+                if step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
+                    let ninja=resolve_env_exe(&portable_env,"ninja.exe").ok_or("Native Doctor: ninja.exe not found")?;
+                    let cmake=resolve_env_exe(&portable_env,"cmake.exe").ok_or("Native Doctor: cmake.exe not found")?;
+                    let mut probe=Command::new(&ninja);
+                    probe.arg("--version").current_dir(external_path(&cwd)).envs(portable_env.iter().map(|(k,v)|(k,v)));
+                    let result=probe.output().map_err(|e|format!("Native Doctor: {}: {e}",ninja.display()))?;
+                    if !result.status.success(){return Err("Native Doctor: ninja --version failed".into())}
+                    report("info",format!("Native Doctor: Ninja {} at {}; CMake {}",decode_output(&result.stdout).trim(),ninja.display(),cmake.display()),i+1);
+                }
+                let mut cmd=Command::new(&executable);
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
                 cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]
-                cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
+                {
+                    cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
+                    if let Some(mapping)=&native_drive{cmd.current_dir(&mapping.root);}
+                }
                 let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
                 if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
                     let limit=4;
                     let jobs=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL").and_then(|v|v.parse::<usize>().ok()).unwrap_or(2).clamp(1,limit).to_string();
+                    #[cfg(windows)]
+                    {
+                        let ninja=resolve_env_exe(&portable_env,"ninja.exe").ok_or("Ninja unavailable")?;
+                        let cmake=resolve_env_exe(&portable_env,"cmake.exe").ok_or("CMake unavailable")?;
+                        cmd.env("CMAKE",external_path(&cmake)).env("CMAKE_MAKE_PROGRAM",external_path(&ninja));
+                    }
+                    #[cfg(windows)]
+                    if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                        let root=native_drive.as_ref().map(|m|m.root.clone()).unwrap_or_else(||external_path(&cwd));
+                        let absolute=root.join(target);
+                        cmd.env("CARGO_TARGET_DIR",&absolute);
+                        report("info",format!("Native Cargo target override: {}",absolute.display()),i+1);
+                    }
+                    cmd.arg("-vv"); // Cargo otherwise hides failing native build-script stdout.
                     cmd.env("CARGO_BUILD_JOBS",&jobs).env("NUM_JOBS",&jobs).env("CMAKE_BUILD_PARALLEL_LEVEL",&jobs).env("CMAKE_BUILD_VERBOSE","1");
                     cmd.env_remove("CARGO_MAKEFLAGS").env_remove("MAKEFLAGS").env_remove("MFLAGS");
                     report("info",format!("Native build: Cargo / CMake jobs={jobs}"),i+1);
@@ -1573,7 +1696,41 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                             }
                         }
                     }
+                    #[cfg(windows)]
+                    if native_retry==0 && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
+                        if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                            let dir=safe_relative(&cwd,target)?.join("release").join("build");
+                            let ninja=resolve_env_exe(&portable_env,"ninja.exe").ok_or("Ninja unavailable")?;
+                            let mut repaired=false;
+                            if let Ok(entries)=std::fs::read_dir(dir){
+                                for entry in entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("llama-cpp-sys-2-")){
+                                    let nested=entry.path().join("out/build/ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build");
+                                    let cache=nested.join("CMakeCache.txt");
+                                    if !cache.is_file(){continue}
+                                    let mut probe=Command::new(&ninja);
+                                    probe.arg("--version").current_dir(external_path(&nested)).envs(portable_env.iter().map(|(k,v)|(k,v)));
+                                    match probe.output(){
+                                        Ok(o) if o.status.success()=>{},
+                                        other=>{report("info",format!("Native Doctor: nested Ninja probe failed at {}: {:?}",nested.display(),other),i+1);continue}
+                                    }
+                                    let contents=std::fs::read_to_string(&cache).map_err(|e|e.to_string())?;
+                                    let expected=external_path(&ninja).to_string_lossy().replace('\\',"/");
+                                    let stale=contents.lines().find_map(|line|line.strip_prefix("CMAKE_MAKE_PROGRAM:FILEPATH=")).map(|v|!v.eq_ignore_ascii_case(&expected)).unwrap_or(false);
+                                    if stale {
+                                        let backup=nested.join(format!("CMakeCache.dbm-backup-{}.txt",std::process::id()));
+                                        if backup.exists(){continue}
+                                        std::fs::rename(&cache,&backup).map_err(|e|e.to_string())?;
+                                        report("info",format!("Native Recovery: stale nested CMake cache preserved at {}",backup.display()),i+1);
+                                        repaired=true;
+                                    }
+                                }
+                            }
+                            if repaired{native_retry+=1;report("info","Native Recovery: retry once after targeted cache repair".into(),i+1);continue}
+                        }
+                    }
                     return Err(format!("Шаг {} завершился с кодом {:?}",i+1,status.code()))
+                }
+                break;
                 }
             }
             "mkdir"=>std::fs::create_dir_all(safe_relative(&cwd,&step.to)?).map_err(|e|e.to_string())?,

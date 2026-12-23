@@ -63,6 +63,16 @@ jobs:
         if: steps.scope.outputs.toolchain == 'true'
         shell: pwsh
         run: ./tests/native/portable-rust-preflight.ps1
+      - name: Test real Ninja in nested Windows working directories
+        shell: pwsh
+        run: ./tests/native/ninja-deep-path.ps1
+      - name: Publish Ninja path evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ninja-deep-path
+          path: ${{ runner.temp }}/ninja-deep-path.json
+          if-no-files-found: warn
       - name: Validate frontend syntax
         run: node --check portable-next/ui/app.js
       - name: Identify tracked Builder inputs

@@ -1,6 +1,6 @@
 {
   "productName": "drmBuildManager",
-  "version": "0.1.7",
+  "version": "0.1.11",
   "identifier": "ru.dreamkin.drmbuildmanager",
   "build": {
     "frontendDist": "ui"

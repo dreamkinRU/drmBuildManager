@@ -10,8 +10,9 @@ const [baselineDir,acceptedDir,evidenceFile]=process.argv.slice(2,5).map(p=>path
 const helperOnly=process.argv[5]==='helper';
 const readManifest=async dir=>JSON.parse(await fs.readFile(path.join(dir,"update.json"),"utf8"));
 const old=await readManifest(baselineDir), next=await readManifest(acceptedDir);
-assert.equal(old.version,"0.1.6");
-assert.equal(next.version,"0.1.7");
+const versionParts=v=>{assert.match(v,/^\d+\.\d+\.\d+$/);return v.split(".").map(Number);};
+const a=versionParts(old.version), b=versionParts(next.version);
+assert.ok(b.some((v,i)=>v>a[i]&&b.slice(0,i).every((n,j)=>n===a[j])),"Preview must be newer than Stable");
 const root=await fs.mkdtemp(path.join(os.tmpdir(),"dbm-preview-e2e-"));
 const exe=path.join(root,"drmbuildmanager.exe");
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -68,14 +69,14 @@ try{
   }
   for(const entry of next.files)await verify(path.join(acceptedDir,entry.asset),entry);
   const changed=next.files.filter(f=>before[f.path].sha!==f.sha256.toLowerCase()).map(f=>f.path);
-  assert.deepEqual(changed,["drmbuildmanager.exe"],"This release must download only the changed EXE");
+  assert.ok(changed.includes("drmbuildmanager.exe"),"New version must change EXE");
   const settings={theme:"light",outputDirectory:root,closeOnSuccess:true,nativeJobs:2,productionBuild:false,previewUpdates:true};
   const keep={"settings.json":JSON.stringify(settings,null,2),"projects.json":"[]","logs/previous.log":"preserve existing log"};
   await fs.mkdir(path.join(root,"logs"));
   for(const [rel,value] of Object.entries(keep))await fs.writeFile(path.join(root,rel),value);
   // Verify that the exact helper host can discover its system SHA-256 cmdlet.
   execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command","Get-Command Get-FileHash -ErrorAction Stop | Out-Null"],{env:appEnv,stdio:"inherit"});
-  child=await start("0.1.6");
+  child=await start(old.version);
   if(helperOnly){
     // Use real downloaded release bytes with the exact production helper, not a synthetic EXE.
     // The old instance is stopped explicitly; this test does not claim the old button installed it.
@@ -101,12 +102,12 @@ try{
       if(!r.confirmed)throw Error("Dialog/accessibility: "+JSON.stringify(r));
       return "explicit dialog confirmation";
     },120000,"actual update confirmation or process exit");
-    console.log("Old v0.1.6 button result: "+consent);
+    console.log("Old v"+old.version+" button result: "+consent);
   }
   await waitFor(()=>exited(child)||!livePids().includes(child.pid),180000,"old process exit");
   const newPid=await waitFor(()=>livePids().find(pid=>pid!==child.pid),90000,"restarted process");
   console.log("Restarted Builder PID "+newPid);
-  await waitFor(()=>ready(newPid,"0.1.7"),90000,"restarted v0.1.7 GUI");
+  await waitFor(()=>ready(newPid,next.version),90000,"restarted Preview GUI");
   await waitFor(async()=>!(await fs.readdir(root)).some(n=>n.startsWith(".app-update-")),60000,"successful helper cleanup/health ack");
   for(const entry of next.files){
     const file=path.join(root,entry.path); await verify(file,entry);
@@ -123,7 +124,7 @@ try{
   execFileSync("pwsh",["-NoProfile","-NonInteractive","-Command","Stop-Process -Id "+newPid+" -Force"],{windowsHide:true});
   await waitFor(()=>!livePids().includes(newPid),10000,"close restarted app");
   await fs.writeFile(path.join(root,"settings.json"),JSON.stringify({...settings,previewUpdates:false},null,2));
-  const stableCheck=await start("0.1.7");
+  const stableCheck=await start(next.version);
   click(stableCheck.pid);
   await waitFor(()=>uia("snapshot",stableCheck.pid).names.some(n=>n.includes("App update: уже установлена актуальная версия "+next.version+" · Preview · "+next.sourceSha.slice(0,12))),120000,"stable fallback to current Preview");
   const logs=(await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"));

@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       parallelism:
-        description: 'Native CMake jobs (1 baseline, 4 experimental)'
+        description: 'Native CMake jobs (1 baseline, 2 local parity, 4 experimental)'
         type: choice
-        options: ['1', '4']
+        options: ['1', '2', '4']
         default: '1'
       repeat:
         description: 'Measure a second build in the same workspace'
@@ -22,13 +22,17 @@ concurrency:
   cancel-in-progress: false
 jobs:
   portable:
-    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && contains(github.event.pull_request.labels.*.name, 'product-acceptance'))
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
     permissions:
       contents: write
       actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || '1')) }}
     runs-on: windows-latest
     env:
-      BUILD_PARALLELISM: ${{ inputs.parallelism || '1' }}
+      BUILD_PARALLELISM: ${{ matrix.jobs }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -103,6 +107,7 @@ jobs:
           if (!$env:ImageVersion) { throw 'Missing Windows runner image version' }
           "STUDIO_IMAGE=$env:ImageVersion" >> $env:GITHUB_ENV
       - uses: actions/cache/restore@v5
+        if: github.event.label.name != 'native-regression'
         id: studio-target
         with:
           path: |
@@ -157,6 +162,18 @@ jobs:
       - name: Bootstrap MSVC x64 and export verified SDK environment
         shell: pwsh
         run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
+      - name: Seed incompatible CMake cache for migration regression
+        if: github.event.label.name == 'native-regression'
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:DBM_CI_GUI_WORKSPACE '.dbm-vk/release/build'
+          $fixture=Join-Path $root 'llama-cpp-sys-2-migration-fixture/out/build'
+          New-Item -ItemType Directory -Force $fixture | Out-Null
+          'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content (Join-Path $fixture 'CMakeCache.txt')
+          Get-ChildItem $root -Directory -Filter 'llama-cpp-sys-2-*' | Where-Object Name -ne 'llama-cpp-sys-2-migration-fixture' | ForEach-Object {
+            $cache=Join-Path $_.FullName 'out/build/CMakeCache.txt'
+            if (Test-Path $cache) { Add-Content $cache 'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' }
+          }
       - name: Build and launch actual Studio through GUI
         env:
           CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
@@ -169,6 +186,14 @@ jobs:
             $timer.Stop()
             @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
           }
+      - name: Verify migration and native compilation evidence
+        if: github.event.label.name == 'native-regression'
+        shell: pwsh
+        run: |
+          $log=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          $lines=Get-Content $log.FullName
+          if (!($lines -match 'Native CMake migration: preserved incompatible tree')) { throw 'Migration not exercised' }
+          if (!($lines -match 'Compiling llama-cpp-sys-2')) { throw 'Native compilation not exercised' }
       - name: Record Studio compilation counts
         id: metrics
         shell: pwsh
@@ -222,7 +247,7 @@ jobs:
       # the five acceptance gates passed, so the next run restores a validated
       # build instead of an untested intermediate.
       - name: Save validated target after five acceptance gates
-        if: steps.studio-target.outputs.cache-hit != 'true'
+        if: steps.studio-target.outputs.cache-hit != 'true' && github.event.label.name != 'native-regression'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -256,7 +281,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: studio-production-evidence
+          name: studio-production-evidence${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
           path: |
             portable-dist/
             !portable-dist/cache/**
@@ -265,13 +290,13 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v6
         with:
-          name: accepted-builder-portable
+          name: accepted-builder-portable${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
           path: portable-dist/drmBuildManager-Portable-win-x64.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         if: success()
         with:
-          name: builder-preview-update-${{ github.event.pull_request.head.sha || github.sha }}
+          name: builder-preview-update-${{ github.event.pull_request.head.sha || github.sha }}${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
           path: update-channel/
           if-no-files-found: error
       # Stable/latest is never touched by this workflow. Publication is explicit;
@@ -348,12 +373,13 @@ jobs:
           run-id: ${{ steps.accepted.outputs.run }}
           name: ${{ steps.accepted.outputs.name }}
           path: update-channel
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: 50843013306
-          name: builder-preview-update-99eca4d21a890e7d2adf4a58c997523166bb564b
-          path: baseline-channel
+      - name: Download unchanged Stable baseline
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download latest --repo $env:GITHUB_REPOSITORY --dir baseline-channel --pattern '*'
+          if ($LASTEXITCODE) { throw 'Could not download Stable baseline' }
       - uses: actions/setup-node@v6
         with:
           node-version: '22.23.5'
@@ -370,29 +396,30 @@ jobs:
           ./tests/packaging/verify-update-manifest.ps1 -Destination baseline-channel
           $manifest=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
           $baseline=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
-          if ($manifest.sourceSha -ne $env:HEAD_SHA -or $manifest.version -ne '0.1.7' -or $baseline.version -ne '0.1.6') { throw 'Unexpected release candidate or baseline' }
+          if ($manifest.sourceSha -ne $env:HEAD_SHA -or [version]$manifest.version -le [version]$baseline.version) { throw 'Unexpected release candidate or baseline' }
           $pr=gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:PR" | ConvertFrom-Json
           if ($LASTEXITCODE -or !$pr.draft -or $pr.head.sha -ne $env:CURRENT_HEAD -or $env:LABEL -notin $pr.labels.name) { throw 'Release approval or HEAD changed' }
-      - name: Publish accepted v0.1.7 prerelease only
+      - name: Publish accepted prerelease only
         if: github.event.label.name == 'publish-preview-update'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          $notes="Preview v0.1.7 only. Source SHA: $env:HEAD_SHA. Physical Windows 10 acceptance pending."
+          $version=(Get-Content update-channel/update.json -Raw | ConvertFrom-Json).version
+          $notes="Preview v$version only. Source SHA: $env:HEAD_SHA. Physical Windows 10 acceptance pending."
           $view=gh release view preview --repo $env:GITHUB_REPOSITORY --json isPrerelease,isDraft 2>&1
           if ($LASTEXITCODE -eq 0) {
             if (!(($view | ConvertFrom-Json).isPrerelease)) { throw 'Refusing to overwrite a non-prerelease preview tag' }
           } elseif ($view -match 'release not found|Not Found|HTTP 404') {
-            gh release create preview --draft --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $env:HEAD_SHA --title 'drmBuildManager Preview v0.1.7' --notes $notes
+            gh release create preview --draft --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $env:HEAD_SHA --title "drmBuildManager Preview v$version" --notes $notes
             if ($LASTEXITCODE) { throw 'Could not create preview draft' }
           } else { throw "Could not inspect preview release: $view" }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
-          gh release edit preview --repo $env:GITHUB_REPOSITORY --draft=false --prerelease --latest=false --title 'drmBuildManager Preview v0.1.7' --notes $notes
+          gh release edit preview --repo $env:GITHUB_REPOSITORY --draft=false --prerelease --latest=false --title "drmBuildManager Preview v$version" --notes $notes
           if ($LASTEXITCODE) { throw 'Could not publish preview' }
           gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
           if ($LASTEXITCODE) { throw 'Could not download published assets' }
@@ -415,7 +442,7 @@ jobs:
       - name: Real published payload replacement and restart using production helper
         shell: pwsh
         run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-helper-evidence.json helper
-      - name: Actual v0.1.6 to v0.1.7 network update in WebView2
+      - name: Actual Stable to Preview network update in WebView2
         if: always() && !cancelled()
         shell: pwsh
         run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-update-evidence.json
