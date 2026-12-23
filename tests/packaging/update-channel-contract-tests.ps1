@@ -179,7 +179,8 @@ try {
     $committedRoot = Join-Path $temp 'helper-committed'
     $committedStage = Join-Path $temp 'helper-committed-stage'
     New-HelperPayload $committedRoot $committedStage 'committed'
-    $committedJournal = $interruptedJournal.Clone()
+    $committedJournal = [ordered]@{}
+    foreach ($key in $interruptedJournal.Keys) { $committedJournal[$key] = $interruptedJournal[$key] }
     $committedJournal['phase'] = 'committed'
     [IO.File]::WriteAllText((Join-Path $committedStage 'journal.json'), ($committedJournal | ConvertTo-Json -Depth 4 -Compress))
     [IO.File]::WriteAllText((Join-Path $committedStage 'ready.txt'), 'ready')
