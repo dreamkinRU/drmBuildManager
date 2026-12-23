@@ -187,9 +187,9 @@ jobs:
           'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content (Join-Path $fixture 'CMakeCache.txt')
           Get-ChildItem $root -Directory -Filter 'llama-cpp-sys-2-*' | Where-Object Name -ne 'llama-cpp-sys-2-migration-fixture' | ForEach-Object {
             $cache=Join-Path $_.FullName 'out/build/CMakeCache.txt'
-            if (Test-Path $cache) { (Get-Content $cache) -replace '^CMAKE_CACHEFILE_DIR:INTERNAL=.* }
-          }
-,'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content $cache }
+            if (Test-Path $cache) {
+              (Get-Content $cache) -replace '^CMAKE_CACHEFILE_DIR:INTERNAL=.*$','CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content $cache
+            }
           }
           $fingerprints=Join-Path $env:DBM_CI_GUI_WORKSPACE '.dbm-vk/release/.fingerprint'
           if (Test-Path $fingerprints) {
