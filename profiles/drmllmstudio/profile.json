@@ -11,7 +11,7 @@
         "ci",
         "--prefer-offline"
       ],
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "frontend"
@@ -24,7 +24,7 @@
         "run",
         "build"
       ],
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "frontend"
@@ -36,7 +36,7 @@
       "args": [
         "scripts/make_icon.py"
       ],
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "frontend"
@@ -54,7 +54,7 @@
         "--target",
         "x86_64-pc-windows-msvc"
       ],
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "worker"
@@ -85,7 +85,7 @@
         "CARGO_TARGET_DIR": ".dbm-vk",
         "LIBCLANG_PATH": "C:\\Program Files\\LLVM\\bin"
       },
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "worker"
@@ -94,7 +94,7 @@
       "cwd": "apps/desktop/src-tauri",
       "operation": "mkdir",
       "to": "binaries",
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "worker"
@@ -104,7 +104,7 @@
       "operation": "copy",
       "from": ".dbm-vk/release/drm-stdio-local-worker.exe",
       "to": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "worker"
@@ -121,7 +121,7 @@
         "1",
         "--no-deps"
       ],
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "desktop"
@@ -137,7 +137,7 @@
         "--target",
         "x86_64-pc-windows-msvc"
       ],
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "desktop"
@@ -152,7 +152,7 @@
         "--release",
         "--locked"
       ],
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "desktop",
@@ -168,7 +168,7 @@
         "--release",
         "--locked"
       ],
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "desktop"
@@ -178,7 +178,7 @@
       "operation": "copy",
       "from": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
       "to": "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe",
-      "verification": "COMMAND REVIEWED; NATIVE ACCEPTANCE PENDING",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
       "source": "drmLLMstudio f7dbf828 apps/desktop/src-tauri/src/local_inference.rs:worker_binary; .github/workflows/desktop-candidate.yml",
       "execution": "NOT RUN",
       "component": "desktop"
