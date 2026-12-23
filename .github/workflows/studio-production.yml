@@ -373,6 +373,17 @@ jobs:
                 if (fetched !== 0) continue
                 const diff = await exec.exec('git', ['diff', '--quiet', run.head_sha, head, '--', ...paths], {ignoreReturnCode: true})
                 if (diff !== 0) continue
+                // Compare the entire native job, allowing only the exact release-only routing change.
+                const nativeJob = async sha => {
+                  const {stdout} = await exec.getExecOutput('git', ['show', sha + ':.github/workflows/studio-production.yml'])
+                  const start = stdout.indexOf('\n  portable:\n')
+                  const end = stdout.indexOf('\n  publish-preview:', start)
+                  if (start < 0 || end < 0) throw Error('Cannot identify native job')
+                  return stdout.slice(start, end).replace(
+                    "    if: (github.event_name == 'workflow_dispatch' && !inputs.release_only) || (github.event_name == 'pull_request' && github.event.label.name",
+                    "    if: github.event_name == 'workflow_dispatch' || (github.event.label.name")
+                }
+                if (await nativeJob(run.head_sha) !== await nativeJob(head)) continue
               }
               // Require the actual native acceptance job, not a delivery-only success.
               const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...context.repo, run_id: run.id, filter: 'latest', per_page: 100})
