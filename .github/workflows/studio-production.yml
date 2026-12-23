@@ -21,27 +21,20 @@ concurrency:
   group: studio-production-${{ github.event.label.name == 'verify-preview-update' && 'verify' || 'build' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 jobs:
-  portable:
-    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
+  fast-gate:
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (github.event.label.name == 'product-acceptance' || github.event.label.name == 'native-regression'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
-      contents: write
+      contents: read
       actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || '1')) }}
-    runs-on: windows-latest
-    env:
-      BUILD_PARALLELISM: ${{ matrix.jobs }}
-    timeout-minutes: 90
+    outputs:
+      run: ${{ steps.producer.outputs.run }}
+      name: ${{ steps.producer.outputs.name }}
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Test pinned Studio cache invalidation
-        run: python tests/native/test-studio-times.py
-      - name: Validate frontend syntax
-        run: node --check portable-next/ui/app.js
       - name: Find successful Fast artifact for this revision
         id: producer
         uses: actions/github-script@v8
@@ -73,25 +66,48 @@ jobs:
               await new Promise(resolve => setTimeout(resolve, 20000))
             }
             throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
+  portable:
+    needs: fast-gate
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (github.event.label.name == 'product-acceptance' || github.event.label.name == 'native-regression'))
+    permissions:
+      contents: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || '1')) }}
+    runs-on: windows-latest
+    env:
+      BUILD_PARALLELISM: ${{ matrix.jobs }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Validate Studio cache contract and frontend
+        shell: pwsh
+        run: |
+          python tests/native/test-studio-times.py
+          if ($LASTEXITCODE) { throw 'Studio cache contract failed' }
+          node --check portable-next/ui/app.js
+          if ($LASTEXITCODE) { throw 'Frontend syntax failed' }
       - uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ steps.producer.outputs.run }}
-          name: ${{ steps.producer.outputs.name }}
+          run-id: ${{ needs.fast-gate.outputs.run }}
+          name: ${{ needs.fast-gate.outputs.name }}
           path: builder-output
-      - name: Verify Fast checksum before execution
+      - name: Verify Fast checksum and stage portable distribution
         shell: pwsh
         run: |
           $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
           if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
-          "Reused Builder from Fast ${{ steps.producer.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
-      - name: Stage portable EXE, profiles, ZIP and release manifest
-        shell: pwsh
-        run: |
+          "Reused Builder from Fast ${{ needs.fast-gate.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
           ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha '${{ github.event.pull_request.head.sha || github.sha }}'
           ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
           Get-Content portable-dist/evidence.json
       - name: Restore cache kit (git mirror, lean tools, compact tools)
+        id: cache-kit
         uses: ./.github/actions/dbm-cache
         with:
           phase: restore
@@ -107,7 +123,6 @@ jobs:
           if (!$env:ImageVersion) { throw 'Missing Windows runner image version' }
           "STUDIO_IMAGE=$env:ImageVersion" >> $env:GITHUB_ENV
       - uses: actions/cache/restore@v5
-        if: github.event.label.name != 'native-regression'
         id: studio-target
         with:
           path: |
@@ -128,13 +143,13 @@ jobs:
           New-Item -ItemType Directory -Force $env:DBM_DEPENDENCIES | Out-Null
           ./tests/native/compact-clang.ps1
           if (!(Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) { throw 'Compact DLL unavailable' }
-      - name: Package compact Vulkan SDK and select it for acceptance
-        shell: pwsh
-        run: ./tests/native/compact-vulkan.ps1
+          ./tests/native/compact-vulkan.ps1
       - name: Save cache kit (git mirror, compact tools) on miss
         uses: ./.github/actions/dbm-cache
         with:
           phase: save
+          git-hit: ${{ steps.cache-kit.outputs.git-hit }}
+          compact-hit: ${{ steps.cache-kit.outputs.compact-hit }}
       - name: Prepare CI profile and verify generated inputs
         env:
           MATCHED_TARGET: ${{ steps.studio-target.outputs.cache-hit == 'true' }}
@@ -172,7 +187,15 @@ jobs:
           'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content (Join-Path $fixture 'CMakeCache.txt')
           Get-ChildItem $root -Directory -Filter 'llama-cpp-sys-2-*' | Where-Object Name -ne 'llama-cpp-sys-2-migration-fixture' | ForEach-Object {
             $cache=Join-Path $_.FullName 'out/build/CMakeCache.txt'
-            if (Test-Path $cache) { Add-Content $cache 'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' }
+            if (Test-Path $cache) {
+              (Get-Content $cache) -replace '^CMAKE_CACHEFILE_DIR:INTERNAL=.*$','CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content $cache
+            }
+          }
+          $fingerprints=Join-Path $env:DBM_CI_GUI_WORKSPACE '.dbm-vk/release/.fingerprint'
+          if (Test-Path $fingerprints) {
+            Get-ChildItem $fingerprints -Directory -Filter 'llama-cpp-sys-2-*' | ForEach-Object {
+              Get-ChildItem $_.FullName -File -Filter 'run-build-script-*' | Remove-Item -Force
+            }
           }
       - name: Build and launch actual Studio through GUI
         env:
@@ -220,7 +243,7 @@ jobs:
           $metrics | ConvertTo-Json -Depth 4 | Tee-Object -FilePath portable-dist/studio-cache.json
           "Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
       - name: Measure immediate repeat build through GUI
-        if: inputs.repeat == true
+        if: inputs.repeat == true || github.event.label.name == 'product-acceptance'
         shell: pwsh
         run: |
           $first=Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json
@@ -256,7 +279,7 @@ jobs:
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/permissions
           key: studio-compiled-compact-vulkan-v6-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
       - name: Capture layout preview (static browser render)
-        if: inputs.repeat == true
+        if: inputs.repeat == true || github.event.label.name == 'product-acceptance'
         continue-on-error: true
         shell: pwsh
         run: |
