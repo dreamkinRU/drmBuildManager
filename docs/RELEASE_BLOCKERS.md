@@ -1,30 +1,27 @@
-# Release gates — обновлено 22.12.2026
+# Release gates — обновлено 23.12.2026
 
-Актуальное состояние — ROADMAP.md. 22.12.2026: PR #26 влит в `main`
-(merge-коммит `6566362`, head `af45ecb`) по явному решению владельца; merge
-**не закрывает** открытые gates таблицы ниже. Доказательства в таблице —
-снимок на 21.12.2026; история прежних gates находится в Git (main 0b6df2de).
-22.12.2026: владелец подтвердил сборку и запуск Studio на физической Windows 10
-(gate ниже отмечен CLOSED); stable v0.1.7 опубликован владельцем вручную,
-read-back проверка пройдена — `latest` = v0.1.7.
+Актуальное состояние — ROADMAP.md. 23.12.2026: PR #33 влит в `main`
+(merge-коммит `993f8ec`) — journaled power-loss recovery и multi-instance
+update lock закрывает gate update recovery. Fast CI green на main:
+run 51410746880.
 
-| Gate | Актуальное состояние (21.12.2026) |
+| Gate | Актуальное состояние (23.12.2026) |
 |---|---|
 | Stable self-profile соответствует main | **CLOSED 22.12.2026**: `latest` = v0.1.7 (sourceSha `af45ecb`), опубликован владельцем вручную; read-back: SHA-256 всех ассетов совпали с `update.json`, self-профиль → `refs/remotes/origin/main` |
-| Windows Fast + негативные GUI-отказы | PASS: #50813471584 на последнем тестовом HEAD; опубликованный product SHA: #50807600207 (40/40 Rust tests) |
+| Windows Fast + негативные GUI-отказы | PASS: #50813471584 на последнем тестовом HEAD; опубликованный product SHA: #50807600207 (40/40 Rust tests); main Fast green: run 51410746880 |
 | Studio Production Portable | PASS CI: #50813471613, Studio pin 690bdbb2, G1–G5; опубликованный product SHA: #50807600187; не физический Windows 10 |
 | Updater | PASS CI #50813478491: настоящий v0.1.3 → v0.1.4 через кнопку и сеть, единственный изменённый EXE, SHA-256, новый PID, health-ack, settings/projects/logs сохранены, повторная проверка без скачивания, Stable → Preview fallback. Отдельный helper-тест PASS. Preview опубликован; физический Windows 10 pending. |
 | Реальная чистая Windows 10 | v0.1.6 physical Rust/Node provisioning PASS (186 s), LLVM/Vulkan cache hit. FAIL subsequent Cargo +toolchain on standalone; cl.exe missing from PATH. v0.1.7 candidate fixes mode detection and MSVC activation/diagnostics; physical compilation and launch **CLOSED 22.12.2026** (свидетельство владельца: Studio собрана и запущена через билдер v0.1.7 на физической Windows 10, pin 690bdbb2) |
 | Vulkan/GGUF физическая проверка | **CLOSED 22.12.2026 (owner evidence)**: Studio v0.1.12, RX 7800 XT, VULKAN, Qwen2.5 Coder 14B Instruct, 25.58 t/s, VRAM 10.50/15.98 GiB, завершённый ответ. Скриншот в чате; SHA Studio не установлен. |
 | Подписание/SmartScreen | **DESCOPE для личного использования по решению владельца**: UNSIGNED; SmartScreen может предупреждать; manifest из того же канала не является независимой подписью. |
-| Сбой питания / несколько экземпляров при update | OPEN: helper rollback обрабатывает обычные ошибки, не транзакцию после прерывания ОС |
+| Сбой питания / несколько экземпляров при update | **CLOSED 23.12.2026 (PR #33)**: write-ahead journal (staging/started/backup/apply/committed/rolled-back), atomic apply через verified .new + rename, boot-time recovery, exclusive .app-update.lock. Тесты в Fast CI: journal contract, interrupt/rollback/committed/corrupt/lock-contention, boot-guard end-to-end (`tests/native/update-recovery-tests.ps1`). |
 | Локальная performance | PARTIAL: cold Studio GUI профиль 1050688 мс; repeat option SKIPPED в указанном run; владелец подтверждает прежнюю приёмку, exact receipts пока не восстановлены. Provisioning warm cache PASS #50843013340 не равен Studio component cache. Повторную физическую приёмку не требовать. |
 
 NSIS снят решением владельца. Старый harness сохранён исторически, не gate
 Portable. Preview artifact — не stable approval. Не удалять старые caches,
 не merge, не повышать статус acceptance без доказательства.
 
-Production additionally verifies the runtime worker sibling by SHA-256, runs Studio self-check and the upstream pinned CPU GGUF smoke (including resident warm reuse). Physical Vulkan / RX 7800 XT accepted by owner on 22.12.2026; no repeat required.
+Production additionally verifies the runtime worker sibling by SHA-256, runs Studio self-check and the upstream pinned CPU GGUF smoke (including resident warm reuse). Physical Vulkan / RX 7800 XT accepted by owner on 22.12.2026; no repeat required. Power-loss recovery and multi-instance update lock accepted via PR #33 on 23.12.2026 (journaled recovery, Fast CI run 51410746880).
 
 ## Последний подтверждённый Preview и физический блокер
 

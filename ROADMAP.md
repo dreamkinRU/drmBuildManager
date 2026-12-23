@@ -8,7 +8,7 @@ drmLLMstudio, проверенную ревизию, собрать только
 целевой Windows 10. Portable-only; NSIS, универсальный CLI и произвольные
 проекты исключены из обязательного MVP. Legacy .NET/NSIS остаются историей.
 
-## Текущее состояние (22.12.2026)
+## Текущее состояние (23.12.2026)
 
 - По явному решению владельца PR #26 влит в `main`: merge-коммит `6566362`,
   head `af45ecb` (линия Preview v0.1.3→v0.1.7). Post-merge Fast на `main`:
@@ -24,7 +24,9 @@ drmLLMstudio, проверенную ревизию, собрать только
   по-прежнему история, в `main` не возвращался.
 - Владелец подтвердил (22.12.2026): на физической Windows 10 через билдер v0.1.7
   **собрана и запущена Studio** (pin `690bdbb2`). Gate «Реальная Windows 10:
-  компиляция + запуск» закрыт свидетельством владельца. Vulkan/GGUF CLOSED по свидетельству владельца ниже. Остаются технические gates: тёплый кэш receipts и power-loss/multi-instance update.
+  компиляция + запуск» закрыт свидетельством владельца. Vulkan/GGUF CLOSED по свидетельству владельца ниже. 23.12.2026: PR #33 закрыл gate
+  power-loss/multi-instance update (journaled recovery + update lock). Остающаяся
+  техническая gate: тёплый кэш receipts.
 - Issue #5 закрыт как **descope** по решению владельца: отдельный CLI
   `plan`/`history` не требуется.
 - Stable `latest` — **v0.1.7** (опубликован владельцем вручную 22.12.2026:
@@ -33,18 +35,26 @@ drmLLMstudio, проверенную ревизию, собрать только
   на `refs/remotes/origin/main`, Studio pin `690bdbb2`. Gate stable self-profile
   закрыт. Preview `preview` — v0.1.7 (те же биты, SHA `af45ecb`). Предыдущий
   stable v0.1.2 (sourceSha `409e98f7`) сохранён владельцем локально.
-- **23.12.2026 — кандидат v0.1.11**: main `666ef99` (PR #30, сериализация
-  updater-хелперов и verified backups). Последующие коммиты готовят native Cargo
-  target к аудированному absolute drive path и миграцию несовместимых CMake-деревьев
-  перед Cargo build. Preview v0.1.11 публикуется после CI green на PR.
+- **23.12.2026 — кандидат v0.1.11**: main `993f8ec` (PR #33, journaled power-loss
+  recovery и multi-instance update lock). PR #30 (`666ef99`) сериализовал
+  updater-хелперов и verified backups; PR #32 синхронизировал версии в
+  README/ROADMAP. Последующие коммиты готовят native Cargo target к
+  аудированному absolute drive path и миграцию несовместимых CMake-деревьев
+  перед Cargo build. Fast CI green на main: run 51410746880. Preview v0.1.11
+  публикуется после CI green на PR и решения владельца.
 
 ## Решение владельца 22.12.2026 — финальная приёмка
 
 - Vulkan/GGUF: CLOSED (owner evidence): Studio v0.1.12, RX 7800 XT, backend VULKAN, Qwen2.5 Coder 14B Instruct, 25.58 t/s, VRAM 10.50/15.98 GiB, завершённый ответ. Скриншот предоставлен в чате; точный SHA запущенной Studio не установлен. Повторную физическую приёмку не требовать.
 - Signing: DESCOPE для личного использования, UNSIGNED. SHA-256 не заменяет независимую подпись; предупреждения SmartScreen возможны. Публичное распространение требует отдельного решения.
 - Warm cache: владелец подтверждает ранее выполненные приёмки; Fast #50843013340 подтверждает provisioning cache, но exact Studio component receipts и физический repeat benchmark пока не восстановлены. Не повторять физические тесты; искать архивные доказательства.
-- Update recovery: обычное обновление и rollback не повторять; аварийное прерывание ОС и конкурентный запуск остаются отдельным техническим gate до доказательства.
-- Stable v0.1.7 сохраняется; новый релиз не объявлять до закрытия технических gates.
+- Update recovery: обычное обновление и rollback не повторять; **23.12.2026 —
+  CLOSED (PR #33)**: write-ahead journal (staging/started/backup/apply/committed/
+  rolled-back), atomic apply через verified .new + rename, boot-time recovery,
+  exclusive .app-update.lock. Тесты: journal contract, interrupt/rollback/committed/
+  corrupt/lock-contention сценарии, boot-guard end-to-end recovery
+  (`tests/native/update-recovery-tests.ps1` в Fast CI).
+- Stable v0.1.7 сохраняется; кандидат v0.1.11 готовится к публикации в preview.
 
 ## Снимок состояния (21.12.2026, исторический)
 
@@ -92,9 +102,19 @@ drmLLMstudio, проверенную ревизию, собрать только
 
 ### Build Recovery — v0.1.11 (кандидат, 23.12.2026)
 
-- Main `666ef99` (PR #30): сериализация updater-хелперов и verified backups перед заменой EXE. Fast CI green: run 51348711774.
-- Кандидат готовит: pin native Cargo target к аудированному absolute drive path (`f73b8f3`), миграцию несовместимых native CMake-деревьев перед Cargo build с сохранением старых outputs (`6cc0dc0`, `570f5a4`), regression evidence для cold native migration (`0080ba4`).
-- CI: Fast + Production на PR ветке. Публикация в preview — после green CI и решения владельца.
+- Main `993f8ec` (PR #33): journaled power-loss recovery и multi-instance update
+  lock. Write-ahead journal общий для Rust app и PowerShell helper; atomic apply
+  через verified .new + rename; boot-time recovery; exclusive .app-update.lock.
+  Fast CI green на main: run 51410746880.
+- PR #30 (`666ef99`): сериализация updater-хелперов и verified backups перед
+  заменой EXE. Fast CI green: run 51348711774.
+- PR #32: синхронизация версий v0.1.7 stable / v0.1.11 candidate в README и ROADMAP.
+- Кандидат готовит: pin native Cargo target к аудированному absolute drive path
+  (`f73b8f3`), миграцию несовместимых native CMake-деревьев перед Cargo build с
+  сохранением старых outputs (`6cc0dc0`, `570f5a4`), regression evidence для
+  cold native migration (`0080ba4`).
+- CI: Fast green на main (51410746880). Production на PR ветке. Публикация в
+  preview — после green CI и решения владельца.
 
 ## Инструкция физической приёмки
 
