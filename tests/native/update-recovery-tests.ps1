@@ -31,6 +31,11 @@ function New-InterruptedFixture([string]$Root, [string]$Marker) {
         files = @('drmbuildmanager.exe','profiles/drmbuildmanager/profile.json','profiles/drmllmstudio/profile.json')
         touched = @('drmbuildmanager.exe','profiles/drmbuildmanager/profile.json')
         existed = @{'drmbuildmanager.exe'=$true;'profiles/drmbuildmanager/profile.json'=$true;'profiles/drmllmstudio/profile.json'=$true}
+        backupHashes = @{
+            'drmbuildmanager.exe' = (Get-FileHash -LiteralPath (Join-Path $stage 'backup/drmbuildmanager.exe') -Algorithm SHA256).Hash
+            'profiles/drmbuildmanager/profile.json' = (Get-FileHash -LiteralPath (Join-Path $stage 'backup/profiles/drmbuildmanager/profile.json') -Algorithm SHA256).Hash
+            'profiles/drmllmstudio/profile.json' = (Get-FileHash -LiteralPath (Join-Path $stage 'backup/profiles/drmllmstudio/profile.json') -Algorithm SHA256).Hash
+        }
     }
     Write-Text (Join-Path $stage 'journal.json') ($journal | ConvertTo-Json -Depth 4 -Compress)
     return $stage

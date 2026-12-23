@@ -16,6 +16,7 @@ if ($mode -eq 'install') {
     if ($processId -le 0 -or $files.Count -lt 1 -or $files.Count -gt 3 -or @($files | Select-Object -Unique).Count -ne $files.Count -or @($files | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Update helper arguments are incomplete' }
 }
 $validBackup = @{}
+$backupHashes = @{}
 $existed = @{}
 $touched = @{}
 $journal = Join-Path $stage 'journal.json'
@@ -67,10 +68,13 @@ function Save-Journal {
         files = @($files)
         touched = @($touched.Keys)
         existed = $existed
+        backupHashes = $backupHashes
     }
     $temp = $journal + '.part'
-    [IO.File]::WriteAllText($temp, ($state | ConvertTo-Json -Depth 4 -Compress), [Text.Encoding]::ASCII)
-    Move-Item -LiteralPath $temp -Destination $journal -Force -ErrorAction Stop
+    $bytes = [Text.Encoding]::ASCII.GetBytes(($state | ConvertTo-Json -Depth 4 -Compress))
+    $stream = [IO.File]::Open($temp, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    if ([IO.File]::Exists($journal)) { [IO.File]::Replace($temp, $journal, $null) } else { [IO.File]::Move($temp, $journal) }
 }
 function Read-Journal {
     if (!(Test-Path -LiteralPath $journal -PathType Leaf)) { return $null }
@@ -88,6 +92,7 @@ function Restore-Files {
             if ($existed[$relative]) {
                 $saved = $validBackup[$relative]
                 if (!$saved) { throw "Missing verified backup: $relative" }
+                if (!$backupHashes[$relative] -or (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -ne $backupHashes[$relative]) { throw "Backup SHA-256 mismatch: $relative" }
                 $pending = $target + '.restore'
                 Copy-WithRetry $saved $pending
                 Assert-SameContent $saved $pending
@@ -110,12 +115,15 @@ $marker = Join-Path $stage 'ready.txt'
 $oldHealth = $env:DBM_UPDATE_HEALTH_FILE
 # OS releases this exclusive handle even if the helper is killed.
 # Keep the lock file: deleting it would introduce a race between contenders.
-try {
-    $lock = [System.IO.File]::Open((Join-Path $root '.app-update.lock'), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-} catch {
-    [Console]::Error.WriteLine('Another update helper owns the installation lock.')
-    exit 2
-}
+$lock = $null
+$lockDeadline = [DateTime]::UtcNow.AddSeconds(5)
+do {
+    try { $lock = [System.IO.File]::Open((Join-Path $root '.app-update.lock'), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None) } catch {
+        if ([DateTime]::UtcNow -ge $lockDeadline) { [Console]::Error.WriteLine('Another update helper owns the installation lock.'); exit 2 }
+        Start-Sleep -Milliseconds 100
+    }
+} until ($lock)
+if (!(Test-Path -LiteralPath $stage -PathType Container)) { $lock.Dispose(); exit 0 }
 try {
     if ($mode -eq 'rollback') {
         try {
@@ -135,6 +143,9 @@ try {
                     if ($existed[$relative]) {
                         $saved = Join-Path (Join-Path $stage 'backup') $relative
                         if (!(Test-Path -LiteralPath $saved -PathType Leaf)) { throw "Missing verified backup: $relative" }
+                        $recordHash = $state.backupHashes.PSObject.Properties[$relative]
+                        if (!$recordHash -or $recordHash.Value -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -ne $recordHash.Value) { throw "Backup SHA-256 mismatch: $relative" }
+                        $backupHashes[$relative] = $recordHash.Value
                         $validBackup[$relative] = $saved
                     }
                 }
@@ -189,6 +200,7 @@ try {
             Copy-WithRetry $target $partial
             Assert-SameContent $target $partial
             Move-Item -LiteralPath $partial -Destination $saved -Force -ErrorAction Stop
+            $backupHashes[$relative] = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
             $validBackup[$relative] = $saved
         }
     }
