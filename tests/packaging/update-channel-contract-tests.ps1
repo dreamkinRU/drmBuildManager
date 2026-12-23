@@ -21,6 +21,7 @@ function Set-HelperEnvironment([string]$Root, [string]$Stage, [string]$Selected=
     $env:DBM_UPDATE_STAGE = $Stage
     $env:DBM_UPDATE_PID = '999999'
     $env:DBM_UPDATE_FILES = $Selected
+    Remove-Item Env:DBM_UPDATE_MODE -ErrorAction SilentlyContinue
     $hashes=@{}
     foreach($relative in ($Selected -split ';')){$hashes[$relative]=(Get-FileHash -LiteralPath (Join-Path $Stage ("new/"+$relative))).Hash}
     $env:DBM_UPDATE_HASHES=$hashes|ConvertTo-Json -Compress
@@ -31,6 +32,8 @@ function Clear-HelperEnvironment {
     Remove-Item Env:DBM_UPDATE_PID -ErrorAction SilentlyContinue
     Remove-Item Env:DBM_UPDATE_FILES -ErrorAction SilentlyContinue
     Remove-Item Env:DBM_UPDATE_HASHES -ErrorAction SilentlyContinue
+    Remove-Item Env:DBM_UPDATE_MODE -ErrorAction SilentlyContinue
+    Remove-Item Env:DBM_CI_JOURNAL_EVIDENCE -ErrorAction SilentlyContinue
 }
 function New-HelperPayload([string]$Root, [string]$Stage, [string]$Marker) {
     New-Item -ItemType Directory -Force -Path $Root, (Join-Path $Root 'profiles/drmbuildmanager'), (Join-Path $Root 'profiles/drmllmstudio'), (Join-Path $Stage 'new/profiles/drmbuildmanager'), (Join-Path $Stage 'new/profiles/drmllmstudio') | Out-Null
@@ -82,11 +85,12 @@ try {
     $successStage = Join-Path $temp 'helper-success-stage'
     New-HelperPayload $successRoot $successStage 'success'
     $fixtureSource = Join-Path $temp 'fixture.rs'
-    [IO.File]::WriteAllText($fixtureSource, 'fn main() { if let Some(p)=std::env::var_os("DBM_UPDATE_HEALTH_FILE"){std::fs::write(p,b"ready").unwrap();} }')
+    [IO.File]::WriteAllText($fixtureSource, 'fn main() { if let Some(p)=std::env::var_os("DBM_UPDATE_HEALTH_FILE"){ if let Some(e)=std::env::var_os("DBM_CI_JOURNAL_EVIDENCE"){ let stage=std::path::Path::new(&p).parent().unwrap().to_path_buf(); let _=std::fs::copy(stage.join("journal.json"),e); } std::fs::write(p,b"ready").unwrap(); } }')
     & rustc $fixtureSource -o (Join-Path $successStage 'new/drmbuildmanager.exe')
     Assert-Contract ($LASTEXITCODE -eq 0) 'Could not compile helper fixture'
     $expectedHash = (Get-FileHash -LiteralPath (Join-Path $successStage 'new/drmbuildmanager.exe') -Algorithm SHA256).Hash
     Set-HelperEnvironment $successRoot $successStage
+    $env:DBM_CI_JOURNAL_EVIDENCE = Join-Path $temp 'journal-evidence.json'
     & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw)
     Assert-Contract ($LASTEXITCODE -eq 0) 'Helper success scenario failed'
     Assert-Contract ((Get-FileHash -LiteralPath (Join-Path $successRoot 'drmbuildmanager.exe') -Algorithm SHA256).Hash -eq $expectedHash) 'Helper did not install the new EXE'
@@ -94,6 +98,15 @@ try {
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $successRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'new-studio-success') 'Studio profile was not updated'
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $successRoot 'settings.json') -Raw) -eq 'keep-success') 'Settings were changed by helper'
     Assert-Contract (!(Test-Path -LiteralPath $successStage)) 'Successful helper did not clean staging'
+    Assert-Contract (!(Test-Path -LiteralPath (Join-Path $successRoot 'drmbuildmanager.exe.new'))) 'Atomic apply left a pending EXE file'
+    Assert-Contract (!(Test-Path -LiteralPath (Join-Path $successRoot 'profiles/drmbuildmanager/profile.json.new'))) 'Atomic apply left a pending profile file'
+    $journalEvidence = Get-Content -LiteralPath $env:DBM_CI_JOURNAL_EVIDENCE -Raw | ConvertFrom-Json
+    Assert-Contract ($journalEvidence.schemaVersion -eq 1) 'Journal schema version was not recorded'
+    Assert-Contract ($journalEvidence.phase -eq 'apply') 'Journal was not in apply phase at health acknowledgement'
+    Assert-Contract (@($journalEvidence.touched).Count -eq 3) 'Journal did not record every touched file ahead of apply'
+    Assert-Contract ([int]$journalEvidence.helperPid -gt 0) 'Journal did not record the helper PID'
+    Assert-Contract ([bool]$journalEvidence.existed.'drmbuildmanager.exe') 'Journal lost the prior-existence record'
+    Remove-Item Env:DBM_CI_JOURNAL_EVIDENCE -ErrorAction SilentlyContinue
 
     $partialRoot = Join-Path $temp 'helper-partial'
     $partialStage = Join-Path $temp 'helper-partial-stage'
@@ -130,7 +143,84 @@ try {
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $rollbackRoot 'profiles/drmbuildmanager/profile.json') -Raw) -eq 'old-self-rollback') 'Self profile rollback failed'
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $rollbackRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'old-studio-rollback') 'Studio profile rollback failed'
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $rollbackRoot 'settings.json') -Raw) -eq 'keep-rollback') 'Settings changed during rollback'
-    Write-Output 'Direct update channel and helper contracts: PASS (manifest, tamper rejection, replacement, changed files only, no-ack rollback, invalid EXE rollback, settings preservation)'
+
+    $interruptedRoot = Join-Path $temp 'helper-interrupted'
+    $interruptedStage = Join-Path $temp 'helper-interrupted-stage'
+    New-HelperPayload $interruptedRoot $interruptedStage 'interrupted'
+    New-Item -ItemType Directory -Force -Path (Join-Path $interruptedStage 'backup/profiles/drmbuildmanager'), (Join-Path $interruptedStage 'backup/profiles/drmllmstudio') | Out-Null
+    Copy-Item (Join-Path $interruptedRoot 'drmbuildmanager.exe') (Join-Path $interruptedStage 'backup/drmbuildmanager.exe')
+    Copy-Item (Join-Path $interruptedRoot 'profiles/drmbuildmanager/profile.json') (Join-Path $interruptedStage 'backup/profiles/drmbuildmanager/profile.json')
+    Copy-Item (Join-Path $interruptedRoot 'profiles/drmllmstudio/profile.json') (Join-Path $interruptedStage 'backup/profiles/drmllmstudio/profile.json')
+    [IO.File]::WriteAllText((Join-Path $interruptedRoot 'drmbuildmanager.exe'), 'new-interrupted')
+    [IO.File]::WriteAllText((Join-Path $interruptedRoot 'profiles/drmbuildmanager/profile.json'), 'new-self-interrupted')
+    [IO.File]::WriteAllText((Join-Path $interruptedRoot 'drmbuildmanager.exe.new'), 'pending-leftover')
+    $interruptedJournal = [ordered]@{
+        schemaVersion = 1
+        phase = 'apply'
+        ownerPid = 1
+        helperPid = 0
+        files = @('drmbuildmanager.exe','profiles/drmbuildmanager/profile.json','profiles/drmllmstudio/profile.json')
+        touched = @('drmbuildmanager.exe','profiles/drmbuildmanager/profile.json')
+        existed = @{'drmbuildmanager.exe'=$true;'profiles/drmbuildmanager/profile.json'=$true;'profiles/drmllmstudio/profile.json'=$true}
+        backupHashes = @{
+            'drmbuildmanager.exe' = (Get-FileHash -LiteralPath (Join-Path $interruptedStage 'backup/drmbuildmanager.exe') -Algorithm SHA256).Hash
+            'profiles/drmbuildmanager/profile.json' = (Get-FileHash -LiteralPath (Join-Path $interruptedStage 'backup/profiles/drmbuildmanager/profile.json') -Algorithm SHA256).Hash
+            'profiles/drmllmstudio/profile.json' = (Get-FileHash -LiteralPath (Join-Path $interruptedStage 'backup/profiles/drmllmstudio/profile.json') -Algorithm SHA256).Hash
+        }
+    }
+    [IO.File]::WriteAllText((Join-Path $interruptedStage 'journal.json'), ($interruptedJournal | ConvertTo-Json -Depth 4 -Compress))
+    $env:DBM_UPDATE_ROOT = $interruptedRoot
+    $env:DBM_UPDATE_STAGE = $interruptedStage
+    $env:DBM_UPDATE_MODE = 'rollback'
+    & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw)
+    Assert-Contract ($LASTEXITCODE -eq 0) 'Rollback mode failed on an interrupted apply'
+    Assert-Contract ((Get-Content -LiteralPath (Join-Path $interruptedRoot 'drmbuildmanager.exe') -Raw) -eq 'old-interrupted') 'Rollback mode did not restore the EXE'
+    Assert-Contract ((Get-Content -LiteralPath (Join-Path $interruptedRoot 'profiles/drmbuildmanager/profile.json') -Raw) -eq 'old-self-interrupted') 'Rollback mode did not restore the self profile'
+    Assert-Contract ((Get-Content -LiteralPath (Join-Path $interruptedRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'old-studio-interrupted') 'Rollback mode changed an untouched profile'
+    Assert-Contract ((Get-Content -LiteralPath (Join-Path $interruptedRoot 'settings.json') -Raw) -eq 'keep-interrupted') 'Rollback mode changed settings'
+    Assert-Contract (!(Test-Path -LiteralPath (Join-Path $interruptedRoot 'drmbuildmanager.exe.new'))) 'Rollback mode left a pending file'
+    Assert-Contract (!(Test-Path -LiteralPath $interruptedStage)) 'Rollback mode did not clean staging'
+
+    $committedRoot = Join-Path $temp 'helper-committed'
+    $committedStage = Join-Path $temp 'helper-committed-stage'
+    New-HelperPayload $committedRoot $committedStage 'committed'
+    $committedJournal = [ordered]@{}
+    foreach ($key in $interruptedJournal.Keys) { $committedJournal[$key] = $interruptedJournal[$key] }
+    $committedJournal['phase'] = 'committed'
+    [IO.File]::WriteAllText((Join-Path $committedStage 'journal.json'), ($committedJournal | ConvertTo-Json -Depth 4 -Compress))
+    [IO.File]::WriteAllText((Join-Path $committedStage 'ready.txt'), 'ready')
+    $env:DBM_UPDATE_ROOT = $committedRoot
+    $env:DBM_UPDATE_STAGE = $committedStage
+    & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw)
+    Assert-Contract ($LASTEXITCODE -eq 0) 'Rollback mode failed on a committed stage'
+    Assert-Contract ((Get-Content -LiteralPath (Join-Path $committedRoot 'drmbuildmanager.exe') -Raw) -eq 'old-committed') 'Rollback mode rewrote a committed EXE'
+    Assert-Contract (!(Test-Path -LiteralPath $committedStage)) 'Rollback mode did not clean a committed stage'
+
+    $corruptRoot = Join-Path $temp 'helper-corrupt'
+    $corruptStage = Join-Path $temp 'helper-corrupt-stage'
+    New-HelperPayload $corruptRoot $corruptStage 'corrupt'
+    [IO.File]::WriteAllText((Join-Path $corruptStage 'journal.json'), '{not json')
+    $env:DBM_UPDATE_ROOT = $corruptRoot
+    $env:DBM_UPDATE_STAGE = $corruptStage
+    & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw) 2>$null
+    Assert-Contract ($LASTEXITCODE -ne 0) 'Rollback mode accepted a corrupt journal'
+    Assert-Contract ((Get-Content -LiteralPath (Join-Path $corruptRoot 'drmbuildmanager.exe') -Raw) -eq 'old-corrupt') 'Corrupt journal rollback touched the EXE'
+    Assert-Contract (Test-Path -LiteralPath $corruptStage) 'Corrupt journal rollback destroyed evidence'
+
+    $contendedRoot = Join-Path $temp 'helper-contended'
+    $contendedStage = Join-Path $temp 'helper-contended-stage'
+    New-HelperPayload $contendedRoot $contendedStage 'contended'
+    Set-HelperEnvironment $contendedRoot $contendedStage
+    $heldLock = [System.IO.File]::Open((Join-Path $contendedRoot '.app-update.lock'), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw) 2>$null
+        Assert-Contract ($LASTEXITCODE -eq 2) 'Helper did not refuse a contended installation lock'
+        Assert-Contract ((Get-Content -LiteralPath (Join-Path $contendedRoot 'drmbuildmanager.exe') -Raw) -eq 'old-contended') 'Contended helper touched the EXE'
+    } finally {
+        $heldLock.Dispose()
+    }
+    Clear-HelperEnvironment
+    Write-Output 'Direct update channel and helper contracts: PASS (manifest, tamper rejection, replacement, changed files only, no-ack rollback, invalid EXE rollback, settings preservation, write-ahead journal, atomic apply, interrupted rollback mode, committed cleanup, corrupt journal refusal, lock contention)'
     exit 0
 } finally {
     Clear-HelperEnvironment

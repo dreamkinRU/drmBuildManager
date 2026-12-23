@@ -1,6 +1,6 @@
 use crate::{external_path,file_sha256,AppState};
 use serde::{Deserialize,Serialize};
-use std::{io::Read,path::{Path,PathBuf},process::{Command,Stdio},time::{Duration,SystemTime,UNIX_EPOCH}};
+use std::{io::Read,path::{Path,PathBuf},process::{Command,Stdio},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use tauri::{AppHandle,State};
 
 const UPDATE_BASE:&str="https://github.com/dreamkinRU/drmBuildManager/releases/download/latest/";
@@ -19,6 +19,38 @@ struct UpdateFile { asset:String, path:String, sha256:String, bytes:u64 }
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(rename_all="camelCase")]
 struct UpdateManifest { schema_version:u32, version:String, source_sha:String, files:Vec<UpdateFile> }
+fn null_default<'de,D,T>(deserializer:D)->Result<T,D::Error>
+where D:serde::Deserializer<'de>,T:Deserialize<'de>+Default{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+fn string_list<'de,D>(deserializer:D)->Result<Vec<String>,D::Error>
+where D:serde::Deserializer<'de>{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany{One(String),Many(Vec<String>)}
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)?{
+        None=>Vec::new(),
+        Some(OneOrMany::One(value))=>vec![value],
+        Some(OneOrMany::Many(values))=>values,
+    })
+}
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(rename_all="camelCase")]
+struct UpdateJournal{
+    #[serde(default,deserialize_with="null_default")]
+    schema_version:u32,
+    phase:String,
+    #[serde(default,deserialize_with="null_default")]
+    owner_pid:u32,
+    #[serde(default,deserialize_with="null_default")]
+    helper_pid:u32,
+    #[serde(default,deserialize_with="string_list")]
+    files:Vec<String>,
+    #[serde(default,deserialize_with="string_list")]
+    touched:Vec<String>,
+    #[serde(default,deserialize_with="null_default")]
+    existed:std::collections::HashMap<String,bool>,
+}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
 pub(crate) struct AppUpdateCheck { available:bool, current_version:String, version:String, source_sha:String, manifest_id:String, preview:bool, newer_installed:bool }
@@ -40,6 +72,13 @@ fn powershell(script:&str)->Command{
         command.creation_flags(0x08000000);
     }
     command
+}
+fn update_helper_command(stage:&Path)->Result<Command,String>{
+    let script=stage.join("update-helper.ps1");
+    std::fs::write(&script,INSTALL_SCRIPT).map_err(|e|format!("Запись helper обновления: {e}"))?;
+    let mut command=powershell("& $env:DBM_UPDATE_SCRIPT");
+    command.env("DBM_UPDATE_SCRIPT",&script);
+    Ok(command)
 }
 fn asset_url(preview:bool,asset:&str)->Result<String,String>{
     if asset.is_empty()||asset.len()>128||!asset.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-')){
@@ -227,7 +266,7 @@ fn stage_update(root:&Path,manifest:&UpdateManifest,preview:bool)->Result<PathBu
     }
     Ok(stage)
 }
-fn spawn_helper(root:&Path,stage:&Path,manifest:&UpdateManifest)->Result<(),String>{
+fn spawn_helper(root:&Path,stage:&Path,manifest:&UpdateManifest)->Result<std::process::Child,String>{
     let logs=root.join("logs");
     std::fs::create_dir_all(&logs).map_err(|e|format!("Создание каталога журналов: {e}"))?;
     let log=logs.join(format!("app-update-{}.log",nonce()));
@@ -237,7 +276,7 @@ fn spawn_helper(root:&Path,stage:&Path,manifest:&UpdateManifest)->Result<(),Stri
     if files.is_empty(){return Err("Нет изменённых файлов для установки".into())}
     let hashes:std::collections::BTreeMap<_,_>=manifest.files.iter().filter(|f|files.contains(&f.path.as_str())).map(|f|(f.path.clone(),f.sha256.clone())).collect();
     let files=files.join(";");
-    powershell(INSTALL_SCRIPT)
+    update_helper_command(stage)?
         .env("DBM_UPDATE_ROOT",root)
         .env("DBM_UPDATE_STAGE",stage)
         .env("DBM_UPDATE_PID",std::process::id().to_string())
@@ -247,8 +286,239 @@ fn spawn_helper(root:&Path,stage:&Path,manifest:&UpdateManifest)->Result<(),Stri
         .stdout(Stdio::from(output))
         .stderr(Stdio::from(errors))
         .spawn()
-        .map_err(|e|format!("Запуск helper обновления: {e}"))?;
+        .map_err(|e|format!("Запуск helper обновления: {e}"))
+}
+fn valid_relative_path(value:&str)->bool{
+    !value.is_empty()&&value.len()<=260&&value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'/'|b'-'))&&!value.starts_with('/')&&!value.contains("..")
+}
+fn allowed_update_path(value:&str)->bool{
+    valid_relative_path(value)&&UPDATE_FILES.iter().any(|(_,path,_)|*path==value)
+}
+fn parse_journal(bytes:&[u8])->Result<UpdateJournal,String>{
+    if bytes.len()>65_536{return Err("Journal обновления слишком большой".into())}
+    let journal:UpdateJournal=serde_json::from_slice(bytes).map_err(|e|format!("Некорректный journal обновления: {e}"))?;
+    if journal.schema_version!=1{return Err("Неподдерживаемая версия journal обновления".into())}
+    if !matches!(journal.phase.as_str(),"staging"|"started"|"backup"|"apply"|"committed"|"rolled-back"){return Err("Неизвестная фаза journal обновления".into())}
+    if journal.files.len()>UPDATE_FILES.len()||journal.touched.len()>UPDATE_FILES.len(){return Err("Journal обновления перечисляет слишком много файлов".into())}
+    for relative in journal.files.iter().chain(journal.touched.iter()).chain(journal.existed.keys()){
+        if !allowed_update_path(relative){return Err(format!("Недопустимый путь в journal обновления: {relative}"))}
+    }
+    if !journal.touched.iter().all(|relative|journal.files.contains(relative)){return Err("Journal обновления трогает неперечисленный файл".into())}
+    if !journal.existed.keys().all(|relative|journal.files.contains(relative)){return Err("Journal обновления записывает неперечисленный файл".into())}
+    Ok(journal)
+}
+fn write_journal(stage:&Path,journal:&UpdateJournal)->Result<(),String>{
+    let bytes=serde_json::to_vec(journal).map_err(|e|e.to_string())?;
+    let path=stage.join("journal.json");
+    let mut partial=path.as_os_str().to_os_string();
+    partial.push(".part");
+    let partial=PathBuf::from(partial);
+    {
+        use std::io::Write;
+        let mut file=std::fs::File::create(&partial).map_err(|e|e.to_string())?;
+        file.write_all(&bytes).map_err(|e|e.to_string())?;
+        file.sync_all().map_err(|e|format!("Синхронизация journal обновления: {e}"))?;
+    }
+    std::fs::rename(&partial,&path).map_err(|e|format!("Финализация journal обновления: {e}"))?;
     Ok(())
+}
+#[cfg(windows)]
+fn process_alive(pid:u32)->bool{
+    if pid==0{return false}
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess,PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe{
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid){
+            Ok(handle)=>{let _=CloseHandle(handle);true}
+            Err(_)=>false,
+        }
+    }
+}
+#[cfg(not(windows))]
+fn process_alive(_pid:u32)->bool{false}
+#[cfg(windows)]
+struct UpdateLock(std::fs::File);
+#[cfg(windows)]
+fn try_acquire_update_lock(root:&Path)->Result<UpdateLock,String>{
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .share_mode(0)
+        .open(root.join(".app-update.lock"))
+        .map(UpdateLock)
+        .map_err(|_|"Другое обновление приложения уже выполняется".to_string())
+}
+#[cfg(not(windows))]
+struct UpdateLock;
+#[cfg(not(windows))]
+fn try_acquire_update_lock(_root:&Path)->Result<UpdateLock,String>{Ok(UpdateLock)}
+fn acquire_update_lock(root:&Path,timeout:Duration)->Result<UpdateLock,String>{
+    let start=Instant::now();
+    loop{
+        match try_acquire_update_lock(root){
+            Ok(lock)=>return Ok(lock),
+            Err(error)=>{
+                if start.elapsed()>=timeout{return Err(format!("Ожидание блокировки обновления истекло: {error}"))}
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+}
+#[derive(Debug,PartialEq)]
+enum StageVerdict{Clean,Skip,Rollback,Quarantine}
+struct StageAssessment{verdict:StageVerdict,journal:Option<UpdateJournal>}
+fn ready_marker_valid(stage:&Path)->bool{
+    std::fs::read(stage.join("ready.txt")).map(|bytes|bytes==b"ready").unwrap_or(false)
+}
+fn assess_stage(stage:&Path)->StageAssessment{
+    let bytes=match std::fs::read(stage.join("journal.json")){
+        Ok(bytes)=>bytes,
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return StageAssessment{verdict:StageVerdict::Clean,journal:None},
+        Err(_)=>return StageAssessment{verdict:StageVerdict::Quarantine,journal:None},
+    };
+    let journal=match parse_journal(&bytes){
+        Ok(journal)=>journal,
+        Err(_)=>return StageAssessment{verdict:StageVerdict::Quarantine,journal:None},
+    };
+    let recovery_alive=std::fs::read_to_string(stage.join("recovery-owner")).ok().and_then(|v|v.trim().parse::<u32>().ok()).map(process_alive).unwrap_or(false);
+    let verdict=if recovery_alive{StageVerdict::Skip}else if matches!(journal.phase.as_str(),"committed"|"rolled-back")||ready_marker_valid(stage){
+        StageVerdict::Clean
+    }else{
+        match journal.phase.as_str(){
+            "staging"=>if journal.helper_pid!=0&&process_alive(journal.helper_pid){StageVerdict::Skip}else{StageVerdict::Clean},
+            "started"|"backup"|"apply"=>if journal.touched.is_empty(){StageVerdict::Clean}else{StageVerdict::Rollback},
+            _=>StageVerdict::Quarantine,
+        }
+    };
+    StageAssessment{verdict,journal:Some(journal)}
+}
+fn update_stages(root:&Path)->Result<Vec<PathBuf>,String>{
+    let mut stages=Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|e|format!("Чтение каталога приложения: {e}"))?{
+        let entry=entry.map_err(|e|e.to_string())?;
+        let name=entry.file_name();
+        let name=name.to_string_lossy();
+        if name.starts_with(".app-update-")&&entry.file_type().map(|t|t.is_dir()).unwrap_or(false){
+            if name.ends_with(".quarantine"){return Err(format!("Обнаружен карантин обновления: {name}. Требуется восстановление."))}
+            stages.push(entry.path());
+        }
+    }
+    stages.sort();
+    Ok(stages)
+}
+fn remove_stage_leftovers(root:&Path,journal:Option<&UpdateJournal>){
+    if let Some(journal)=journal{
+        for relative in journal.files.iter().chain(journal.touched.iter()){
+            if !valid_relative_path(relative){continue}
+            for suffix in [".new",".restore"]{
+                let mut pending=root.join(relative).into_os_string();
+                pending.push(suffix);
+                let pending=PathBuf::from(pending);
+                if pending.is_file(){let _=std::fs::remove_file(&pending);}
+            }
+        }
+    }
+}
+fn clean_stage(root:&Path,stage:&Path,journal:Option<&UpdateJournal>)->Result<(),String>{
+    remove_stage_leftovers(root,journal);
+    std::fs::remove_dir_all(stage).map_err(|e|format!("Удаление staging-каталога {}: {e}",stage.display()))
+}
+fn quarantine_stage(stage:&Path)->Result<(),String>{
+    let name=stage.file_name().ok_or("Staging-каталог без имени")?.to_string_lossy().to_string();
+    let target=stage.with_file_name(format!("{name}.quarantine"));
+    std::fs::rename(stage,&target).map_err(|e|format!("Карантин staging-каталога {}: {e}",stage.display()))
+}
+fn spawn_rollback_helper(root:&Path,stage:&Path)->Result<(),String>{
+    let logs=root.join("logs");
+    std::fs::create_dir_all(&logs).map_err(|e|format!("Создание каталога журналов: {e}"))?;
+    let log=logs.join(format!("app-update-recovery-{}.log",nonce()));
+    let output=std::fs::File::create(&log).map_err(|e|format!("Создание журнала восстановления: {e}"))?;
+    let errors=output.try_clone().map_err(|e|e.to_string())?;
+    let mut child=update_helper_command(stage)?
+        .env("DBM_UPDATE_MODE","rollback")
+        .env("DBM_UPDATE_ROOT",root)
+        .env("DBM_UPDATE_STAGE",stage)
+        .current_dir(root)
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::from(errors))
+        .spawn()
+        .map_err(|e|format!("Запуск helper восстановления: {e}"))?;
+    let reservation=(|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file=std::fs::File::create(stage.join("recovery-owner"))?;
+        write!(file,"{}",child.id())?;
+        file.sync_all()
+    })();
+    if let Err(e)=reservation{let _=child.kill();let _=child.wait();return Err(format!("Резервирование восстановления: {e}"))}
+    Ok(())
+}
+enum RecoveryOutcome{None,HelperSpawned}
+fn recover_interrupted_update(root:&Path,lock_timeout:Duration)->Result<RecoveryOutcome,String>{
+    if update_stages(root)?.is_empty(){return Ok(RecoveryOutcome::None)}
+    let start=Instant::now();
+    loop{
+        let lock=acquire_update_lock(root,lock_timeout)?;
+        let mut wait_for_helper=false;
+        for stage in update_stages(root)?{
+            let assessment=assess_stage(&stage);
+            match assessment.verdict{
+                StageVerdict::Clean=>clean_stage(root,&stage,assessment.journal.as_ref())?,
+                StageVerdict::Skip=>wait_for_helper=true,
+                StageVerdict::Quarantine=>{
+                    quarantine_stage(&stage)?;
+                    return Err("Повреждён journal обновления; запуск заблокирован, данные сохранены в карантине".into())
+                },
+                StageVerdict::Rollback=>{
+                    spawn_rollback_helper(root,&stage)?;
+                    return Ok(RecoveryOutcome::HelperSpawned)
+                }
+            }
+        }
+        drop(lock);
+        if !wait_for_helper{return Ok(RecoveryOutcome::None)}
+        // A live helper owns the transaction; wait for it instead of starting on half-updated files.
+        if start.elapsed()>=lock_timeout{return Err("Обновление приложения не завершилось вовремя".into())}
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+pub(crate) enum BootGuard{Continue,Exit(i32)}
+pub(crate) fn boot_guard()->BootGuard{
+    // An instance launched by the update helper is part of the running transaction.
+    if std::env::var_os("DBM_UPDATE_HEALTH_FILE").is_some(){return BootGuard::Continue}
+    let ci=std::env::var("CI").as_deref()==Ok("true");
+    let ci_root=if ci{std::env::var_os("DBM_CI_UPDATE_RECOVERY_ROOT").map(PathBuf::from)}else{None};
+    let root=match &ci_root{
+        Some(root)=>root.clone(),
+        None=>match app_root(){Ok(root)=>root,Err(_)=>return BootGuard::Continue},
+    };
+    let timeout=if ci{
+        std::env::var("DBM_CI_UPDATE_LOCK_TIMEOUT_MS").ok().and_then(|v|v.parse::<u64>().ok()).map(Duration::from_millis).unwrap_or(Duration::from_secs(300))
+    }else{
+        Duration::from_secs(300)
+    };
+    let evidence=if ci{std::env::var_os("DBM_CI_UPDATE_RECOVERY_EVIDENCE").map(PathBuf::from)}else{None};
+    let outcome=recover_interrupted_update(&root,timeout);
+    if let Some(path)=&evidence{
+        let text=match &outcome{
+            Ok(RecoveryOutcome::None)=>"none".to_string(),
+            Ok(RecoveryOutcome::HelperSpawned)=>"helper-spawned".to_string(),
+            Err(error)=>format!("error:{error}"),
+        };
+        let _=std::fs::write(path,text);
+    }
+    match outcome{
+        Ok(RecoveryOutcome::None)=>if ci_root.is_some(){BootGuard::Exit(0)}else{BootGuard::Continue},
+        Ok(RecoveryOutcome::HelperSpawned)=>BootGuard::Exit(0),
+        Err(error)=>{
+            let logs=root.join("logs");
+            if std::fs::create_dir_all(&logs).is_ok(){
+                let _=std::fs::write(logs.join(format!("app-update-recovery-{}.log",nonce())),format!("{error}\n"));
+            }
+            BootGuard::Exit(3)
+        }
+    }
 }
 
 #[tauri::command]
@@ -282,14 +552,31 @@ pub(crate) async fn install_app_update(app:AppHandle,state:State<'_,AppState>,co
             return Err("Канал обновления изменился. Повторите проверку.".into())
         }
         let root=app_root()?;
+        let lock=try_acquire_update_lock(&root)?;
         if !update_available(&root,&manifest)?{
             return Ok(AppUpdateInstall{started:false,version:manifest.version,source_sha:manifest.source_sha})
         }
         let stage=stage_update(&root,&manifest,preview)?;
-        if let Err(error)=spawn_helper(&root,&stage,&manifest){
-            let _=std::fs::remove_dir_all(stage);
+        let files=UPDATE_FILES.iter().filter(|(_,r,_)|stage.join("new").join(r).is_file()).map(|(_,r,_)|r.to_string()).collect::<Vec<_>>();
+        let journal=UpdateJournal{schema_version:1,phase:"staging".into(),owner_pid:std::process::id(),helper_pid:0,files,touched:Vec::new(),existed:Default::default()};
+        if let Err(error)=write_journal(&stage,&journal){
+            let _=std::fs::remove_dir_all(&stage);
             return Err(error)
         }
+        let mut child=match spawn_helper(&root,&stage,&manifest){
+            Ok(child)=>child,
+            Err(error)=>{
+                let _=std::fs::remove_dir_all(&stage);
+                return Err(error)
+            }
+        };
+        let journal=UpdateJournal{helper_pid:child.id(),..journal};
+        if let Err(error)=write_journal(&stage,&journal){
+            let _=child.kill();
+            let _=std::fs::remove_dir_all(&stage);
+            return Err(error)
+        }
+        drop(lock);
         app.exit(0);
         Ok(AppUpdateInstall{started:true,version:manifest.version,source_sha:manifest.source_sha})
     }).await.map_err(|e|e.to_string());
@@ -426,5 +713,139 @@ mod tests{
         assert!(asset_url(false,"../update.json").is_err());
         assert!(asset_url(false,"https://example.invalid/update.json").is_err());
         assert!(download("https://example.invalid/update.json",Path::new("unused"),1024).is_err());
+    }
+    fn journal_bytes(phase:&str,touched:&[&str])->Vec<u8>{
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion":1,
+            "phase":phase,
+            "ownerPid":1,
+            "helperPid":0,
+            "files":["drmbuildmanager.exe","profiles/drmbuildmanager/profile.json","profiles/drmllmstudio/profile.json"],
+            "touched":touched,
+            "existed":{"drmbuildmanager.exe":true,"profiles/drmbuildmanager/profile.json":true,"profiles/drmllmstudio/profile.json":true}
+        })).unwrap()
+    }
+    fn stage_fixture(name:&str)->PathBuf{
+        let dir=std::env::temp_dir().join(format!("dbm-journal-{}-{}",name,std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn parses_journal_and_tolerates_powershell_json_shapes(){
+        let journal=parse_journal(&journal_bytes("apply",&["drmbuildmanager.exe"])).unwrap();
+        assert_eq!(journal.phase,"apply");
+        assert_eq!(journal.touched,vec!["drmbuildmanager.exe".to_string()]);
+        assert_eq!(journal.existed.len(),3);
+        let mut value:serde_json::Value=serde_json::from_slice(&journal_bytes("apply",&["drmbuildmanager.exe"])).unwrap();
+        value["touched"]=serde_json::json!("drmbuildmanager.exe");
+        value["existed"]=serde_json::json!(null);
+        value["ownerPid"]=serde_json::json!(null);
+        value["helperPid"]=serde_json::json!(null);
+        let journal=parse_journal(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(journal.touched,vec!["drmbuildmanager.exe".to_string()]);
+        assert!(journal.existed.is_empty());
+        assert_eq!(journal.owner_pid,0);
+        assert_eq!(journal.helper_pid,0);
+    }
+    #[test]
+    fn rejects_invalid_journals(){
+        for (pointer,rejected) in [
+            ("/schemaVersion",serde_json::json!(2)),
+            ("/phase",serde_json::json!("bogus")),
+            ("/touched",serde_json::json!(["../settings.json"])),
+            ("/touched",serde_json::json!(["settings.json"])),
+            ("/files",serde_json::json!(["drmbuildmanager.exe","profiles/drmbuildmanager/profile.json","profiles/drmllmstudio/profile.json","extra.exe"])),
+        ]{
+            let mut value:serde_json::Value=serde_json::from_slice(&journal_bytes("apply",&["drmbuildmanager.exe"])).unwrap();
+            value.pointer_mut(pointer).map(|slot|*slot=rejected);
+            assert!(parse_journal(&serde_json::to_vec(&value).unwrap()).is_err(),"accepted {pointer}");
+        }
+        let mut value:serde_json::Value=serde_json::from_slice(&journal_bytes("apply",&["drmbuildmanager.exe"])).unwrap();
+        value["touched"]=serde_json::json!(["profiles/drmllmstudio/profile.json"]);
+        value["files"]=serde_json::json!(["drmbuildmanager.exe"]);
+        assert!(parse_journal(&serde_json::to_vec(&value).unwrap()).is_err());
+        assert!(parse_journal(&vec![b'x';70_000]).is_err());
+    }
+    #[test]
+    fn journal_roundtrip_through_atomic_write(){
+        let stage=stage_fixture("roundtrip");
+        let journal=UpdateJournal{schema_version:1,phase:"staging".into(),owner_pid:std::process::id(),helper_pid:0,files:vec!["drmbuildmanager.exe".into()],touched:Vec::new(),existed:Default::default()};
+        write_journal(&stage,&journal).unwrap();
+        assert!(!stage.join("journal.json.part").exists());
+        let parsed=parse_journal(&std::fs::read(stage.join("journal.json")).unwrap()).unwrap();
+        assert_eq!(parsed.phase,"staging");
+        assert_eq!(parsed.owner_pid,std::process::id());
+        assert_eq!(parsed.files,vec!["drmbuildmanager.exe".to_string()]);
+        let _=std::fs::remove_dir_all(&stage);
+    }
+    #[test]
+    fn assesses_interrupted_update_stages(){
+        let stage=stage_fixture("assess");
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Clean);
+        std::fs::write(stage.join("journal.json"),b"{not json").unwrap();
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Quarantine);
+        std::fs::write(stage.join("journal.json"),journal_bytes("committed",&["drmbuildmanager.exe"])).unwrap();
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Clean);
+        std::fs::write(stage.join("journal.json"),journal_bytes("rolled-back",&["drmbuildmanager.exe"])).unwrap();
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Clean);
+        std::fs::write(stage.join("journal.json"),journal_bytes("apply",&["drmbuildmanager.exe"])).unwrap();
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Rollback);
+        std::fs::write(stage.join("ready.txt"),b"ready").unwrap();
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Clean);
+        std::fs::write(stage.join("ready.txt"),b"not-ready").unwrap();
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Rollback);
+        let _=std::fs::remove_dir_all(&stage);
+    }
+    #[test]
+    fn assesses_staging_started_and_backup_phases(){
+        let stage=stage_fixture("phases");
+        std::fs::write(stage.join("journal.json"),journal_bytes("staging",&[])).unwrap();
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Clean);
+        let mut value:serde_json::Value=serde_json::from_slice(&journal_bytes("staging",&[])).unwrap();
+        value["helperPid"]=serde_json::json!(99999999u32);
+        std::fs::write(stage.join("journal.json"),serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Clean);
+        value["helperPid"]=serde_json::json!(std::process::id());
+        std::fs::write(stage.join("journal.json"),serde_json::to_vec(&value).unwrap()).unwrap();
+        #[cfg(windows)]
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Skip);
+        #[cfg(not(windows))]
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Clean);
+        for phase in ["started","backup"]{
+            std::fs::write(stage.join("journal.json"),journal_bytes(phase,&[])).unwrap();
+            assert_eq!(assess_stage(&stage).verdict,StageVerdict::Clean,"{phase}");
+        }
+        std::fs::write(stage.join("journal.json"),journal_bytes("apply",&[])).unwrap();
+        assert_eq!(assess_stage(&stage).verdict,StageVerdict::Clean);
+        let _=std::fs::remove_dir_all(&stage);
+    }
+    #[test]
+    fn recovery_cleans_and_quarantines_without_helper(){
+        let root=stage_fixture("recovery");
+        let clean=root.join(".app-update-clean");
+        std::fs::create_dir_all(&clean).unwrap();
+        std::fs::write(clean.join("journal.json"),journal_bytes("committed",&[])).unwrap();
+        std::fs::write(root.join("drmbuildmanager.exe.new"),b"pending").unwrap();
+        let corrupt=root.join(".app-update-corrupt");
+        std::fs::create_dir_all(&corrupt).unwrap();
+        std::fs::write(corrupt.join("journal.json"),b"garbage").unwrap();
+        assert!(recover_interrupted_update(&root,Duration::from_secs(5)).is_err());
+        assert!(recover_interrupted_update(&root,Duration::from_secs(5)).is_err());
+        assert!(!clean.exists());
+        assert!(!corrupt.exists());
+        assert!(root.join(".app-update-corrupt.quarantine").is_dir());
+        assert!(!root.join("drmbuildmanager.exe.new").exists());
+        let _=std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    #[cfg(windows)]
+    fn update_lock_is_exclusive(){
+        let root=stage_fixture("lock");
+        let first=try_acquire_update_lock(&root).unwrap();
+        assert!(try_acquire_update_lock(&root).is_err());
+        drop(first);
+        let _second=try_acquire_update_lock(&root).unwrap();
+        let _=std::fs::remove_dir_all(&root);
     }
 }

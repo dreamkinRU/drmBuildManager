@@ -1971,6 +1971,9 @@ fn run_doctor()->Vec<DoctorCheck>{
 fn doctor()->Vec<DoctorCheck>{run_doctor()}
 
 fn main(){
+    if let app_update::BootGuard::Exit(code)=app_update::boot_guard(){
+        std::process::exit(code);
+    }
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
