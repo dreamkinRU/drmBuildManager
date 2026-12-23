@@ -1,14 +1,27 @@
 $ErrorActionPreference = 'Stop'
+$mode = if ([string]::IsNullOrWhiteSpace($env:DBM_UPDATE_MODE)) { 'install' } else { $env:DBM_UPDATE_MODE }
+if ($mode -notin @('install','rollback')) { throw "Unknown update helper mode: $mode" }
 $root = $env:DBM_UPDATE_ROOT
 $stage = $env:DBM_UPDATE_STAGE
-$processId = [int]$env:DBM_UPDATE_PID
-$files = @($env:DBM_UPDATE_FILES -split ';' | Where-Object { $_ })
-$hashes = $env:DBM_UPDATE_HASHES | ConvertFrom-Json
+if ([string]::IsNullOrWhiteSpace($root) -or [string]::IsNullOrWhiteSpace($stage)) { throw 'Update helper arguments are incomplete' }
+if (!(Test-Path -LiteralPath $stage -PathType Container)) { throw "Update staging catalog is missing: $stage" }
 $allowed = @('drmbuildmanager.exe','profiles/drmbuildmanager/profile.json','profiles/drmllmstudio/profile.json')
-if ([string]::IsNullOrWhiteSpace($root) -or [string]::IsNullOrWhiteSpace($stage) -or $files.Count -lt 1 -or $files.Count -gt 3 -or @($files | Select-Object -Unique).Count -ne $files.Count -or @($files | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Update helper arguments are incomplete' }
+$files = @()
+$hashes = $null
+$processId = 0
+if ($mode -eq 'install') {
+    $processId = [int]$env:DBM_UPDATE_PID
+    $files = @($env:DBM_UPDATE_FILES -split ';' | Where-Object { $_ })
+    $hashes = $env:DBM_UPDATE_HASHES | ConvertFrom-Json
+    if ($processId -le 0 -or $files.Count -lt 1 -or $files.Count -gt 3 -or @($files | Select-Object -Unique).Count -ne $files.Count -or @($files | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Update helper arguments are incomplete' }
+}
 $validBackup = @{}
 $existed = @{}
 $touched = @{}
+$journal = Join-Path $stage 'journal.json'
+$phase = 'staging'
+$ownerPid = 0
+$helperPid = $PID
 
 function Assert-RelativePath([string]$Relative) {
     if ($Relative -notmatch '^[A-Za-z0-9._/-]+$' -or $Relative.StartsWith('/') -or $Relative.Contains('..')) { throw "Unsafe update path: $Relative" }
@@ -26,22 +39,59 @@ function Copy-WithRetry([string]$Source, [string]$Target) {
     }
     throw $lastError
 }
+function Move-WithRetry([string]$Source, [string]$Target) {
+    $lastError = $null
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        try {
+            Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
+            return
+        } catch {
+            $lastError = $_
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    throw $lastError
+}
 function Assert-SameContent([string]$First, [string]$Second) {
     $firstHash = (Get-FileHash -LiteralPath $First -Algorithm SHA256).Hash
     $secondHash = (Get-FileHash -LiteralPath $Second -Algorithm SHA256).Hash
     if ($firstHash -ne $secondHash) { throw "Content hash mismatch: $First and $Second" }
 }
+function Save-Journal {
+    # Write-ahead: the journal always describes every target mutation before it happens.
+    $state = [ordered]@{
+        schemaVersion = 1
+        phase = "$phase"
+        ownerPid = [int]$ownerPid
+        helperPid = [int]$helperPid
+        files = @($files)
+        touched = @($touched.Keys)
+        existed = $existed
+    }
+    $temp = $journal + '.part'
+    [IO.File]::WriteAllText($temp, ($state | ConvertTo-Json -Depth 4 -Compress), [Text.Encoding]::ASCII)
+    Move-Item -LiteralPath $temp -Destination $journal -Force -ErrorAction Stop
+}
+function Read-Journal {
+    if (!(Test-Path -LiteralPath $journal -PathType Leaf)) { return $null }
+    $state = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+    if ($state.schemaVersion -ne 1) { throw 'Unsupported update journal schema' }
+    return $state
+}
 function Restore-Files {
     $restoreFailed = $false
-    foreach ($relative in $files) {
-        if (!$touched[$relative]) { continue }
+    foreach ($relative in @($touched.Keys)) {
         try {
             Assert-RelativePath $relative
+            if (!$existed.ContainsKey($relative)) { throw "Journal lacks prior-existence record: $relative" }
             $target = Join-Path $root $relative
             if ($existed[$relative]) {
                 $saved = $validBackup[$relative]
                 if (!$saved) { throw "Missing verified backup: $relative" }
-                Copy-WithRetry $saved $target
+                $pending = $target + '.restore'
+                Copy-WithRetry $saved $pending
+                Assert-SameContent $saved $pending
+                Move-WithRetry $pending $target
                 Assert-SameContent $saved $target
             } elseif (Test-Path -LiteralPath $target) {
                 Remove-Item -LiteralPath $target -Force -ErrorAction Stop
@@ -67,7 +117,57 @@ try {
     exit 2
 }
 try {
+    if ($mode -eq 'rollback') {
+        try {
+            $state = Read-Journal
+            $committed = $state -and (@('committed','rolled-back') -contains "$($state.phase)")
+            if (!$committed -and (Test-Path -LiteralPath $marker -PathType Leaf)) {
+                $committed = (Get-Content -LiteralPath $marker -Raw) -eq 'ready'
+            }
+            if ($state -and !$committed) {
+                foreach ($relative in @($state.touched | Where-Object { $_ })) {
+                    Assert-RelativePath $relative
+                    if ($relative -notin $allowed) { throw "Unexpected path in update journal: $relative" }
+                    $touched[$relative] = $true
+                    $record = $state.existed.PSObject.Properties[$relative]
+                    if (!$record) { throw "Journal lacks prior-existence record: $relative" }
+                    $existed[$relative] = [bool]$record.Value
+                    if ($existed[$relative]) {
+                        $saved = Join-Path (Join-Path $stage 'backup') $relative
+                        if (!(Test-Path -LiteralPath $saved -PathType Leaf)) { throw "Missing verified backup: $relative" }
+                        $validBackup[$relative] = $saved
+                    }
+                }
+                Restore-Files
+            }
+            foreach ($relative in @($state.files | Where-Object { $_ })) {
+                Assert-RelativePath $relative
+                foreach ($suffix in '.new','.restore') {
+                    $pending = (Join-Path $root $relative) + $suffix
+                    if (Test-Path -LiteralPath $pending -PathType Leaf) { Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue }
+                }
+            }
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+                Start-Process -FilePath (Join-Path $root 'drmbuildmanager.exe') -WorkingDirectory $root -ErrorAction Stop
+            } catch {
+                [Console]::Error.WriteLine("Relaunch after recovery failed: $($_.Exception.Message)")
+            }
+            exit 0
+        } catch {
+            [Console]::Error.WriteLine($_.Exception.ToString())
+            exit 1
+        } finally {
+            $lock.Dispose()
+        }
+    }
     try {
+    # First action under the lock: mark the helper active so recovery can trust the journal phase.
+    $existing = Read-Journal
+    if ($existing) { $ownerPid = [int]$existing.ownerPid }
+    $helperPid = $PID
+    $phase = 'started'
+    Save-Journal
     $deadline = [DateTime]::UtcNow.AddMinutes(2)
     while (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
         if ([DateTime]::UtcNow -gt $deadline) { throw 'Application did not exit before the update deadline' }
@@ -93,11 +193,19 @@ try {
         }
     }
     # Complete and verify every backup before touching any installed file.
+    $phase = 'backup'
+    Save-Journal
     foreach ($relative in $files) {
+        Assert-RelativePath $relative
         $source = Join-Path (Join-Path $stage 'new') $relative
         $target = Join-Path $root $relative
+        $pending = $target + '.new'
+        Copy-WithRetry $source $pending
+        Assert-SameContent $source $pending
         $touched[$relative] = $true
-        Copy-WithRetry $source $target
+        $phase = 'apply'
+        Save-Journal
+        Move-WithRetry $pending $target
         Assert-SameContent $source $target
     }
     $env:DBM_UPDATE_HEALTH_FILE=$marker
@@ -109,11 +217,16 @@ try {
     }
     if ((Get-Content -LiteralPath $marker -Raw) -ne 'ready') { throw 'Invalid startup acknowledgement' }
     $env:DBM_UPDATE_HEALTH_FILE=$oldHealth
+    $phase = 'committed'
+    Save-Journal
 } catch {
     [Console]::Error.WriteLine($_.Exception.ToString())
     $env:DBM_UPDATE_HEALTH_FILE=$oldHealth
     if ($child -and !$child.HasExited) { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue; $child.WaitForExit(5000) | Out-Null }
     Restore-Files
+    $phase = 'rolled-back'
+    Save-Journal
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     Start-Process -FilePath (Join-Path $root 'drmbuildmanager.exe') -WorkingDirectory $root -ErrorAction SilentlyContinue
     exit 1
 }
@@ -121,4 +234,3 @@ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 } finally {
     $lock.Dispose()
 }
-

@@ -199,6 +199,10 @@ jobs:
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/gui-failure-tests.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Verify update power-loss recovery and lock serialization
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/update-recovery-tests.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Prepare version manager mismatch, local origin and pinned target
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
