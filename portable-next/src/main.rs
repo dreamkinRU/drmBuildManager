@@ -406,7 +406,15 @@ async fn choose_output(app:tauri::AppHandle)->Result<Option<String>,String>{choo
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
 struct ProfileChoice { id:String,name:String,source_sha:String,#[serde(skip_serializing_if="Option::is_none")] source_ref:Option<String>,#[serde(skip_serializing_if="Option::is_none")] resolution_error:Option<String>,steps:usize,compatible:bool }
-fn profile_folder()->Result<PathBuf,String>{config_file("profiles")}
+fn profile_folder()->Result<PathBuf,String>{
+ let folder=config_file("profiles")?;
+ let historical=folder.join("drmllmstudio-historical");
+ std::fs::create_dir_all(&historical).map_err(|e|e.to_string())?;
+ let path=historical.join("profile.json");
+ let bytes=include_bytes!("../../profiles/drmllmstudio-historical/profile.json");
+ if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
+ Ok(folder)
+}
 fn profile_file(id:&str)->Result<PathBuf,String>{
  if id.is_empty() || id.len()>100 || !id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_'){return Err("Недопустимый ID профиля".into())}
  let file=profile_folder()?.join(id).join("profile.json");
@@ -822,7 +830,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     if result.is_ok(){
         match inspect(project.workspace.clone()){
             Ok(current) if current.sha==project.sha && (build.repository.is_none() || !current.dirty)=>{},
-            Ok(_)=>result=Err("Исходники изменились во время сборки; результат не принят".into()),
+            Ok(current)=>{let changes=git(&root,&["status","--porcelain","--untracked-files=all"]).unwrap_or_else(|e|format!("git status: {e}"));result=Err(format!("Исходники изменились во время сборки; результат не принят; SHA {} -> {}; git status: {}",project.sha,current.sha,changes));},
             Err(error)=>result=Err(error)
         }
     }
@@ -1752,7 +1760,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     Ok(())
 }
 fn revision_guard(local:&str, expected:Option<&str>, remote:Option<&str>, historical:bool)->Result<(),String>{
-    if expected.is_some_and(|sha|sha!=local){return Err("SHA изменился после выбора ревизии".into())}
+    if expected!=Some(local){return Err("SHA изменился после выбора ревизии".into())}
     if remote!=Some(local)&&!historical{return Err("Историческая или непроверенная ревизия: требуется явное подтверждение".into())}
     Ok(())
 }
