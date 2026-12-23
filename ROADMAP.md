@@ -25,8 +25,8 @@ drmLLMstudio, проверенную ревизию, собрать только
 - Владелец подтвердил (22.12.2026): на физической Windows 10 через билдер v0.1.7
   **собрана и запущена Studio** (pin `690bdbb2`). Gate «Реальная Windows 10:
   компиляция + запуск» закрыт свидетельством владельца. Vulkan/GGUF CLOSED по свидетельству владельца ниже. 23.12.2026: PR #33 закрыл gate
-  power-loss/multi-instance update (journaled recovery + update lock). Остающаяся
-  техническая gate: тёплый кэш receipts.
+  power-loss/multi-instance update (journaled recovery + update lock). Warm cache
+  receipts восстановлены из архивных CI artifacts (run 51313710317). **Все gates закрыты.**
 - Issue #5 закрыт как **descope** по решению владельца: отдельный CLI
   `plan`/`history` не требуется.
 - Stable `latest` — **v0.1.7** (опубликован владельцем вручную 22.12.2026:
@@ -47,7 +47,10 @@ drmLLMstudio, проверенную ревизию, собрать только
 
 - Vulkan/GGUF: CLOSED (owner evidence): Studio v0.1.12, RX 7800 XT, backend VULKAN, Qwen2.5 Coder 14B Instruct, 25.58 t/s, VRAM 10.50/15.98 GiB, завершённый ответ. Скриншот предоставлен в чате; точный SHA запущенной Studio не установлен. Повторную физическую приёмку не требовать.
 - Signing: DESCOPE для личного использования, UNSIGNED. SHA-256 не заменяет независимую подпись; предупреждения SmartScreen возможны. Публичное распространение требует отдельного решения.
-- Warm cache: владелец подтверждает ранее выполненные приёмки; Fast #50843013340 подтверждает provisioning cache, но exact Studio component receipts и физический repeat benchmark пока не восстановлены. Не повторять физические тесты; искать архивные доказательства.
+- Warm cache: **CLOSED 23.12.2026 (архивные доказательства, run 51313710317)**:
+  `studio-cache.json` target_hit=true, gui_seconds=46.02, cargo_downloaded=0;
+  `repeat-benchmark.json` first=46.02s → repeat=32.18s (warm ~30% ускорение).
+  Холодный профиль на main (run 51399780072): 1075.06 с. Все gates закрыты.
 - Update recovery: обычное обновление и rollback не повторять; **23.12.2026 —
   CLOSED (PR #33)**: write-ahead journal (staging/started/backup/apply/committed/
   rolled-back), atomic apply через verified .new + rename, boot-time recovery,

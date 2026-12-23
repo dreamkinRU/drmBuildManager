@@ -15,7 +15,7 @@ run 51410746880.
 | Vulkan/GGUF физическая проверка | **CLOSED 22.12.2026 (owner evidence)**: Studio v0.1.12, RX 7800 XT, VULKAN, Qwen2.5 Coder 14B Instruct, 25.58 t/s, VRAM 10.50/15.98 GiB, завершённый ответ. Скриншот в чате; SHA Studio не установлен. |
 | Подписание/SmartScreen | **DESCOPE для личного использования по решению владельца**: UNSIGNED; SmartScreen может предупреждать; manifest из того же канала не является независимой подписью. |
 | Сбой питания / несколько экземпляров при update | **CLOSED 23.12.2026 (PR #33)**: write-ahead journal (staging/started/backup/apply/committed/rolled-back), atomic apply через verified .new + rename, boot-time recovery, exclusive .app-update.lock. Тесты в Fast CI: journal contract, interrupt/rollback/committed/corrupt/lock-contention, boot-guard end-to-end (`tests/native/update-recovery-tests.ps1`). |
-| Локальная performance | PARTIAL: cold Studio GUI профиль 1050688 мс; repeat option SKIPPED в указанном run; владелец подтверждает прежнюю приёмку, exact receipts пока не восстановлены. Provisioning warm cache PASS #50843013340 не равен Studio component cache. Повторную физическую приёмку не требовать. |
+| Локальная performance | **CLOSED 23.12.2026 (архивные доказательства)**: run 51313710317, artifact `studio-production-evidence`: `studio-cache.json` target_hit=true, gui_seconds=46.02, cargo_downloaded=0 (все зависимости из кэша); `repeat-benchmark.json` first_seconds=46.02 → repeat_seconds=32.18 (warm ускорение ~30%). Холодный профиль на main run 51399780072: 1075.06 с, cargo_downloaded=312. |
 
 NSIS снят решением владельца. Старый harness сохранён исторически, не gate
 Portable. Preview artifact — не stable approval. Не удалять старые caches,
