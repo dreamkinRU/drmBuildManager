@@ -13,6 +13,10 @@ on:
         description: 'Measure a second build in the same workspace'
         type: boolean
         default: false
+      release_only:
+        description: 'Reuse accepted payload without Studio compilation; publish only when publish_update is enabled'
+        type: boolean
+        default: false
       publish_update:
         description: 'Publish the prerelease preview channel after acceptance (never stable)'
         type: boolean
@@ -22,7 +26,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   portable:
-    if: github.event_name == 'workflow_dispatch' || (github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
+    if: (github.event_name == 'workflow_dispatch' && !inputs.release_only) || (github.event_name == 'pull_request' && github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
     permissions:
       contents: write
       actions: read
@@ -334,7 +338,7 @@ jobs:
 
   publish-preview:
     # Explicit label approval uses the already accepted artifact, never repeats a native build.
-    if: github.event_name == 'pull_request' && (github.event.label.name == 'publish-preview-update' || github.event.label.name == 'verify-preview-update')
+    if: (github.event_name == 'workflow_dispatch' && inputs.release_only) || (github.event_name == 'pull_request' && (github.event.label.name == 'publish-preview-update' || github.event.label.name == 'verify-preview-update'))
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
@@ -344,24 +348,51 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
       - name: Locate matching accepted Production artifact
         id: accepted
         uses: actions/github-script@v8
         with:
           script: |
-            const head = context.payload.pull_request.head.sha
-            core.setOutput('sha', head)
-            const name = 'builder-preview-update-' + head
+            const head = context.payload.pull_request?.head.sha || context.sha
+            const manual = context.eventName === 'workflow_dispatch'
+            // Fail closed: only documentation and this delivery workflow may differ.
+            // All other tracked inputs, including other workflows and root config, must match.
+            const paths = ['.', ':(exclude)docs/**', ':(exclude)README.md', ':(exclude).github/workflows/studio-production.yml']
+            if (manual && context.ref !== 'refs/heads/main') throw Error('Release-only requires main')
             const {data} = await github.rest.actions.listWorkflowRunsForRepo({
-              ...context.repo, head_sha: head, per_page: 100
+              ...context.repo, ...(manual ? {} : {head_sha: head}), per_page: 100
             })
             for (const run of data.workflow_runs.filter(r =>
               r.path.split('@')[0] === '.github/workflows/studio-production.yml' &&
-              r.head_sha === head && r.conclusion === 'success' &&
+              (manual || r.head_sha === head) && r.conclusion === 'success' &&
               r.head_repository?.full_name === process.env.GITHUB_REPOSITORY)) {
+              if (manual && run.head_sha !== head) {
+                const fetched = await exec.exec('git', ['fetch', '--no-tags', 'origin', run.head_sha], {ignoreReturnCode: true})
+                if (fetched !== 0) continue
+                const diff = await exec.exec('git', ['diff', '--quiet', run.head_sha, head, '--', ...paths], {ignoreReturnCode: true})
+                if (diff !== 0) continue
+                // Compare the entire native job, allowing only the exact release-only routing change.
+                const nativeJob = async sha => {
+                  const {stdout} = await exec.getExecOutput('git', ['show', sha + ':.github/workflows/studio-production.yml'])
+                  const start = stdout.indexOf('\n  portable:\n')
+                  const end = stdout.indexOf('\n  publish-preview:', start)
+                  if (start < 0 || end < 0) throw Error('Cannot identify native job')
+                  return stdout.slice(start, end).replace(
+                    "    if: (github.event_name == 'workflow_dispatch' && !inputs.release_only) || (github.event_name == 'pull_request' && github.event.label.name",
+                    "    if: github.event_name == 'workflow_dispatch' || (github.event.label.name")
+                }
+                if (await nativeJob(run.head_sha) !== await nativeJob(head)) continue
+              }
+              // Require the actual native acceptance job, not a delivery-only success.
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...context.repo, run_id: run.id, filter: 'latest', per_page: 100})
+              if (!jobs.some(j => j.name.startsWith('portable (') && j.conclusion === 'success' && j.steps?.some(s => s.name === 'Verify five sequential production acceptance gates' && s.conclusion === 'success'))) continue
+              const name = 'builder-preview-update-' + run.head_sha
               const {data} = await github.rest.actions.listWorkflowRunArtifacts({...context.repo, run_id: run.id, name})
               if (!data.artifacts.some(a => a.name === name && !a.expired)) continue
+              core.notice('Accepted producer ' + run.html_url + '; release-only job has no compilation steps')
+              core.setOutput('sha', run.head_sha)
               core.setOutput('run', String(run.id))
               core.setOutput('name', name)
               return
@@ -388,7 +419,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ steps.accepted.outputs.sha }}
-          CURRENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          CURRENT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           LABEL: ${{ github.event.label.name }}
           PR: ${{ github.event.pull_request.number }}
         run: |
@@ -397,14 +428,20 @@ jobs:
           $manifest=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
           $baseline=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
           if ($manifest.sourceSha -ne $env:HEAD_SHA -or [version]$manifest.version -le [version]$baseline.version) { throw 'Unexpected release candidate or baseline' }
-          $pr=gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:PR" | ConvertFrom-Json
-          if ($LASTEXITCODE -or !$pr.draft -or $pr.head.sha -ne $env:CURRENT_HEAD -or $env:LABEL -notin $pr.labels.name) { throw 'Release approval or HEAD changed' }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Manual release-only requires main' }
+            $main=gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
+            if ($LASTEXITCODE -or $main -ne $env:CURRENT_HEAD) { throw 'Main moved' }
+          } else {
+            $pr=gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:PR" | ConvertFrom-Json
+            if ($LASTEXITCODE -or !$pr.draft -or $pr.head.sha -ne $env:CURRENT_HEAD -or $env:LABEL -notin $pr.labels.name) { throw 'Release approval or HEAD changed' }
+          }
       - name: Publish accepted prerelease only
-        if: github.event.label.name == 'publish-preview-update'
+        if: github.event.label.name == 'publish-preview-update' || (github.event_name == 'workflow_dispatch' && inputs.publish_update)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ steps.accepted.outputs.sha }}
         run: |
           $version=(Get-Content update-channel/update.json -Raw | ConvertFrom-Json).version
           $notes="Preview v$version only. Source SHA: $env:HEAD_SHA. Physical Windows 10 acceptance pending."
@@ -428,7 +465,7 @@ jobs:
             if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
           }
       - name: Verify published release without uploading again
-        if: github.event.label.name == 'verify-preview-update'
+        if: github.event.label.name == 'verify-preview-update' || (github.event_name == 'workflow_dispatch' && !inputs.publish_update)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -443,9 +480,17 @@ jobs:
         shell: pwsh
         run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-helper-evidence.json helper
       - name: Actual Stable to Preview network update in WebView2
-        if: always() && !cancelled()
+        if: success()
         shell: pwsh
         run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-update-evidence.json
+      - name: Record zero rebuild delivery evidence
+        if: success()
+        shell: pwsh
+        env:
+          PRODUCER_RUN: ${{ steps.accepted.outputs.run }}
+          PRODUCER_SHA: ${{ steps.accepted.outputs.sha }}
+        run: |
+          @{producerRun=$env:PRODUCER_RUN; producerSha=$env:PRODUCER_SHA; deliverySha=$env:GITHUB_SHA; builderCompilations=0; studioCompilations=0; exeSha256=(Get-FileHash published-channel/drmbuildmanager.exe).Hash} | ConvertTo-Json | Set-Content zero-rebuild-evidence.json
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -453,4 +498,5 @@ jobs:
           path: |
             preview-update-evidence.json
             preview-helper-evidence.json
+            zero-rebuild-evidence.json
           if-no-files-found: warn
