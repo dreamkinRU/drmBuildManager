@@ -54,7 +54,7 @@ function Invoke-BootGuard([string]$Root, [string]$Case, [int]$LockTimeoutMs) {
 function Wait-Converged([string]$Root, [string]$Stage, [string]$Marker) {
     $deadline = [DateTime]::UtcNow.AddSeconds(90)
     while ((Test-Path -LiteralPath $Stage) -or (Get-Content -LiteralPath (Join-Path $Root 'profiles/drmbuildmanager/profile.json') -Raw) -ne "old-self-$Marker") {
-        if ([DateTime]::UtcNow -gt $deadline) { throw "Rollback helper did not converge: $Marker" }
+        if ([DateTime]::UtcNow -gt $deadline) { Get-ChildItem -LiteralPath (Join-Path $Root "logs") -Filter "*.log" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.FullName; Get-Content -LiteralPath $_.FullName | Write-Host }; throw "Rollback helper did not converge: $Marker" }
         Start-Sleep -Milliseconds 250
     }
     if ((Get-FileHash -LiteralPath (Join-Path $Root 'drmbuildmanager.exe')).Hash -ne (Get-FileHash -LiteralPath (Join-Path $out 'fixture-a.exe')).Hash) { throw "EXE was not restored: $Marker" }

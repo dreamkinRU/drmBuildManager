@@ -73,6 +73,13 @@ fn powershell(script:&str)->Command{
     }
     command
 }
+fn update_helper_command(stage:&Path)->Result<Command,String>{
+    let script=stage.join("update-helper.ps1");
+    std::fs::write(&script,INSTALL_SCRIPT).map_err(|e|format!("Запись helper обновления: {e}"))?;
+    let mut command=powershell("& $env:DBM_UPDATE_SCRIPT");
+    command.env("DBM_UPDATE_SCRIPT",&script);
+    Ok(command)
+}
 fn asset_url(preview:bool,asset:&str)->Result<String,String>{
     if asset.is_empty()||asset.len()>128||!asset.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-')){
         return Err("Недопустимое имя файла обновления".into())
@@ -269,7 +276,7 @@ fn spawn_helper(root:&Path,stage:&Path,manifest:&UpdateManifest)->Result<std::pr
     if files.is_empty(){return Err("Нет изменённых файлов для установки".into())}
     let hashes:std::collections::BTreeMap<_,_>=manifest.files.iter().filter(|f|files.contains(&f.path.as_str())).map(|f|(f.path.clone(),f.sha256.clone())).collect();
     let files=files.join(";");
-    powershell(INSTALL_SCRIPT)
+    update_helper_command(stage)?
         .env("DBM_UPDATE_ROOT",root)
         .env("DBM_UPDATE_STAGE",stage)
         .env("DBM_UPDATE_PID",std::process::id().to_string())
@@ -428,7 +435,7 @@ fn spawn_rollback_helper(root:&Path,stage:&Path)->Result<(),String>{
     let log=logs.join(format!("app-update-recovery-{}.log",nonce()));
     let output=std::fs::File::create(&log).map_err(|e|format!("Создание журнала восстановления: {e}"))?;
     let errors=output.try_clone().map_err(|e|e.to_string())?;
-    powershell(INSTALL_SCRIPT)
+    update_helper_command(stage)?
         .env("DBM_UPDATE_MODE","rollback")
         .env("DBM_UPDATE_ROOT",root)
         .env("DBM_UPDATE_STAGE",stage)
