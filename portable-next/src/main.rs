@@ -1751,8 +1751,22 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     }
     Ok(())
 }
+fn revision_guard(local:&str, expected:Option<&str>, remote:Option<&str>, historical:bool)->Result<(),String>{
+    if expected.is_some_and(|sha|sha!=local){return Err("SHA изменился после выбора ревизии".into())}
+    if remote!=Some(local)&&!historical{return Err("Историческая или непроверенная ревизия: требуется явное подтверждение".into())}
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn smart_revision_guard_regression(){
+    assert!(revision_guard("old",Some("old"),Some("new"),false).is_err());
+    assert!(revision_guard("old",Some("old"),Some("new"),true).is_ok());
+    assert!(revision_guard("new",Some("old"),Some("new"),true).is_err());
+    assert!(revision_guard("new",Some("new"),Some("new"),false).is_ok());
+    assert!(revision_guard("old",Some("old"),None,false).is_err());
+}
 #[tauri::command]
-async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool)->Result<(),String>{
+async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool,expected_sha:Option<String>,historical:Option<bool>)->Result<(),String>{
     {
         let mut job=state.0.lock().map_err(|e|e.to_string())?;
         if job.running||job.updating{return Err("Сборка или обновление приложения уже выполняется".into())}
@@ -1761,7 +1775,15 @@ async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,worksp
     let current=state.0.clone();
     tauri::async_runtime::spawn(async move{
         let clone=current.clone();let handle=app.clone();
-        let result=tauri::async_runtime::spawn_blocking(move||run_profile(handle,workspace,profile_id,clone,launch)).await;
+        let result=tauri::async_runtime::spawn_blocking(move||{
+            let project=inspect(workspace.clone())?;
+            if project.origin.to_ascii_lowercase().contains("dreamkinru/drmllmstudio") {
+                let root=Path::new(&project.workspace);
+                let remote=git(root,&["fetch","origin"]).and_then(|_|git(root,&["rev-parse","--verify","refs/remotes/origin/main"])).ok();
+                revision_guard(&project.sha,expected_sha.as_deref(),remote.as_deref(),historical.unwrap_or(false))?;
+            }
+            run_profile(handle,workspace,profile_id,clone,launch)
+        }).await;
         let message=match result{
             Ok(Ok(()))=>("done","Сборка завершена успешно".to_string()),
             Ok(Err(e))=>("error",e),
