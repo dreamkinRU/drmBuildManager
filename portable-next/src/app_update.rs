@@ -313,10 +313,10 @@ fn write_journal(stage:&Path,journal:&UpdateJournal)->Result<(),String>{
 #[cfg(windows)]
 fn process_alive(pid:u32)->bool{
     if pid==0{return false}
-    use windows::Win32::Foundation::{CloseHandle,BOOL};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess,PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe{
-        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,BOOL(0),pid){
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid){
             Ok(handle)=>{let _=CloseHandle(handle);true}
             Err(_)=>false,
         }
