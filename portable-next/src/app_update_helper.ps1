@@ -74,7 +74,7 @@ function Save-Journal {
     $bytes = [Text.Encoding]::ASCII.GetBytes(($state | ConvertTo-Json -Depth 4 -Compress))
     $stream = [IO.File]::Open($temp, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
-    if ([IO.File]::Exists($journal)) { [IO.File]::Replace($temp, $journal, $null) } else { [IO.File]::Move($temp, $journal) }
+    if ([IO.File]::Exists($journal)) { [IO.File]::Replace($temp, $journal, ($journal + '.previous')) } else { [IO.File]::Move($temp, $journal) }
 }
 function Read-Journal {
     if (!(Test-Path -LiteralPath $journal -PathType Leaf)) { return $null }
