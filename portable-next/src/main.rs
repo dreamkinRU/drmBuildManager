@@ -36,7 +36,43 @@ mod process_tree {
         fn SetInformationJobObject(job:Handle,class:i32,info:*const c_void,len:u32)->i32;
         fn AssignProcessToJobObject(job:Handle,process:Handle)->i32;
         fn TerminateJobObject(job:Handle,code:u32)->i32;
+        fn QueryInformationJobObject(job:Handle,class:i32,info:*mut c_void,len:u32,returned:*mut u32)->i32;
         fn CloseHandle(handle:Handle)->i32;
+    }
+    #[repr(C)] struct PerformanceInfo {
+        cb:u32,commit_total:usize,commit_limit:usize,commit_peak:usize,
+        physical_total:usize,physical_available:usize,system_cache:usize,
+        kernel_total:usize,kernel_paged:usize,kernel_nonpaged:usize,page_size:usize,
+        handle_count:u32,process_count:u32,thread_count:u32
+    }
+    #[link(name="psapi")]
+    extern "system" { fn GetPerformanceInfo(info:*mut PerformanceInfo,size:u32)->i32; }
+    pub fn commit_bytes()->Result<(u64,u64),String>{
+        unsafe {
+            let mut info:PerformanceInfo=std::mem::zeroed();
+            info.cb=std::mem::size_of::<PerformanceInfo>() as u32;
+            if GetPerformanceInfo(&mut info,info.cb)==0{return Err(std::io::Error::last_os_error().to_string())}
+            Ok(((info.commit_total as u64).saturating_mul(info.page_size as u64),(info.commit_limit as u64).saturating_mul(info.page_size as u64)))
+        }
+    }
+    pub fn native_cap(reserve:u64)->u8{
+        if reserve>=(24u64<<30) {4} else if reserve>=(16u64<<30) {2} else {1}
+    }
+    pub fn critical_commit(used:u64,limit:u64)->bool{
+        limit>0 && limit.saturating_sub(used)<(8u64<<30).min(limit/10)
+    }
+    #[cfg(test)]
+    #[test]
+    fn memory_guard_threshold(){
+        let g=1u64<<30;
+        assert!(!critical_commit(37*g,83*g));
+        assert!(critical_commit(82*g,83*g));
+        assert!(!critical_commit(8*g,10*g));
+        assert!(critical_commit(10*g,10*g));
+        assert!(!critical_commit(0,0));
+        assert_eq!(native_cap(24*g),4);
+        assert_eq!(native_cap(16*g),2);
+        assert_eq!(native_cap(15*g),1);
     }
     pub struct Job(Handle);
     impl Job {
@@ -71,10 +107,35 @@ mod process_tree {
                 Ok(job)
             }
         }
+        pub fn peak_commit(&self)->Result<u64,String>{
+            unsafe{
+                let mut limits:ExtendedLimits=std::mem::zeroed();
+                if QueryInformationJobObject(self.0,9,&mut limits as *mut _ as *mut c_void,std::mem::size_of::<ExtendedLimits>() as u32,null_mut())==0{
+                    return Err(std::io::Error::last_os_error().to_string())
+                }
+                Ok(limits.peak_job_memory as u64)
+            }
+        }
         pub fn terminate(&self)->Result<(),String>{
             if unsafe{TerminateJobObject(self.0,1)}==0 {
                 Err(format!("TerminateJobObject: {}",std::io::Error::last_os_error()))
             } else {Ok(())}
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn memory_guard_terminates_owned_job(){
+        let mut cmd=Command::new("cmd.exe");
+        cmd.args(["/d","/c","ping -n 60 127.0.0.1 >nul"]);
+        let (mut child,job)=Job::spawn(&mut cmd).expect("spawn owned job");
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(critical_commit(82u64<<30,83u64<<30));
+        job.terminate().expect("terminate owned job");
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+        loop {
+            if let Some(status)=child.try_wait().unwrap(){assert!(!status.success());break}
+            assert!(std::time::Instant::now()<deadline,"owned process survived");
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
     // std::process::Child does not expose the initial thread handle.
@@ -836,10 +897,24 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     if build.repository.is_some() && project.dirty{return Err("Есть локальные изменения: требуется отдельный чистый worktree".into())}
     let settings=load_settings()?;
     let jobs=settings.native_jobs;
+    #[cfg(windows)]
+    let jobs={
+        let (used,limit)=process_tree::commit_bytes()?;
+        let reserve=limit.saturating_sub(used);
+        let cap=process_tree::native_cap(reserve);
+        if jobs==0 {0} else {jobs.min(cap)}
+    };
     if ![0,1,2,4].contains(&jobs){return Err("Некорректное число задач в настройках".into())}
     for step in &mut build.steps {
         if jobs!=0 && step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") {
             step.env.insert("CMAKE_BUILD_PARALLEL_LEVEL".into(),jobs.to_string());
+        }
+        #[cfg(windows)]
+        if let Some(value)=step.env.get_mut("CMAKE_BUILD_PARALLEL_LEVEL"){
+            let (used,limit)=process_tree::commit_bytes()?;
+            let cap=process_tree::native_cap(limit.saturating_sub(used));
+            let requested=value.parse::<u8>().map_err(|_|"Некорректная параллельность профиля")?;
+            *value=requested.clamp(1,cap).to_string();
         }
         if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {notify("info",format!("Параллельность CMake: {value}"),0);}
     }
@@ -1714,7 +1789,11 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 #[cfg(windows)]
                 if step.env.contains_key("LIBCLANG_PATH"){if let Some(p)=&clang{cmd.env("LIBCLANG_PATH",p);}}
                 #[cfg(windows)]
-                let (mut child,job)=process_tree::Job::spawn(&mut cmd)
+                let (mut child,job)={
+                    let (used,limit)=process_tree::commit_bytes()?;
+                    if process_tree::critical_commit(used,limit){return Err("Недостаточный резерв Commit перед запуском шага".into())}
+                    process_tree::Job::spawn(&mut cmd)
+                }
                     .map_err(|e|format!("Windows Job Object / {}: {e}",step.executable))?;
                 #[cfg(not(windows))]
                 let mut child=cmd.spawn().map_err(|e|format!("{}: {}",step.executable,e))?;
@@ -1726,7 +1805,34 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let out_thread=std::thread::spawn(move||log_lines(stdout,a,number));
                 let process_started=std::time::Instant::now();
                 let mut next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
+                #[cfg(windows)]
+                let mut next_memory=std::time::Instant::now();
+                #[cfg(windows)]
+                let mut peak_logged=0u64;
                 let status=loop{
+                    #[cfg(windows)]
+                    if std::time::Instant::now()>=next_memory{
+                        next_memory=std::time::Instant::now()+Duration::from_secs(1);
+                        match process_tree::commit_bytes(){
+                            Ok((used,limit))=>{
+                                if let Ok(peak)=job.peak_commit(){
+                                    if peak_logged==0 || peak.saturating_sub(peak_logged)>=256*1024*1024 {
+                                        report("info",format!("Memory Guard: PID {}; шаг {}; Commit {:.2}/{:.2} GiB; пик дерева {:.2} GiB",child.id(),step.executable,used as f64/1073741824.0,limit as f64/1073741824.0,peak as f64/1073741824.0),i+1);
+                                        peak_logged=peak.max(1);
+                                    }
+                                }
+                                if process_tree::critical_commit(used,limit){
+                                    report("error",format!("Memory Guard: Commit {:.2}/{:.2} GiB; остановка дерева сборки",used as f64/1073741824.0,limit as f64/1073741824.0),i+1);
+                                    job.terminate()?;
+                                    let _=child.wait();
+                                    drop(job);
+                                    let _=out_thread.join();let _=err_thread.join();
+                                    return Err("Сборка остановлена: критический резерв Commit".into())
+                                }
+                            }
+                            Err(e)=>report("info",format!("Memory Guard: {e}"),i+1)
+                        }
+                    }
                     if state.lock().map_err(|e|e.to_string())?.cancel{
                         #[cfg(windows)]
                         job.terminate()?;
