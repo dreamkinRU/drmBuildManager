@@ -5,10 +5,10 @@ on:
   workflow_dispatch:
     inputs:
       parallelism:
-        description: 'Native CMake jobs (1 baseline, 2 local parity, 4 experimental)'
+        description: 'Native build jobs (auto uses available memory and CPU; manual 1/2/4)'
         type: choice
-        options: ['1', '2', '4']
-        default: '1'
+        options: ['auto', '1', '2', '4']
+        default: 'auto'
       repeat:
         description: 'Measure a second build in the same workspace'
         type: boolean
@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || '1')) }}
+        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || 'auto')) }}
     runs-on: windows-latest
     env:
       BUILD_PARALLELISM: ${{ matrix.jobs }}
@@ -42,6 +42,476 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Select native parallelism from runner resources
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $freeMiB = [math]::Floor($os.FreePhysicalMemory / 1024)
+          $cpu = [Environment]::ProcessorCount
+          python tests/native/build-parallelism.py --test
+          if ($LASTEXITCODE -ne 0) { throw 'Parallelism regression failed' }
+          $jobs = python tests/native/build-parallelism.py $env:BUILD_PARALLELISM $cpu $freeMiB
+          if ($LASTEXITCODE -ne 0 -or $jobs -notmatch '^[124]
+        run: python tests/native/test-studio-times.py
+      - name: Validate frontend syntax
+        run: node --check portable-next/ui/app.js
+      - name: Find successful Fast artifact for this revision
+        id: producer
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const repo = context.repo
+            const head = context.payload.pull_request?.head.sha || context.sha
+            const {stdout} = await exec.getExecOutput('git', ['rev-parse', 'HEAD:portable-next'])
+            const tree = stdout.trim()
+            if (!/^[a-f0-9]{40}$/.test(tree)) throw Error('Invalid Builder tree')
+            const name = 'builder-release-exe-' + tree
+            for (let attempt = 0; attempt < 61; attempt++) {
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({
+                ...repo, head_sha: head, per_page: 100
+              })
+              const runs = data.workflow_runs.filter(r =>
+                r.path.split('@')[0] === '.github/workflows/portable-next.yml' &&
+                r.head_sha === head && r.head_repository?.full_name === process.env.GITHUB_REPOSITORY &&
+                ['pull_request','push','workflow_dispatch'].includes(r.event))
+              for (const run of runs.filter(r => r.conclusion === 'success')) {
+                const {data} = await github.rest.actions.listWorkflowRunArtifacts({...repo, run_id: run.id, name})
+                if (!data.artifacts.some(a => a.name === name && !a.expired)) continue
+                core.setOutput('run', String(run.id))
+                core.setOutput('name', name)
+                core.info('Reusing ' + name + ' from ' + run.html_url)
+                return
+              }
+              if ((runs.length && !runs.some(r => r.status !== 'completed')) || attempt === 60) break
+              await new Promise(resolve => setTimeout(resolve, 20000))
+            }
+            throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.producer.outputs.run }}
+          name: ${{ steps.producer.outputs.name }}
+          path: builder-output
+      - name: Verify Fast checksum before execution
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
+          if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
+          "Reused Builder from Fast ${{ steps.producer.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Stage portable EXE, profiles, ZIP and release manifest
+        shell: pwsh
+        run: |
+          ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha '${{ github.event.pull_request.head.sha || github.sha }}'
+          ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
+          Get-Content portable-dist/evidence.json
+      - name: Restore cache kit (git mirror, lean tools, compact tools)
+        uses: ./.github/actions/dbm-cache
+        with:
+          phase: restore
+      - name: Prepare pinned Studio and compiler tools
+        shell: pwsh
+        run: ./tests/native/prepare-studio.ps1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.23.5' # Exact version from pinned Studio 690bdbb2 .github/ci/node-version
+      - name: Identify runner image for native outputs
+        shell: pwsh
+        run: |
+          if (!$env:ImageVersion) { throw 'Missing Windows runner image version' }
+          "STUDIO_IMAGE=$env:ImageVersion" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@v5
+        if: github.event.label.name != 'native-regression'
+        id: studio-target
+        with:
+          path: |
+            ${{ runner.temp }}/studio/.dbm-vk
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/permissions
+          key: studio-compiled-compact-vulkan-v6-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+      - name: Restore clean tracked inputs on an exact target hit
+        if: steps.studio-target.outputs.cache-hit == 'true'
+        shell: pwsh
+        env:
+          PAIRED_PERMISSIONS: ${{ steps.studio-target.outputs.cache-hit == 'true' }}
+        run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json
+      - name: Restore or provision and verify compact LLVM
+        shell: pwsh
+        run: |
+          $env:DBM_DEPENDENCIES=(Join-Path (Resolve-Path portable-dist).Path 'dependencies')
+          New-Item -ItemType Directory -Force $env:DBM_DEPENDENCIES | Out-Null
+          ./tests/native/compact-clang.ps1
+          if (!(Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) { throw 'Compact DLL unavailable' }
+      - name: Package compact Vulkan SDK and select it for acceptance
+        shell: pwsh
+        run: ./tests/native/compact-vulkan.ps1
+      - name: Save cache kit (git mirror, compact tools) on miss
+        uses: ./.github/actions/dbm-cache
+        with:
+          phase: save
+      - name: Prepare CI profile and verify generated inputs
+        env:
+          MATCHED_TARGET: ${{ steps.studio-target.outputs.cache-hit == 'true' }}
+        shell: pwsh
+        run: |
+          $path='portable-dist/profiles/drmllmstudio/profile.json'
+          $profile=Get-Content $path -Raw | ConvertFrom-Json
+          foreach($step in $profile.steps) {
+            if ($step.env -and $step.env.CMAKE_BUILD_PARALLEL_LEVEL) { $step.env.CMAKE_BUILD_PARALLEL_LEVEL='${{ env.BUILD_PARALLELISM }}' }
+          }
+          $tauri=Join-Path $env:DBM_CI_GUI_WORKSPACE 'apps/desktop/src-tauri'
+          # Capture the inputs before Cargo consumes them. The later Tauri CLI
+          # packaging step can rewrite Cargo.toml in this disposable checkout.
+          $mode=if ($env:MATCHED_TARGET -eq 'true') { 'check' } else { 'record' }
+          $script=(Resolve-Path tests/native/restore-studio-times.py).Path
+          $guard=@{operation='process';cwd='.';executable='python';component='desktop';args=@($script,'.',(Resolve-Path $path).Path,$mode)}
+          $profile.steps=@(foreach ($step in $profile.steps) {
+            if ($step.executable -eq 'cargo' -and $step.args -contains 'test') { $guard }
+            if ($mode -eq 'check' -and $step.cwd -eq 'apps/desktop/src-tauri' -and $step.executable -eq 'cargo' -and ($step.args -contains 'test' -or $step.args -contains 'build')) {
+              $step.args += '--verbose'
+            }
+            $step
+          })
+          [IO.File]::WriteAllText((Resolve-Path $path).Path,($profile | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+      - name: Bootstrap MSVC x64 and export verified SDK environment
+        shell: pwsh
+        run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
+      - name: Seed incompatible CMake cache for migration regression
+        if: github.event.label.name == 'native-regression'
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:DBM_CI_GUI_WORKSPACE '.dbm-vk/release/build'
+          $fixture=Join-Path $root 'llama-cpp-sys-2-migration-fixture/out/build'
+          New-Item -ItemType Directory -Force $fixture | Out-Null
+          'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' | Set-Content (Join-Path $fixture 'CMakeCache.txt')
+          Get-ChildItem $root -Directory -Filter 'llama-cpp-sys-2-*' | Where-Object Name -ne 'llama-cpp-sys-2-migration-fixture' | ForEach-Object {
+            $cache=Join-Path $_.FullName 'out/build/CMakeCache.txt'
+            if (Test-Path $cache) { Add-Content $cache 'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' }
+          }
+      - name: Build and launch actual Studio through GUI
+        env:
+          CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
+          npm_config_prefer_offline: 'true'
+        shell: pwsh
+        run: |
+          $timer=[Diagnostics.Stopwatch]::StartNew()
+          try { ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist }
+          finally {
+            $timer.Stop()
+            @{seconds=$timer.Elapsed.TotalSeconds;parallelism='${{ env.BUILD_PARALLELISM }}';sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/benchmark.json
+          }
+      - name: Verify migration and native compilation evidence
+        if: github.event.label.name == 'native-regression'
+        shell: pwsh
+        run: |
+          $log=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          $lines=Get-Content $log.FullName
+          if (!($lines -match 'Native CMake migration: preserved incompatible tree')) { throw 'Migration not exercised' }
+          if (!($lines -match 'Compiling llama-cpp-sys-2')) { throw 'Native compilation not exercised' }
+      - name: Record Studio compilation counts
+        id: metrics
+        shell: pwsh
+        env:
+          TARGET_HIT: ${{ steps.studio-target.outputs.cache-hit == 'true' }}
+        run: |
+          $log = Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          if (!$log) { throw 'Missing Studio build log' }
+          $lines = Get-Content -LiteralPath $log.FullName
+          $metrics = [ordered]@{
+            target_hit=($env:TARGET_HIT -eq 'true')
+            
+            input_checks=@($lines -match 'generated inputs|Generated inputs changed')
+            timings=@($lines -match '^\[timing\]')
+            dirty=@($lines -match 'Dirty drm-|stale:|dirty for|fingerprint error' | Select-Object -First 30)
+            compile_steps=@($lines -match '\bCompiling\s')
+            cargo_downloaded=@($lines -match '\bDownloaded\s').Count
+            cargo_compiling=@($lines -match '\bCompiling\s').Count
+            gui_seconds=(Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json).seconds
+          }
+          if ($lines -match 'Verified [0-9]+ generated inputs against cached SHA256 manifest') {
+            'verified=true' >> $env:GITHUB_OUTPUT
+          }
+          $metrics | ConvertTo-Json -Depth 4 | Tee-Object -FilePath portable-dist/studio-cache.json
+          "Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
+      - name: Measure immediate repeat build through GUI
+        if: inputs.repeat == true
+        shell: pwsh
+        run: |
+          $first=Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json
+          $evidencePath=$env:DBM_CI_GUI_EVIDENCE
+          if (!$evidencePath -or !(Test-Path $evidencePath)) { throw 'First build GUI evidence missing' }
+          Copy-Item $evidencePath portable-dist/first-build-gui.json
+          Copy-Item portable-dist/native-window.png portable-dist/first-build.png
+          Remove-Item $evidencePath,portable-dist/native-window.png,portable-dist/native-window-evidence.json -Force
+          $timer=[Diagnostics.Stopwatch]::StartNew()
+          try { ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist }
+          finally {
+            $timer.Stop()
+            @{first_seconds=$first.seconds;repeat_seconds=$timer.Elapsed.TotalSeconds;parallelism=$first.parallelism;sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/repeat-benchmark.json
+          }
+      - name: Verify five sequential production acceptance gates
+        shell: pwsh
+        run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE -VerifyPortableRuntime
+      - name: Bind generated Tauri permissions to the accepted target
+        if: steps.studio-target.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: python tests/native/restore-studio-times.py "$env:DBM_CI_GUI_WORKSPACE" profiles/drmllmstudio/profile.json permissions
+      # One restore/save pair with an identical exact-revision key (same
+      # pattern as drmLLMstudio PR #163): save the complete target only after
+      # the five acceptance gates passed, so the next run restores a validated
+      # build instead of an untested intermediate.
+      - name: Save validated target after five acceptance gates
+        if: steps.studio-target.outputs.cache-hit != 'true' && github.event.label.name != 'native-regression'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ runner.temp }}/studio/.dbm-vk
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
+            ${{ runner.temp }}/studio/apps/desktop/src-tauri/permissions
+          key: studio-compiled-compact-vulkan-v6-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
+      - name: Capture layout preview (static browser render)
+        if: inputs.repeat == true
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $edge='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+          if (Test-Path $edge) {
+            $page=[Uri](Resolve-Path portable-next/ui/index.html).Path
+            & $edge --headless=new --disable-gpu --no-first-run --hide-scrollbars --window-size=1440,1000 "--screenshot=$((Resolve-Path portable-dist).Path)\workspace-preview.png" $page.AbsoluteUri
+            if (Test-Path portable-dist/workspace-preview.png) { Write-Host 'Static workspace screenshot captured' }
+          }
+      - name: Remove downloaded compiler from evidence package
+        if: always()
+        shell: pwsh
+        run: Remove-Item portable-dist/dependencies -Recurse -Force -ErrorAction SilentlyContinue
+      - name: Stage and verify direct app update channel
+        if: success()
+        shell: pwsh
+        run: |
+          $version=(Get-Content portable-next/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $sha='${{ github.event.pull_request.head.sha || github.sha }}'
+          ./tests/packaging/stage-update.ps1 -Destination portable-dist -BuilderOutput builder-output -ProfilesRoot profiles -Output update-channel -SourceSha $sha -Version $version
+          ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: studio-production-evidence${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
+          path: |
+            portable-dist/
+            !portable-dist/cache/**
+          if-no-files-found: error
+      - name: Publish accepted Portable ZIP
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: accepted-builder-portable${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
+          path: portable-dist/drmBuildManager-Portable-win-x64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: builder-preview-update-${{ github.event.pull_request.head.sha || github.sha }}${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
+          path: update-channel/
+          if-no-files-found: error
+      # Stable/latest is never touched by this workflow. Publication is explicit;
+      # normal labeled acceptance and synchronize events only produce artifacts.
+      - name: Publish prerelease preview direct update
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.publish_update == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha='${{ github.event.pull_request.head.sha || github.sha }}'
+          $notes="Preview only. Source SHA: $sha. Physical Windows acceptance pending."
+          $view=gh release view preview --repo $env:GITHUB_REPOSITORY --json isPrerelease 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            if (!(($view | ConvertFrom-Json).isPrerelease)) { throw 'Refusing to overwrite a non-prerelease preview tag' }
+          } elseif ($view -match 'release not found|Not Found|HTTP 404') {
+            gh release create preview --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager Preview' --notes $notes
+            if ($LASTEXITCODE) { throw 'Could not create preview release' }
+          } else { throw "Could not inspect preview release: $view" }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
+          gh release edit preview --repo $env:GITHUB_REPOSITORY --prerelease --latest=false --notes $notes
+          if ($LASTEXITCODE) { throw 'Could not update preview notes' }
+      - name: Cache hit/miss report
+        if: always()
+        shell: pwsh
+        run: |
+          $targetHit = '${{ steps.studio-target.outputs.cache-hit }}'
+          "cache report: target=$targetHit profileHash=${{ hashFiles('profiles/drmllmstudio/profile.json') }}" >> $env:GITHUB_STEP_SUMMARY
+          if ($targetHit -ne 'true') {
+            Write-Host "::warning title=Target cache miss::Compiled Studio target was cold (target=$targetHit). If this profile hash was accepted before on the same runner image, the v6 key may have rotted."
+          }
+
+  publish-preview:
+    # Explicit label approval uses the already accepted artifact, never repeats a native build.
+    if: (github.event_name == 'workflow_dispatch' && inputs.release_only) || (github.event_name == 'pull_request' && (github.event.label.name == 'publish-preview-update' || github.event.label.name == 'verify-preview-update'))
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Locate matching accepted Production artifact
+        id: accepted
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const head = context.payload.pull_request?.head.sha || context.sha
+            const manual = context.eventName === 'workflow_dispatch'
+            // Fail closed: only documentation and this delivery workflow may differ.
+            // All other tracked inputs, including other workflows and root config, must match.
+            const paths = ['.', ':(exclude)docs/**', ':(exclude)README.md', ':(exclude).github/workflows/studio-production.yml']
+            if (manual && context.ref !== 'refs/heads/main') throw Error('Release-only requires main')
+            const {data} = await github.rest.actions.listWorkflowRunsForRepo({
+              ...context.repo, ...(manual ? {} : {head_sha: head}), per_page: 100
+            })
+            for (const run of data.workflow_runs.filter(r =>
+              r.path.split('@')[0] === '.github/workflows/studio-production.yml' &&
+              (manual || r.head_sha === head) && r.conclusion === 'success' &&
+              r.head_repository?.full_name === process.env.GITHUB_REPOSITORY)) {
+              if (manual && run.head_sha !== head) {
+                const fetched = await exec.exec('git', ['fetch', '--no-tags', 'origin', run.head_sha], {ignoreReturnCode: true})
+                if (fetched !== 0) continue
+                const diff = await exec.exec('git', ['diff', '--quiet', run.head_sha, head, '--', ...paths], {ignoreReturnCode: true})
+                if (diff !== 0) continue
+                // Compare the entire native job, allowing only the exact release-only routing change.
+                const nativeJob = async sha => {
+                  const {stdout} = await exec.getExecOutput('git', ['show', sha + ':.github/workflows/studio-production.yml'])
+                  const start = stdout.indexOf('\n  portable:\n')
+                  const end = stdout.indexOf('\n  publish-preview:', start)
+                  if (start < 0 || end < 0) throw Error('Cannot identify native job')
+                  return stdout.slice(start, end).replace(
+                    "    if: (github.event_name == 'workflow_dispatch' && !inputs.release_only) || (github.event_name == 'pull_request' && github.event.label.name",
+                    "    if: github.event_name == 'workflow_dispatch' || (github.event.label.name")
+                }
+                if (await nativeJob(run.head_sha) !== await nativeJob(head)) continue
+              }
+              // Require the actual native acceptance job, not a delivery-only success.
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...context.repo, run_id: run.id, filter: 'latest', per_page: 100})
+              if (!jobs.some(j => j.name.startsWith('portable (') && j.conclusion === 'success' && j.steps?.some(s => s.name === 'Verify five sequential production acceptance gates' && s.conclusion === 'success'))) continue
+              const name = 'builder-preview-update-' + run.head_sha
+              const {data} = await github.rest.actions.listWorkflowRunArtifacts({...context.repo, run_id: run.id, name})
+              if (!data.artifacts.some(a => a.name === name && !a.expired)) continue
+              core.notice('Accepted producer ' + run.html_url + '; release-only job has no compilation steps')
+              core.setOutput('sha', run.head_sha)
+              core.setOutput('run', String(run.id))
+              core.setOutput('name', name)
+              return
+            }
+            throw Error('Matching successful Production artifact not found; no release was changed')
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.accepted.outputs.run }}
+          name: ${{ steps.accepted.outputs.name }}
+          path: update-channel
+      - name: Download unchanged Stable baseline
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download latest --repo $env:GITHUB_REPOSITORY --dir baseline-channel --pattern '*'
+          if ($LASTEXITCODE) { throw 'Could not download Stable baseline' }
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+      - name: Verify accepted payload and release approval
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.accepted.outputs.sha }}
+          CURRENT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          LABEL: ${{ github.event.label.name }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
+          ./tests/packaging/verify-update-manifest.ps1 -Destination baseline-channel
+          $manifest=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
+          $baseline=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
+          if ($manifest.sourceSha -ne $env:HEAD_SHA -or [version]$manifest.version -le [version]$baseline.version) { throw 'Unexpected release candidate or baseline' }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Manual release-only requires main' }
+            $main=gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
+            if ($LASTEXITCODE -or $main -ne $env:CURRENT_HEAD) { throw 'Main moved' }
+          } else {
+            $pr=gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:PR" | ConvertFrom-Json
+            if ($LASTEXITCODE -or !$pr.draft -or $pr.head.sha -ne $env:CURRENT_HEAD -or $env:LABEL -notin $pr.labels.name) { throw 'Release approval or HEAD changed' }
+          }
+      - name: Publish accepted prerelease only
+        if: github.event.label.name == 'publish-preview-update' || (github.event_name == 'workflow_dispatch' && inputs.publish_update)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.accepted.outputs.sha }}
+        run: |
+          $version=(Get-Content update-channel/update.json -Raw | ConvertFrom-Json).version
+          $notes="Preview v$version only. Source SHA: $env:HEAD_SHA. Physical Windows 10 acceptance pending."
+          $view=gh release view preview --repo $env:GITHUB_REPOSITORY --json isPrerelease,isDraft 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            if (!(($view | ConvertFrom-Json).isPrerelease)) { throw 'Refusing to overwrite a non-prerelease preview tag' }
+          } elseif ($view -match 'release not found|Not Found|HTTP 404') {
+            gh release create preview --draft --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $env:HEAD_SHA --title "drmBuildManager Preview v$version" --notes $notes
+            if ($LASTEXITCODE) { throw 'Could not create preview draft' }
+          } else { throw "Could not inspect preview release: $view" }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
+          gh release edit preview --repo $env:GITHUB_REPOSITORY --draft=false --prerelease --latest=false --title "drmBuildManager Preview v$version" --notes $notes
+          if ($LASTEXITCODE) { throw 'Could not publish preview' }
+          gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
+          if ($LASTEXITCODE) { throw 'Could not download published assets' }
+          ./tests/packaging/verify-update-manifest.ps1 -Destination published-channel
+          foreach ($file in Get-ChildItem update-channel -File) {
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
+          }
+      - name: Verify published release without uploading again
+        if: github.event.label.name == 'verify-preview-update' || (github.event_name == 'workflow_dispatch' && !inputs.publish_update)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
+          if ($LASTEXITCODE) { throw 'Could not download published assets' }
+          ./tests/packaging/verify-update-manifest.ps1 -Destination published-channel
+          foreach ($file in Get-ChildItem update-channel -File) {
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
+          }
+      - name: Real published payload replacement and restart using production helper
+        shell: pwsh
+        run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-helper-evidence.json helper
+      - name: Actual Stable to Preview network update in WebView2
+        if: success()
+        shell: pwsh
+        run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-update-evidence.json
+      - name: Record zero rebuild delivery evidence
+        if: success()
+        shell: pwsh
+        env:
+          PRODUCER_RUN: ${{ steps.accepted.outputs.run }}
+          PRODUCER_SHA: ${{ steps.accepted.outputs.sha }}
+        run: |
+          @{producerRun=$env:PRODUCER_RUN; producerSha=$env:PRODUCER_SHA; deliverySha=$env:GITHUB_SHA; builderCompilations=0; studioCompilations=0; exeSha256=(Get-FileHash published-channel/drmbuildmanager.exe).Hash} | ConvertTo-Json | Set-Content zero-rebuild-evidence.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: preview-network-update-evidence
+          path: |
+            preview-update-evidence.json
+            preview-helper-evidence.json
+            zero-rebuild-evidence.json
+          if-no-files-found: warn
+) { throw 'Invalid parallelism selection' }
+          "BUILD_PARALLELISM=$jobs" >> $env:GITHUB_ENV
+          "Native jobs=$jobs requested=$env:BUILD_PARALLELISM CPU=$cpu freeMiB=$freeMiB" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
       - name: Test pinned Studio cache invalidation
         run: python tests/native/test-studio-times.py
       - name: Validate frontend syntax
