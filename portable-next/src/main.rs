@@ -174,6 +174,7 @@ fn generated_studio_paths_are_filtered_without_hiding_source(){
 async fn git_revisions(workspace:String)->Result<Vec<String>,String>{
     tauri::async_runtime::spawn_blocking(move||{
         let p=inspect(workspace)?;let root=Path::new(&p.workspace);
+        git(root,&["fetch","--prune","--tags","origin","+refs/heads/*:refs/remotes/origin/*"])?;
         let refs=git(root,&["for-each-ref","--format=%(refname)","refs/heads","refs/remotes/origin","refs/tags"])?;
         Ok(refs.lines().filter(|s|!s.ends_with("/HEAD")).map(str::to_owned).collect())
     }).await.map_err(|e|e.to_string())?
