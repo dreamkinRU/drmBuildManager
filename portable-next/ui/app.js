@@ -3,14 +3,14 @@ const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
 const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0,productionBuild:false,previewUpdates:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false;
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
 function stamp(){return new Date().toLocaleTimeString('ru-RU');}
-function log(message){const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').slice(-9).join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
+function log(message){const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
 function refreshBuildClock(){if(building&&buildStartedAt){const seconds=Math.floor((Date.now()-buildStartedAt)/1000);$('buildElapsed').textContent='Выполняется '+Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else if(buildStartedAt){const seconds=Math.floor(((buildFinishedAt||Date.now())-buildStartedAt)/1000);$('buildElapsed').textContent='Последняя операция: '+seconds+' сек';}else $('buildElapsed').textContent='—';}
 setInterval(refreshBuildClock,1000);
 function hint(message){$('hint').textContent=message;}
 function status(value,kind='idle'){$('status').textContent=value;$('status').dataset.state=kind;}
 function navigate(page){if(page==='build')page='overview';if(page==='journal'){page='overview';setFullLog(true);}const changed=$('view-'+page).hidden;if(changed)document.querySelector('.content').scrollTop=0;document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!=='view-'+page);document.querySelectorAll('.nav-link').forEach(b=>b.classList.toggle('selected',b.dataset.view===page));$('projectMenu').hidden=page!=='projects';}
 function setFullLog(on){const d=$('details');d.hidden=!on;$('overviewEvents').hidden=on;$('overviewLogs').textContent=on?'Свернуть журнал':'Весь журнал';if(on)d.scrollTop=d.scrollHeight;}
-$('sidebarToggle').onclick=()=>{const c=document.body.classList.toggle('sidebar-collapsed'),b=$('sidebarToggle');b.textContent=c?'»':'«';b.title=c?'Развернуть панель':'Свернуть панель';b.setAttribute('aria-label',b.title);};
+
 function renderAppUpdate(){$('appUpdate').disabled=appUpdating||building||busy;$('appUpdate').textContent=appUpdating?'Обновление…':'Обновить приложение';}
 async function updateApp(){
  if(appUpdating||building||busy)return;
@@ -118,7 +118,7 @@ $('refreshRevisions').onclick=async()=>{if(!active||busy||building)return;lock(t
 async function updateVersion(){
  if(!active||busy||building||updating)return;
  const workspace=active.workspace,expectedSha=active.sha,dirty=active.dirty,selected=$('revisionChoice').value;
- const candidate=selected?null:(availableProfiles.find(p=>p.compatible&&profileTarget(p))||availableProfiles.find(p=>profileTarget(p)));
+ const candidate=selected?null:(availableProfiles.find(p=>p.id==='drmllmstudio'&&profileTarget(p))||availableProfiles.find(p=>p.compatible&&profileTarget(p))||availableProfiles.find(p=>profileTarget(p)));
  const requestedTarget=selected||profileTarget(candidate);
  if(!requestedTarget){hint('Нет профиля или выбранной ревизии для обновления.');return;}
  updating=true;lock(true);
@@ -148,7 +148,7 @@ $('removeProject').onclick=async()=>{if(!active||building||busy||updating)return
 $('runBuild').onclick=()=>buildWithUpdate(true);$('stopBuild').onclick=stopBuild;$('showLogs').onclick=()=>navigate('journal');
 $('openResult').onclick=async()=>{if(!active&&!settings.outputDirectory)return;try{const path=settings.outputDirectory||await invoke('output_location',{workspace:active.workspace,profileId:selectedProfile});await invoke('open_output',{path});}catch(e){log(String(e));navigate('journal');}};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('details').textContent);}catch(e){log('Ошибка копирования: '+e);}};
-$('clear').onclick=()=>{$('details').textContent='';};
+$('clear').onclick=()=>{$('details').textContent='';$('overviewEvents').textContent='';$('buildLiveLog').textContent='';};
 $('browseOutput').onclick=chooseOutput;$('saveSettings').onclick=saveSettings;
 $('theme').onchange=()=>{settings.theme=$('theme').value;applyTheme();};
 async function init(){
