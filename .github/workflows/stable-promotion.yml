@@ -11,9 +11,16 @@ concurrency:
   cancel-in-progress: false
 jobs:
   preflight:
+    outputs:
+      publish: ${{ steps.request.outputs.publish }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - id: request
+        shell: pwsh
+        run: |
+          $q=Get-Content release/stable-request.json -Raw | ConvertFrom-Json
+          "publish=$($q.publish -eq $true)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,3 +53,29 @@ jobs:
       - name: Isolated rollback regression
         shell: pwsh
         run: ./tools/release/test-rollback.ps1 -Backup durable-backup/baseline-channel
+  publish:
+    needs: [preflight, verify-backup]
+    if: needs.preflight.outputs.publish == 'true' && github.actor == 'dreamkinRU' && github.ref == 'refs/heads/release/stable-promotion'
+    permissions:
+      contents: write
+      actions: read
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stable-backup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: durable-backup
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/release/promote-stable.ps1 -Publish -BackupDirectory durable-backup
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stable-promotion-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            stable-update-evidence.json
+            zero-rebuild-evidence.json
+            rollback-channel/
+          if-no-files-found: warn

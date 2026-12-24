@@ -5,6 +5,7 @@ $PSNativeCommandUseErrorActionPreference=$true
 $repo=$env:GITHUB_REPOSITORY
 if ($repo -ne 'dreamkinRU/drmBuildManager' -or $env:GITHUB_ACTOR -ne 'dreamkinRU') { throw 'Unauthorized promotion' }
 $q=Get-Content -LiteralPath $RequestPath -Raw | ConvertFrom-Json
+if ($Publish -and $q.publish -ne $true) { throw 'Explicit publish approval required' }
 function Api($path) { gh api "repos/$repo/$path" | ConvertFrom-Json }
 function Snapshot($tag) { $r=Api "releases/tags/$tag"; return ($r | ConvertTo-Json -Depth 30 -Compress) }
 function Download($tag,$dir) { New-Item -ItemType Directory -Force $dir | Out-Null; gh release download $tag --repo $repo --dir $dir --pattern '*' ; ./tests/packaging/verify-update-manifest.ps1 -Destination $dir }
