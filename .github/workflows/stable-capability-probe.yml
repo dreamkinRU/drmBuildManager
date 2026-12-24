@@ -1,0 +1,12 @@
+name: Stable Capability Probe
+on:
+  push:
+    branches: [release/stable-promotion]
+    paths: ['.github/workflows/stable-capability-probe.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Stable promotion push trigger confirmed; no build or release mutation'
