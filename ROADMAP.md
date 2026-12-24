@@ -1,5 +1,13 @@
 # drmBuildManager — Product First
 
+## 25.12.2026 — физическая приёмка Preview v0.1.17
+
+- Владелец принял Builder на физической Windows 10: «всё работает. память не течет». Статус: **ACCEPTED**, по свидетельству владельца; утечка памяти при эксплуатации не наблюдается.
+- [PR #42](https://github.com/dreamkinRU/drmBuildManager/pull/42), исходный HEAD `8e6ff48d`, squash merge `36ac1670`.
+- CI: [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185293) PASS, [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185246) PASS, [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51667474005) PASS.
+- Сетевое обновление и SHA-256 подтверждены CI; повторных компиляций при доставке — 0.
+- Preview v0.1.17 принят. Stable v0.1.7 не изменять. Первопричина прежнего скачка Commit не установлена; свидетельство владельца не означает доказательство отсутствия всех возможных утечек. Повторные тесты для этой приёмки не требуются.
+
 ## Цель и граница продукта
 
 Одна локальная Desktop-программа для Windows 10 x64: выбрать drmBuildManager или
