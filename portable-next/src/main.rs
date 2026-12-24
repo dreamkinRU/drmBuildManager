@@ -155,7 +155,7 @@ fn source_dirty(root:&Path, origin:&str)->Result<bool,String>{
     let untracked=git(root,&["ls-files","--others","--exclude-standard"])?;
     Ok(untracked.lines().any(|p| !(studio && (p.starts_with(".dbm-vk/") ||
         p=="apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe" ||
-        p.starts_with("apps/desktop/src-tauri/permissions/")) || builder && p.starts_with("portable-next/target/"))))
+        p.starts_with("apps/desktop/src-tauri/permissions/") || p=="apps/desktop/dist-skin/index.html") || builder && p.starts_with("portable-next/target/"))))
 
 }
 #[tauri::command]
