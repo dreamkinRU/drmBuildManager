@@ -151,7 +151,7 @@ fn unexpected_generated_paths(origin:&str,untracked:&str)->Vec<String>{
     let repo=origin.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/');
     let studio=matches!(repo,"dreamkinru/drmllmstudio"|"https://github.com/dreamkinru/drmllmstudio"|"git@github.com:dreamkinru/drmllmstudio"|"ssh://git@github.com/dreamkinru/drmllmstudio");
     let builder=matches!(repo,"dreamkinru/drmbuildmanager"|"https://github.com/dreamkinru/drmbuildmanager"|"git@github.com:dreamkinru/drmbuildmanager"|"ssh://git@github.com/dreamkinru/drmbuildmanager");
-    untracked.split('\0').filter(|p|!p.is_empty()).filter(|p| !(studio && (p.starts_with(".dbm-vk/") || p=="apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe" || p.starts_with("apps/desktop/src-tauri/permissions/") || p=="apps/desktop/dist-skin/index.html") || builder && p.starts_with("portable-next/target/"))).map(str::to_owned).collect()
+    untracked.split('\0').filter(|p|!p.is_empty()).filter(|p| !(studio && (p.starts_with(".dbm-vk/") || *p=="apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe" || p.starts_with("apps/desktop/src-tauri/permissions/") || *p=="apps/desktop/dist-skin/index.html") || builder && p.starts_with("portable-next/target/"))).map(str::to_owned).collect()
 }
 fn source_changes(root:&Path,origin:&str)->Result<Vec<String>,String>{
     let tracked=git(root,&["status","--porcelain","--untracked-files=no"])?;
