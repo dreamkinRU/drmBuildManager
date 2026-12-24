@@ -76,7 +76,7 @@ function render(){renderVersions();
  const updateDisabled=!active||busy||building||updating||(!selectedRevision&&!hasProfileTarget);
  $('updateProject').disabled=updateDisabled;
  $('quickUpdate').disabled=updateDisabled||!hasProfileTarget;
- $('refreshRevisions').disabled=!active||busy||building||updating;
+ $('refreshRevisions').disabled=!active||busy||building||updating;$('sourceSync').disabled=!active||busy||building||updating;
  $('removeProject').disabled=!active||building||busy||updating;
  $('projectBuild').disabled=!active;
  $('runBuild').disabled=!active||!selectedProfile||!!profileError||busy||building;
@@ -114,7 +114,8 @@ $('quickInspect').onclick=()=>active&&loadProject(active.workspace);
 $('quickBuild').onclick=()=>{buildWithUpdate(true);};
 $('projectBuild').onclick=()=>buildWithUpdate(true);
 $('revisionChoice').onchange=render;
-$('refreshRevisions').onclick=async()=>{if(!active||busy||building)return;lock(true);try{const refs=await invoke('git_revisions',{workspace:active.workspace});$('revisionChoice').replaceChildren(new Option('Ревизия профиля',''),...refs.map(ref=>new Option(ref,ref)));}catch(e){hint(String(e));}finally{lock(false);}};
+async function syncSources(){if(!active||busy||building||updating)return;const workspace=active.workspace,previous=$('revisionChoice').value,opened=$('advancedVersions').open;lock(true);try{log('Git fetch: '+workspace);const refs=await invoke('git_revisions',{workspace});const project=await invoke('inspect_project',{workspace});await show(project);$('revisionChoice').replaceChildren(new Option('Ревизия профиля',''),...refs.map(ref=>new Option(ref.replace(/^refs\//,''),ref)));if(refs.includes(previous))$('revisionChoice').value=previous;$('advancedVersions').open=opened;hint('Исходники синхронизированы: '+refs.length+' веток и тегов. Рабочая копия не переключалась.');log('Git fetch: '+refs.length+' refs');}catch(e){hint('Синхронизация не выполнена: '+String(e));log(String(e));}finally{lock(false);}}
+$('sourceSync').onclick=syncSources;$('refreshRevisions').onclick=syncSources;
 async function updateVersion(){
  if(!active||busy||building||updating)return;
  const workspace=active.workspace,expectedSha=active.sha,dirty=active.dirty,selected=$('revisionChoice').value;
