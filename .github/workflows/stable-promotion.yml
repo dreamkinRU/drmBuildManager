@@ -2,7 +2,7 @@ name: Stable Promotion
 on:
   push:
     branches: [release/stable-promotion]
-    paths: ['release/stable-request.json', '.github/workflows/stable-promotion.yml', 'tools/release/promote-stable.ps1', 'tests/native/stable-update-e2e.mjs']
+    paths: ['release/stable-request.json', '.github/workflows/stable-promotion.yml']
 permissions:
   contents: read
   actions: read
@@ -10,22 +10,35 @@ concurrency:
   group: stable-promotion
   cancel-in-progress: false
 jobs:
-  preflight:
+  publish:
     if: github.actor == 'dreamkinRU'
+    permissions:
+      contents: write
+      actions: read
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify accepted payload and baseline without mutation
+      - name: Confirm durable preflight backup
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./tools/release/promote-stable.ps1
+        run: |
+          $a=gh api repos/$env:GITHUB_REPOSITORY/actions/artifacts/17805591567 | ConvertFrom-Json
+          if ($LASTEXITCODE -or $a.expired -or $a.workflow_run.id -ne 51678149215) { throw 'Backup unavailable' }
+      - name: Promote accepted payload and verify actual Stable update
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/release/promote-stable.ps1 -Publish
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: stable-preflight-backup
+          name: stable-promotion-evidence
           path: |
             baseline-channel/
-            candidate-channel/
             stable-backup.json
             preview-backup.json
-          if-no-files-found: error
+            stable-update-evidence.json
+            zero-rebuild-evidence.json
+            rollback-channel/
+          if-no-files-found: warn
