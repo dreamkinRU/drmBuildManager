@@ -12,7 +12,8 @@ function Hash($p) { (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() 
 function Upload($dir) { foreach($name in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) { gh release upload latest --repo $repo (Join-Path $dir $name) --clobber } }
 function Compare($a,$b) { foreach($f in Get-ChildItem $a -File) { if ((Hash $f.FullName) -ne (Hash (Join-Path $b $f.Name))) { throw "Byte mismatch: $($f.Name)" } } }
 foreach($id in $q.runs) { $run=Api "actions/runs/$id"; if($run.conclusion -ne 'success' -or $run.head_sha -ne $q.sourceSha) { throw "CI mismatch $id" } }
-if ($q.version -notmatch '^\d+\.\d+\.\d+
+if ($q.version -notmatch '^\d+\.\d+\.\d+$' -or $q.sourceSha -notmatch '^[a-f0-9]{40}$' -or $q.mainSha -notmatch '^[a-f0-9]{40}$' -or $q.exeSha256 -notmatch '^[a-f0-9]{64}$' -or @($q.runs | Select-Object -Unique).Count -lt 3) { throw 'Invalid release request' }
+$stable=Snapshot latest
 $preview=Snapshot preview
 $old=$stable | ConvertFrom-Json
 if($old.id -ne $q.stableId -or $old.prerelease -or $old.draft) { throw 'Stable identity mismatch' }
