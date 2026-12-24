@@ -170,3 +170,13 @@ MASTER интегрирует и проверяет; независимых ис
 владелец. Динамическая очередь вместо фиксированных трёх ролей. Новые задачи
 должны устранять конкретный блокер. Статусы и SHA брать из live GitHub CI,
 а не копировать устаревшие снимки.
+
+
+## Stable v0.1.17 — 25.12.2026
+
+- Владелец принял Preview на Windows 10: всё работает, утечка памяти не наблюдается. Явно разрешено продвижение в Stable/latest.
+- Исходный SHA `8e6ff48d8d40e3709f11034d03ced2406b50c1c3`; EXE SHA-256 `dc9a7fca07dda5c81d7f0141e107f70e34e67dd7311a1ca1005f1ada08329989`.
+- [Stable/latest](https://github.com/dreamkinRU/drmBuildManager/releases/latest) v0.1.17; четыре файла совпадают с Preview по SHA-256, Preview не изменён по проверенным хешам.
+- CI: [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185293), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185246), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51667474005), [Capability Probe](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51677749717), [Preflight](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678149215), [Stable Publish](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678277936) — PASS.
+- Stable E2E выполнен в успешном задании публикации без компиляции; [артефакт доказательств](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678277936/artifacts/17805389449) существует, содержимое отдельно не прочитано. Rollback не потребовался, аварийная ветвь не испытана.
+- Независимый маршрут push через `release/stable-promotion` доказан. Перед следующим релизом обязательны новый запрос владельца, актуальные SHA и baseline, новый preflight и backup, проверка rollback и устранение жёсткой привязки к артефакту v0.1.17. Не запускать повторно старый запрос. Интеграция универсального механизма в main остаётся OPEN.
