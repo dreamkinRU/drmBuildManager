@@ -1,4 +1,5 @@
-param([switch]$Publish)
+param([switch]$Publish, [string]$BackupDirectory)
+if ($Publish -and !$BackupDirectory) { throw 'Durable backup required' }
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $repo=$env:GITHUB_REPOSITORY
@@ -19,11 +20,20 @@ Download latest baseline-channel
 Download preview candidate-channel
 $m=Get-Content candidate-channel/update.json -Raw | ConvertFrom-Json
 $b=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
+if($m.sourceSha -eq $q.sourceSha -and $m.version -eq $q.version -and (Hash candidate-channel/drmbuildmanager.exe) -eq $q.exeSha256 -and $b.version -eq $q.version) {
+ Compare candidate-channel baseline-channel
+ Write-Output 'Already promoted; no mutation'
+ exit 0
+}
 if($m.sourceSha -ne $q.sourceSha -or $m.version -ne $q.version -or (Hash candidate-channel/drmbuildmanager.exe) -ne $q.exeSha256 -or $b.version -ne $q.baselineVersion -or (Hash baseline-channel/update.json) -ne $q.baselineManifestSha256) { throw 'Candidate or baseline CAS mismatch' }
 $stable | Set-Content stable-backup.json
 $preview | Set-Content preview-backup.json
 if(!$Publish) { Write-Output 'Preflight PASS; no release mutation'; exit 0 }
 if((Snapshot latest) -ne $stable -or (Snapshot preview) -ne $preview -or (Api 'branches/main').commit.sha -ne $q.mainSha -or (Api 'branches/release%2Fstable-promotion').commit.sha -ne $env:GITHUB_SHA) { throw 'CAS mismatch' }
+if ($Publish) {
+ Compare baseline-channel $BackupDirectory
+ if ((Get-Content (Join-Path $BackupDirectory 'stable-backup.json') -Raw).Trim() -ne $stable) { throw 'Durable backup metadata mismatch' }
+}
 try {
  Upload candidate-channel
  gh release edit latest --repo $repo --draft=false --prerelease=false --latest --title "drmBuildManager Stable v$($q.version)" --notes "Accepted source: $($q.sourceSha). Zero rebuild. CI: $($q.runs -join ', ')."
