@@ -236,12 +236,15 @@ jobs:
           $metrics | ConvertTo-Json -Depth 4 | Tee-Object -FilePath portable-dist/studio-cache.json
           "Cargo downloaded=$($metrics.cargo_downloaded), compiling=$($metrics.cargo_compiling), GUI seconds=$($metrics.gui_seconds)" >> $env:GITHUB_STEP_SUMMARY
       - name: Measure immediate repeat build through GUI
-        if: inputs.repeat == true
+        if: inputs.repeat == true || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'product-acceptance'))
         shell: pwsh
         run: |
           $first=Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json
           $evidencePath=$env:DBM_CI_GUI_EVIDENCE
           if (!$evidencePath -or !(Test-Path $evidencePath)) { throw 'First build GUI evidence missing' }
+          $firstLog=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          if (!$firstLog) { throw 'First build log missing' }
+          Copy-Item $firstLog.FullName portable-dist/first-build.log
           Copy-Item $evidencePath portable-dist/first-build-gui.json
           Copy-Item portable-dist/native-window.png portable-dist/first-build.png
           Remove-Item $evidencePath,portable-dist/native-window.png,portable-dist/native-window-evidence.json -Force
@@ -250,6 +253,14 @@ jobs:
           finally {
             $timer.Stop()
             @{first_seconds=$first.seconds;repeat_seconds=$timer.Elapsed.TotalSeconds;parallelism=$first.parallelism;sha=$env:GITHUB_SHA;run=$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content portable-dist/repeat-benchmark.json
+          }
+          $repeatLog=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          if (!$repeatLog -or $repeatLog.FullName -eq $firstLog.FullName) { throw 'Repeat build log missing' }
+          Copy-Item $repeatLog.FullName portable-dist/repeat-build.log
+          foreach ($log in @('first-build.log','repeat-build.log')) {
+            $timings=@(Get-Content (Join-Path portable-dist $log) | Where-Object { $_ -match 'Performance:' })
+            if (!$timings -or !($timings -match 'complete profile')) { throw "Missing performance telemetry: $log" }
+            $timings | Tee-Object -FilePath (Join-Path portable-dist "$log.timings.txt") | Out-Host
           }
       - name: Verify five sequential production acceptance gates
         shell: pwsh
