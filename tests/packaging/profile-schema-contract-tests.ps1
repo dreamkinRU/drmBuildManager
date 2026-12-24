@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $schema = Get-Content (Join-Path $repoRoot 'profiles/drmllmstudio/profile.schema.json') -Raw | ConvertFrom-Json -AsHashtable
-$profilePaths = @('profiles/drmllmstudio/profile.json', 'profiles/drmbuildmanager/profile.json', 'profiles/drmllmstudio-historical/profile.json')
+$profilePaths = @('profiles/drmllmstudio/profile.json', 'profiles/drmbuildmanager/profile.json', 'profiles/drmllmstudio-historical/profile.json', 'profiles/drmllmstudio-history-v0-1-16/profile.json')
 
 function Assert-Keys($Value, [string[]]$Allowed, [string[]]$Required, [string]$Label) {
     $actual = @($Value.Keys)
@@ -17,6 +17,11 @@ function Assert-Profile([string]$RelativePath) {
     $rootProps = @($schema.properties.Keys)
     Assert-Keys $profile $rootProps @($schema.required) $RelativePath
 
+    if ($profile.Contains('releaseTag')) {
+        if ($profile.releaseTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or !$profile.Contains('sourceSha')) { throw "$RelativePath invalid release identity." }
+        $desktopBuild = @($profile.steps | Where-Object { $_.Contains('component') -and $_.component -eq 'desktop' -and $_.Contains('executable') -and $_.executable -eq 'cargo' -and $_.args -contains 'build' })
+        if ($desktopBuild.Count -ne 1 -or !$desktopBuild[0].Contains('env') -or $desktopBuild[0].env.DRM_BUILD_RELEASE_TAG -ne $profile.releaseTag) { throw "$RelativePath missing release build environment." }
+    }
     $hasSha = $profile.Contains('sourceSha')
     $hasRef = $profile.Contains('sourceRef')
     if ($hasSha -eq $hasRef) { throw "$RelativePath must contain exactly one of sourceSha or sourceRef." }

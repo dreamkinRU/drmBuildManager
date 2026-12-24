@@ -1,6 +1,6 @@
 {
   "repository": "dreamkinRU/drmLLMstudio",
-  "sourceSha": "f7dbf8281414810acaf78ec3ab16d63ea4c1aa0e",
+  "sourceSha": "b9e752160bf4fb784482c0ff607b451ec7c1312b",
   "target": "x86_64-pc-windows-msvc",
   "steps": [
     {
@@ -12,7 +12,7 @@
         "--prefer-offline"
       ],
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "frontend"
     },
@@ -25,7 +25,7 @@
         "build"
       ],
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "frontend"
     },
@@ -37,7 +37,7 @@
         "scripts/make_icon.py"
       ],
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "frontend"
     },
@@ -55,7 +55,7 @@
         "x86_64-pc-windows-msvc"
       ],
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "worker"
     },
@@ -86,7 +86,7 @@
         "LIBCLANG_PATH": "C:\\Program Files\\LLVM\\bin"
       },
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "worker"
     },
@@ -95,7 +95,7 @@
       "operation": "mkdir",
       "to": "binaries",
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "worker"
     },
@@ -105,7 +105,7 @@
       "from": ".dbm-vk/release/drm-stdio-local-worker.exe",
       "to": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "worker"
     },
@@ -122,9 +122,12 @@
         "--no-deps"
       ],
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
-      "component": "desktop"
+      "component": "desktop",
+      "env": {
+        "DRM_BUILD_RELEASE_TAG": "v0.1.18"
+      }
     },
     {
       "cwd": "apps/desktop/src-tauri",
@@ -138,9 +141,12 @@
         "x86_64-pc-windows-msvc"
       ],
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
-      "component": "desktop"
+      "component": "desktop",
+      "env": {
+        "DRM_BUILD_RELEASE_TAG": "v0.1.18"
+      }
     },
     {
       "cwd": "apps/desktop/src-tauri",
@@ -153,10 +159,13 @@
         "--locked"
       ],
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
       "component": "desktop",
-      "productionOnly": true
+      "productionOnly": true,
+      "env": {
+        "DRM_BUILD_RELEASE_TAG": "v0.1.18"
+      }
     },
     {
       "cwd": "apps/desktop/src-tauri",
@@ -169,9 +178,12 @@
         "--locked"
       ],
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "source": "drmLLMstudio b9e75216 .github/workflows/desktop-candidate.yml (Portable command)",
       "execution": "NOT RUN",
-      "component": "desktop"
+      "component": "desktop",
+      "env": {
+        "DRM_BUILD_RELEASE_TAG": "v0.1.18"
+      }
     },
     {
       "cwd": ".",
@@ -179,7 +191,7 @@
       "from": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
       "to": "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe",
       "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
-      "source": "drmLLMstudio f7dbf828 apps/desktop/src-tauri/src/local_inference.rs:worker_binary; .github/workflows/desktop-candidate.yml",
+      "source": "drmLLMstudio b9e75216 apps/desktop/src-tauri/src/local_inference.rs:worker_binary; .github/workflows/desktop-candidate.yml",
       "execution": "NOT RUN",
       "component": "desktop"
     }
@@ -210,5 +222,6 @@
     "cmakeGenerator": "Ninja",
     "nodeVersionFile": ".github/ci/node-version",
     "sdkSha256": "c02932bd9a968b22d404536108adaacac908c081cd6b0113f5bfefc523dd0a6a"
-  }
+  },
+  "releaseTag": "v0.1.18"
 }
