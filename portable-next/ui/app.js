@@ -9,7 +9,7 @@ setInterval(refreshBuildClock,1000);
 function hint(message){$('hint').textContent=message;}
 function status(value,kind='idle'){$('status').textContent=value;$('status').dataset.state=kind;}
 function navigate(page){if(page==='journal')setFullLog(true);if(page==='settings')$('settingsDialog').showModal();}
-function setFullLog(on){const d=$('details');d.hidden=!on;$('overviewEvents').hidden=on;$('overviewLogs').textContent=on?'Свернуть журнал':'Весь журнал';if(on)d.scrollTop=d.scrollHeight;}
+function setFullLog(on){$('buildLiveLog').scrollIntoView({block:'nearest'});}
 
 function renderAppUpdate(){$('appUpdate').disabled=appUpdating||building||busy;$('appUpdate').textContent=appUpdating?'Обновление…':'Обновить приложение';}
 async function updateApp(){
@@ -301,3 +301,5 @@ init();
 // Native window chrome: drag only empty layout surfaces, never interactive controls or text.
 for(const [id,action] of [['winMin','minimize'],['winMax','toggle_maximize'],['winClose','close']]) $(id).onclick=()=>invoke('window_action',{action}).catch(e=>log(String(e)));
 document.addEventListener('mousedown',e=>{if(e.button!==0||e.target.closest('button,input,select,textarea,a,label,pre,code,[role=log]'))return;if(!e.target.matches('body,main,.sidebar,.topbar,.content,.view,.page-heading,.brand,.top-actions,.window-controls'))return;invoke('window_action',{action:e.detail===2?'toggle_maximize':'drag'}).catch(e=>log(String(e)));});
+
+for(const card of document.querySelectorAll('[data-card]')){const activate=()=>{const id={projects:'projectSearch',project:'overviewPath',engine:'buildCurrentOperation',profile:'buildProfileSelect'}[card.dataset.card];const target=$(id);target.scrollIntoView({block:'nearest'});if(target.matches('input,select'))target.focus();else{target.tabIndex=-1;target.focus();}};card.onclick=activate;card.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate();}};}

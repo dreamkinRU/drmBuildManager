@@ -1846,9 +1846,9 @@ async fn open_output(path:String)->Result<(),String>{
 fn window_action(window:tauri::Window,action:String)->Result<(),String>{
     let result=match action.as_str(){
         "drag"=>window.start_dragging(),
-        "minimize"=>window.minimize(),
+        "minimize"=>window.hide(),
         "toggle_maximize"=>if window.is_maximized().map_err(|e|e.to_string())?{window.unmaximize()}else{window.maximize()},
-        "close"=>window.close(),
+        "close"=>{window.app_handle().exit(0);Ok(())},
         _=>return Err("Unknown window action".into())
     };result.map_err(|e|e.to_string())
 }
@@ -2019,6 +2019,14 @@ fn main(){
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            let mut tray = tauri::tray::TrayIconBuilder::new().tooltip("drmBuildManager").on_tray_icon_event(|tray,event| {
+                if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = event {
+                    if let Some(window)=tray.app_handle().get_webview_window("main"){let _=window.show();let _=window.unminimize();let _=window.set_focus();}
+                }
+            });
+            if let Some(icon)=app.default_window_icon(){tray=tray.icon(icon.clone());}
+            tray.build(app)?;
+
             #[cfg(windows)]
             if let Some(output)=std::env::var_os("DBM_CI_CAPTURE") {
                 if std::env::var("CI").as_deref()==Ok("true") {
