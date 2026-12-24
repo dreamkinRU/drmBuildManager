@@ -5,10 +5,10 @@ on:
   workflow_dispatch:
     inputs:
       parallelism:
-        description: 'Native CMake jobs (1 baseline, 2 local parity, 4 experimental)'
+        description: 'Native build jobs (auto uses available memory and CPU; manual 1/2/4)'
         type: choice
-        options: ['1', '2', '4']
-        default: '1'
+        options: ['auto', '1', '2', '4']
+        default: 'auto'
       repeat:
         description: 'Measure a second build in the same workspace'
         type: boolean
@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || '1')) }}
+        jobs: ${{ fromJSON(github.event.label.name == 'native-regression' && '["1","2"]' || format('["{0}"]', inputs.parallelism || 'auto')) }}
     runs-on: windows-latest
     env:
       BUILD_PARALLELISM: ${{ matrix.jobs }}
@@ -42,6 +42,18 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Select native parallelism from runner resources
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $freeMiB = [math]::Floor($os.FreePhysicalMemory / 1024)
+          $cpu = [Environment]::ProcessorCount
+          python tests/native/build-parallelism.py --test
+          if ($LASTEXITCODE -ne 0) { throw 'Parallelism regression failed' }
+          $jobs = python tests/native/build-parallelism.py $env:BUILD_PARALLELISM $cpu $freeMiB
+          if ($LASTEXITCODE -ne 0 -or $jobs -notmatch '^[124]$') { throw 'Invalid parallelism selection' }
+          "BUILD_PARALLELISM=$jobs" >> $env:GITHUB_ENV
+          "Native jobs=$jobs requested=$env:BUILD_PARALLELISM CPU=$cpu freeMiB=$freeMiB" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
       - name: Test pinned Studio cache invalidation
         run: python tests/native/test-studio-times.py
       - name: Validate frontend syntax
