@@ -1,5 +1,9 @@
 # drmBuildManager — Product First
 
+## Актуальное состояние — 25.12.2026
+
+Stable и Preview: **v0.1.17**, физическая приёмка владельцем завершена. Постоянная инфраструктура Stable Promotion интегрирована в main `6a7eb998`. [CI инфраструктуры](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51682366340): 2/2 PASS, Publish SKIPPED. Исторические снимки ниже не являются текущими статусами. Следующий продуктовый пакет определяется новым требованием или воспроизводимым дефектом; повторять закрытые gates не нужно. Сетевой rollback инфраструктуры остаётся непроверенным.
+
 ## 25.12.2026 — физическая приёмка Preview v0.1.17
 
 - Владелец принял Builder на физической Windows 10: «всё работает. память не течет». Статус: **ACCEPTED**, по свидетельству владельца; утечка памяти при эксплуатации не наблюдается.
@@ -179,7 +183,7 @@ MASTER интегрирует и проверяет; независимых ис
 - [Stable/latest](https://github.com/dreamkinRU/drmBuildManager/releases/latest) v0.1.17; четыре файла совпадают с Preview по SHA-256, Preview не изменён по проверенным хешам.
 - CI: [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185293), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185246), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51667474005), [Capability Probe](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51677749717), [Preflight](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678149215), [Stable Publish](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678277936) — PASS.
 - Stable E2E выполнен в успешном задании публикации без компиляции; [артефакт доказательств](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678277936/artifacts/17805389449) существует, содержимое отдельно не прочитано. Rollback не потребовался, аварийная ветвь не испытана.
-- Независимый маршрут push через `release/stable-promotion` доказан. Перед следующим релизом обязательны новый запрос владельца, актуальные SHA и baseline, новый preflight и backup, проверка rollback и устранение жёсткой привязки к артефакту v0.1.17. Не запускать повторно старый запрос. Интеграция универсального механизма в main остаётся OPEN.
+- Независимый маршрут push через `release/stable-promotion` доказан. Перед следующим релизом обязательны новый запрос владельца, актуальные SHA и baseline, новый preflight и backup, проверка rollback и устранение жёсткой привязки к артефакту v0.1.17. Не запускать повторно старый запрос. Интеграция универсального механизма завершена позднее (см. следующий раздел).
 
 
 ## Постоянная инфраструктура Stable Promotion

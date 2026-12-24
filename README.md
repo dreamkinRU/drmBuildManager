@@ -20,7 +20,7 @@ Rust/Tauri — единственный текущий движок. .NET CLI/NS
 
 ## Обновление приложения
 
-Stable `latest` (v0.1.7) и opt-in `preview` (v0.1.11 кандидат) — отдельные каналы.
+Stable `latest` (v0.1.17) и opt-in `preview` (v0.1.17) — отдельные каналы.
 Пользовательская версия не может перейти на более старый Stable: выберите
 Настройки → Preview → Сохранить настройки → Обновить приложение. После первого
 подтверждения канал сохраняется. Если Stable отстаёт от установленной версии,
@@ -36,12 +36,4 @@ Stable `latest` (v0.1.7) и opt-in `preview` (v0.1.11 кандидат) — от
 [ROADMAP.md](ROADMAP.md) — канонический план и текущие release gates.
 [Архитектура](docs/ARCHITECTURE.md) · [Блокеры](docs/RELEASE_BLOCKERS.md) ·
 [Рабочие пакеты](docs/WORK_PACKAGES.md) · [Инструкция Portable](portable-next/README.md).
-Сетевое обновление v0.1.5 → v0.1.6 на Windows CI подтвердило только замену EXE,
-SHA-256, перезапуск, сохранение настроек/проектов/логов и отсутствие повторной
-загрузки: [проверка #50845706447](https://github.com/dreamkinRU/drmBuildManager/actions/runs/50845706447).
-Физическая Windows 10: v0.1.7 успешно собрала и запустила Studio (свидетельство
-владельца, 22.12.2026, pin `690bdbb2`). Stable `latest` = v0.1.7 опубликован
-вручную, read-back пройден. Кандидат v0.1.11 готовит аудит native Cargo target
-и сериализацию updater-хелперов.
-[Инструкция для владельца](docs/WINDOWS10_ACCEPTANCE.md). Реальные проверки HEAD
-публикуются в [PR #26](https://github.com/dreamkinRU/drmBuildManager/pull/26/checks).
+Stable и Preview v0.1.17 приняты владельцем на Windows 10; утечка памяти при эксплуатации не наблюдалась. [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185293), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185246), [Stable Publish](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678277936) — PASS. [Регламент Stable Promotion](docs/STABLE_PROMOTION.md). [CI инфраструктуры](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51682366340) — PASS, Publish SKIPPED. Реальный сетевой rollback инфраструктуры не проверен.
