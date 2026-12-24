@@ -85,7 +85,7 @@ function render(){renderVersions();
  $('buildSummary').textContent=building?'Выполняется':lastResult;
  $('buildHint').textContent=profileError||(active?'Выберите профиль, совместимый с SHA проекта.':'Сначала подключите Git-проект.');
  for(const id of ['new','overviewAdd','heroBrowse','browse','inspect','save','workspace'])$(id).disabled=busy||building;
- const sidebar=$('projects'),cards=$('projectCards');updateFooter();sidebar.replaceChildren();cards.replaceChildren();
+ const picker=$('headerProject');picker.replaceChildren(new Option('Выберите проект',''));for(const p of profiles){const o=new Option(name(p.workspace),p.workspace);o.title=p.workspace;picker.add(o);}picker.add(new Option('＋ Новый проект','@new'));picker.add(new Option('Открыть папку','@folder'));picker.value=active?.workspace||'';picker.disabled=busy||building||updating;const sidebar=$('projects'),cards=$('projectCards');updateFooter();sidebar.replaceChildren();cards.replaceChildren();
  if(!profiles.length){sidebar.textContent='Нет проектов';cards.textContent='Добавьте первый проект через выбор папки.';}
  for(const p of profiles.filter(p=>name(p.workspace).toLowerCase().includes($('projectSearch').value.toLowerCase()))){
    const b=document.createElement('button');b.className='saved-project'+(active?.workspace.toLowerCase()===p.workspace.toLowerCase()?' active':'');
@@ -303,3 +303,5 @@ for(const [id,action] of [['winMin','minimize'],['winMax','toggle_maximize'],['w
 document.addEventListener('mousedown',e=>{if(e.button!==0||e.target.closest('button,input,select,textarea,a,label,pre,code,[role=log]'))return;if(!e.target.matches('body,main,.sidebar,.topbar,.content,.view,.page-heading,.brand,.top-actions,.window-controls'))return;invoke('window_action',{action:e.detail===2?'toggle_maximize':'drag'}).catch(e=>log(String(e)));});
 
 for(const card of document.querySelectorAll('[data-card]')){const activate=()=>{const id={projects:'projectSearch',project:'overviewPath',engine:'buildCurrentOperation',profile:'buildProfileSelect'}[card.dataset.card];const target=$(id);target.scrollIntoView({block:'nearest'});if(target.matches('input,select'))target.focus();else{target.tabIndex=-1;target.focus();}};card.onclick=activate;card.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate();}};}
+
+$('headerProject').onchange=async e=>{const value=e.target.value;e.target.value=active?.workspace||'';if(value==='@new')await browse();else if(value==='@folder'){if(active)await invoke('open_output',{path:active.workspace}).catch(e=>log(String(e)));else await browse();}else if(value)await loadProject(value);};
