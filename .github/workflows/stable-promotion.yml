@@ -2,7 +2,7 @@ name: Stable Promotion
 on:
   push:
     branches: [release/stable-promotion]
-    paths: ['release/stable-request.json', '.github/workflows/stable-promotion.yml']
+    paths: ['release/stable-request.json', '.github/workflows/stable-promotion.yml', 'tools/release/**']
 permissions:
   contents: read
   actions: read
@@ -10,35 +10,14 @@ concurrency:
   group: stable-promotion
   cancel-in-progress: false
 jobs:
-  publish:
-    if: github.actor == 'dreamkinRU'
-    permissions:
-      contents: write
-      actions: read
+  validate:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Confirm durable preflight backup
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - shell: pwsh
         run: |
-          $a=gh api repos/$env:GITHUB_REPOSITORY/actions/artifacts/17805591567 | ConvertFrom-Json
-          if ($LASTEXITCODE -or $a.expired -or $a.workflow_run.id -ne 51678149215) { throw 'Backup unavailable' }
-      - name: Promote accepted payload and verify actual Stable update
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ./tools/release/promote-stable.ps1 -Publish
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: stable-promotion-evidence
-          path: |
-            baseline-channel/
-            stable-backup.json
-            preview-backup.json
-            stable-update-evidence.json
-            zero-rebuild-evidence.json
-            rollback-channel/
-          if-no-files-found: warn
+          $errors=$null
+          $tokens=$null
+          [System.Management.Automation.Language.Parser]::ParseFile("$pwd/tools/release/promote-stable.ps1",[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors) { throw ($errors | Out-String) }
+          Write-Output 'Promotion disabled; syntax validation only'
