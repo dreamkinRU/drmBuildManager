@@ -33,9 +33,9 @@ $stable | Set-Content stable-backup.json
 $preview | Set-Content preview-backup.json
 if([version]$m.version -le [version]$b.version) { throw 'Downgrade forbidden' }
 if(!$Publish) { Write-Output 'Preflight PASS; no release mutation'; exit 0 }
-if((Snapshot latest) -ne $stable -or (Snapshot preview) -ne $preview -or (Api 'branches/main').commit.sha -ne $q.mainSha -or (Api 'branches/release%2Fstable-promotion').commit.sha -ne $env:GITHUB_SHA) { throw 'CAS mismatch' }
+if((Snapshot latest) -ne $stable -or (Snapshot preview) -ne $preview -or (Api 'branches/main').commit.sha -ne $q.mainSha -or (Api 'git/ref/heads/release/stable-promotion').object.sha -ne $env:GITHUB_SHA) { throw 'CAS mismatch' }
 if ($Publish) {
- Compare baseline-channel $BackupDirectory
+ Compare baseline-channel (Join-Path $BackupDirectory 'baseline-channel')
  if ((Get-Content (Join-Path $BackupDirectory 'stable-backup.json') -Raw).Trim() -ne $stable) { throw 'Durable backup metadata mismatch' }
 }
 try {

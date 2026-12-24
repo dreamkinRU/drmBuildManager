@@ -43,3 +43,6 @@ jobs:
             if ($asset.digest -ne "sha256:$hash") { throw 'Backup digest mismatch' }
           }
           Write-Output 'Dynamic backup transfer PASS; no release writes'
+      - name: Isolated rollback regression
+        shell: pwsh
+        run: ./tools/release/test-rollback.ps1 -Backup durable-backup/baseline-channel
