@@ -56,7 +56,7 @@ mod process_tree {
         }
     }
     pub fn native_cap(reserve:u64)->u8{
-        if reserve>=24u64<<30 {4} else if reserve>=16u64<<30 {2} else {1}
+        if reserve>=(24u64<<30) {4} else if reserve>=(16u64<<30) {2} else {1}
     }
     pub fn critical_commit(used:u64,limit:u64)->bool{
         limit>0 && limit.saturating_sub(used)<(8u64<<30).min(limit/10)
@@ -120,6 +120,22 @@ mod process_tree {
             if unsafe{TerminateJobObject(self.0,1)}==0 {
                 Err(format!("TerminateJobObject: {}",std::io::Error::last_os_error()))
             } else {Ok(())}
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn memory_guard_terminates_owned_job(){
+        let mut cmd=Command::new("cmd.exe");
+        cmd.args(["/d","/c","ping -n 60 127.0.0.1 >nul"]);
+        let (mut child,job)=Job::spawn(&mut cmd).expect("spawn owned job");
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(critical_commit(82u64<<30,83u64<<30));
+        job.terminate().expect("terminate owned job");
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+        loop {
+            if let Some(status)=child.try_wait().unwrap(){assert!(!status.success());break}
+            assert!(std::time::Instant::now()<deadline,"owned process survived");
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
     // std::process::Child does not expose the initial thread handle.
@@ -886,12 +902,19 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         let (used,limit)=process_tree::commit_bytes()?;
         let reserve=limit.saturating_sub(used);
         let cap=process_tree::native_cap(reserve);
-        if jobs==0 {cap} else {jobs.min(cap)}
+        if jobs==0 {0} else {jobs.min(cap)}
     };
     if ![0,1,2,4].contains(&jobs){return Err("Некорректное число задач в настройках".into())}
     for step in &mut build.steps {
         if jobs!=0 && step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") {
             step.env.insert("CMAKE_BUILD_PARALLEL_LEVEL".into(),jobs.to_string());
+        }
+        #[cfg(windows)]
+        if let Some(value)=step.env.get_mut("CMAKE_BUILD_PARALLEL_LEVEL"){
+            let (used,limit)=process_tree::commit_bytes()?;
+            let cap=process_tree::native_cap(limit.saturating_sub(used));
+            let requested=value.parse::<u8>().map_err(|_|"Некорректная параллельность профиля")?;
+            *value=requested.clamp(1,cap).to_string();
         }
         if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {notify("info",format!("Параллельность CMake: {value}"),0);}
     }
