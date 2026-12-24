@@ -8,7 +8,7 @@ function refreshBuildClock(){if(building&&buildStartedAt){const seconds=Math.flo
 setInterval(refreshBuildClock,1000);
 function hint(message){$('hint').textContent=message;}
 function status(value,kind='idle'){$('status').textContent=value;$('status').dataset.state=kind;}
-function navigate(page){if(page==='build')page='overview';if(page==='journal'){page='overview';setFullLog(true);}const changed=$('view-'+page).hidden;if(changed)document.querySelector('.content').scrollTop=0;document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!=='view-'+page);document.querySelectorAll('.nav-link').forEach(b=>b.classList.toggle('selected',b.dataset.view===page));$('projectMenu').hidden=page!=='projects';}
+function navigate(page){if(page==='journal')setFullLog(true);if(page==='settings')$('settingsDialog').showModal();}
 function setFullLog(on){const d=$('details');d.hidden=!on;$('overviewEvents').hidden=on;$('overviewLogs').textContent=on?'Свернуть журнал':'Весь журнал';if(on)d.scrollTop=d.scrollHeight;}
 
 function renderAppUpdate(){$('appUpdate').disabled=appUpdating||building||busy;$('appUpdate').textContent=appUpdating?'Обновление…':'Обновить приложение';}
@@ -106,7 +106,7 @@ async function runBuild(launch=true,historical=false){if(!active||!selectedProfi
 async function stopBuild(){if(!building||stopRequested)return;stopRequested=true;$('buildCurrentOperation').textContent='Останавливаем текущий процесс и дочерние процессы…';render();try{await invoke('stop_build');log('Запрошена остановка процесса; ожидаем завершения Job Object.');}catch(e){stopRequested=false;log('Ошибка Stop: '+String(e));$('buildCurrentOperation').textContent='Ошибка остановки: '+String(e);render();}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
 async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked,nativeJobs:Number($('nativeJobs').value),productionBuild:$('productionBuild').checked,previewUpdates:$('previewUpdates').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
-document.querySelectorAll('.nav-link').forEach(b=>b.onclick=()=>navigate(b.dataset.view));
+$('settingsOpen').onclick=()=>navigate('settings');$('settingsClose').onclick=()=>$('settingsDialog').close();
 for(const id of ['new','overviewAdd','heroBrowse'])$(id).onclick=browse;
 $('browse').onclick=browse;$('project-form').onsubmit=e=>{e.preventDefault();inspect(false);};$('save').onclick=()=>inspect(true);
 $('workspace').oninput=()=>{hint('Нажмите «Проверить», чтобы загрузить введённый проект.');};
