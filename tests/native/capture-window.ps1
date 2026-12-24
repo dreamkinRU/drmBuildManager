@@ -10,10 +10,26 @@ try {
   $resolved=(Resolve-Path $Exe).Path
   $p=Start-Process -FilePath $resolved -WorkingDirectory (Split-Path $resolved) -PassThru
   $deadline=(Get-Date).AddSeconds(3650)
+  $nextSample=Get-Date
+  $minFreeMiB=[long]::MaxValue
+  $peakCompilerMiB=0
+  $samples=0
   do {
     if($p.HasExited){throw "Native process exited: $($p.ExitCode)"}
     $err=[IO.Path]::ChangeExtension($png,'error.txt')
     if(Test-Path $err){throw (Get-Content $err -Raw)}
+    if ((Get-Date) -ge $nextSample) {
+      $os=Get-CimInstance Win32_OperatingSystem
+      $freeMiB=[math]::Floor($os.FreePhysicalMemory / 1024)
+      $compilers=@(Get-Process -Name cargo,rustc,ninja,cmake,cl,link,glslc -ErrorAction SilentlyContinue)
+      $workingMiB=[math]::Round((($compilers | Measure-Object WorkingSet64 -Sum).Sum / 1MB),1)
+      $minFreeMiB=[math]::Min($minFreeMiB,$freeMiB)
+      $peakCompilerMiB=[math]::Max($peakCompilerMiB,$workingMiB)
+      $samples++
+      Write-Host "Build heartbeat: freeMiB=$freeMiB compilerWorkingSetMiB=$workingMiB processes=$($compilers.Count)"
+      @{samples=$samples;minFreeMiB=$minFreeMiB;peakSampledCompilerWorkingSetMiB=$peakCompilerMiB;jobs=$env:BUILD_PARALLELISM}|ConvertTo-Json|Set-Content (Join-Path $Evidence "$stem-memory.json")
+      $nextSample=(Get-Date).AddSeconds(30)
+    }
     Start-Sleep -Milliseconds 500
   } until ((Test-Path $png) -or (Get-Date) -ge $deadline)
   if(!(Test-Path $png)){throw 'Internal CapturePreview timed out'}
