@@ -36,6 +36,7 @@ mod process_tree {
         fn SetInformationJobObject(job:Handle,class:i32,info:*const c_void,len:u32)->i32;
         fn AssignProcessToJobObject(job:Handle,process:Handle)->i32;
         fn TerminateJobObject(job:Handle,code:u32)->i32;
+        fn QueryInformationJobObject(job:Handle,class:i32,info:*mut c_void,len:u32,returned:*mut u32)->i32;
         fn CloseHandle(handle:Handle)->i32;
     }
     #[repr(C)] struct PerformanceInfo {
@@ -54,6 +55,9 @@ mod process_tree {
             Ok(((info.commit_total as u64).saturating_mul(info.page_size as u64),(info.commit_limit as u64).saturating_mul(info.page_size as u64)))
         }
     }
+    pub fn native_cap(reserve:u64)->u8{
+        if reserve>=24u64<<30 {4} else if reserve>=16u64<<30 {2} else {1}
+    }
     pub fn critical_commit(used:u64,limit:u64)->bool{
         limit>0 && limit.saturating_sub(used)<(8u64<<30).min(limit/10)
     }
@@ -66,6 +70,9 @@ mod process_tree {
         assert!(!critical_commit(8*g,10*g));
         assert!(critical_commit(10*g,10*g));
         assert!(!critical_commit(0,0));
+        assert_eq!(native_cap(24*g),4);
+        assert_eq!(native_cap(16*g),2);
+        assert_eq!(native_cap(15*g),1);
     }
     pub struct Job(Handle);
     impl Job {
@@ -98,6 +105,15 @@ mod process_tree {
                     return Err(format!("AssignProcessToJobObject: {}",std::io::Error::last_os_error()))
                 }
                 Ok(job)
+            }
+        }
+        pub fn peak_commit(&self)->Result<u64,String>{
+            unsafe{
+                let mut limits:ExtendedLimits=std::mem::zeroed();
+                if QueryInformationJobObject(self.0,9,&mut limits as *mut _ as *mut c_void,std::mem::size_of::<ExtendedLimits>() as u32,null_mut())==0{
+                    return Err(std::io::Error::last_os_error().to_string())
+                }
+                Ok(limits.peak_job_memory as u64)
             }
         }
         pub fn terminate(&self)->Result<(),String>{
@@ -865,6 +881,13 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     if build.repository.is_some() && project.dirty{return Err("Есть локальные изменения: требуется отдельный чистый worktree".into())}
     let settings=load_settings()?;
     let jobs=settings.native_jobs;
+    #[cfg(windows)]
+    let jobs={
+        let (used,limit)=process_tree::commit_bytes()?;
+        let reserve=limit.saturating_sub(used);
+        let cap=process_tree::native_cap(reserve);
+        if jobs==0 {cap} else {jobs.min(cap)}
+    };
     if ![0,1,2,4].contains(&jobs){return Err("Некорректное число задач в настройках".into())}
     for step in &mut build.steps {
         if jobs!=0 && step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") {
@@ -1761,12 +1784,20 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let mut next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
                 #[cfg(windows)]
                 let mut next_memory=std::time::Instant::now();
+                #[cfg(windows)]
+                let mut peak_logged=0u64;
                 let status=loop{
                     #[cfg(windows)]
                     if std::time::Instant::now()>=next_memory{
                         next_memory=std::time::Instant::now()+Duration::from_secs(1);
                         match process_tree::commit_bytes(){
                             Ok((used,limit))=>{
+                                if let Ok(peak)=job.peak_commit(){
+                                    if peak_logged==0 || peak.saturating_sub(peak_logged)>=256*1024*1024 {
+                                        report("info",format!("Memory Guard: PID {}; шаг {}; Commit {:.2}/{:.2} GiB; пик дерева {:.2} GiB",child.id(),step.executable,used as f64/1073741824.0,limit as f64/1073741824.0,peak as f64/1073741824.0),i+1);
+                                        peak_logged=peak.max(1);
+                                    }
+                                }
                                 if process_tree::critical_commit(used,limit){
                                     report("error",format!("Memory Guard: Commit {:.2}/{:.2} GiB; остановка дерева сборки",used as f64/1073741824.0,limit as f64/1073741824.0),i+1);
                                     job.terminate()?;
