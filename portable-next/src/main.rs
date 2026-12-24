@@ -884,7 +884,11 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
                 if !output.path.ends_with("/*.exe"){build_graph::quarantine(&root,&output.path,&backup)?;}
             }
         }
-        execute_profile(&root,&build,state.clone(),false,reporter.clone())
+        execute_profile(&root,&build,state.clone(),false,reporter.clone())?;
+        if let Some(output)=build.outputs.iter().find(|o|o.kind=="desktop"){
+            verify_release_tag(&safe_relative(&root,&output.path)?,&build)?;
+        }
+        Ok(())
     })();
     if result.is_ok(){
         match file_sha256(&profile_path){
@@ -957,6 +961,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
             let executable=safe_relative(&root,&output.path)?;
             if executable.extension().and_then(|v|v.to_str()).map(|v|!v.eq_ignore_ascii_case("exe")).unwrap_or(true){return Err("Результат не является EXE".into())}
+            verify_release_tag(&executable,&build)?;
             Command::new(&executable).current_dir(executable.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|format!("Ошибка запуска: {e}"))?;
             reporter("info",format!("Запущен {}",executable.display()),build.steps.len());
             Ok(())
@@ -1853,7 +1858,8 @@ async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,worksp
             let project=inspect(workspace.clone())?;
             if project.origin.to_ascii_lowercase().contains("dreamkinru/drmllmstudio") {
                 let root=Path::new(&project.workspace);
-                let remote=git(root,&["fetch","origin"]).and_then(|_|git(root,&["rev-parse","--verify","refs/remotes/origin/main"])).ok();
+                let profile=read_profile(&profile_id)?;
+                let remote=git(root,&["fetch","--tags","origin"]).and_then(|_|{let reference=profile.release_tag.as_ref().map(|tag|format!("refs/tags/{tag}^{{commit}}")).unwrap_or_else(||"refs/remotes/origin/main".into());git(root,&["rev-parse","--verify","--end-of-options",&reference])}).ok();
                 revision_guard(&project.sha,expected_sha.as_deref(),remote.as_deref(),historical.unwrap_or(false))?;
             }
             run_profile(handle,workspace,profile_id,clone,launch)
@@ -1908,6 +1914,13 @@ fn window_action(window:tauri::Window,action:String)->Result<(),String>{
 }
 #[tauri::command]
 fn folder_exists(workspace:String)->bool{Path::new(&workspace).is_dir()}
+fn verify_release_tag(exe:&Path,build:&BuildProfile)->Result<(),String>{
+ if let Some(tag)=&build.release_tag{
+  let status=Command::new(exe).args(["--verify-build-tag",tag]).current_dir(exe.parent().ok_or("Нет папки EXE")?).status().map_err(|e|e.to_string())?;
+  if !status.success(){return Err(format!("Версия EXE не соответствует {tag}"))}
+ }
+ Ok(())
+}
 fn existing_output(workspace:String,profile_id:String)->Result<(PathBuf,BuildProfile),String>{
  let project=inspect(workspace)?;
  let bytes=std::fs::read(profile_file(&profile_id)?).map_err(|e|e.to_string())?;
@@ -1938,7 +1951,8 @@ async fn launch_existing(workspace:String,profile_id:String,state:tauri::State<'
  tauri::async_runtime::spawn_blocking(move||{
   let guard=shared.lock().map_err(|e|e.to_string())?;
   if guard.running||guard.updating{return Err("Сборка или обновление приложения выполняется".into())}
-  let (exe,_)=existing_output(workspace,profile_id)?;
+  let (exe,build)=existing_output(workspace,profile_id)?;
+ verify_release_tag(&exe,&build)?;
  if !exe.is_file()||!exe.extension().and_then(|v|v.to_str()).map(|v|v.eq_ignore_ascii_case("exe")).unwrap_or(false){return Err("EXE не найден".into())}
  Command::new(&exe).current_dir(exe.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|e.to_string())?;Ok(())
  }).await.map_err(|e|e.to_string())?
