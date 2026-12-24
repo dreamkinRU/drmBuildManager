@@ -3,14 +3,14 @@ const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
 const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0,productionBuild:false,previewUpdates:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false;
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
 function stamp(){return new Date().toLocaleTimeString('ru-RU');}
-function log(message){const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').slice(-9).join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
+function log(message){const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
 function refreshBuildClock(){if(building&&buildStartedAt){const seconds=Math.floor((Date.now()-buildStartedAt)/1000);$('buildElapsed').textContent='Выполняется '+Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else if(buildStartedAt){const seconds=Math.floor(((buildFinishedAt||Date.now())-buildStartedAt)/1000);$('buildElapsed').textContent='Последняя операция: '+seconds+' сек';}else $('buildElapsed').textContent='—';}
 setInterval(refreshBuildClock,1000);
 function hint(message){$('hint').textContent=message;}
 function status(value,kind='idle'){$('status').textContent=value;$('status').dataset.state=kind;}
-function navigate(page){if(page==='build')page='overview';if(page==='journal'){page='overview';setFullLog(true);}const changed=$('view-'+page).hidden;if(changed)document.querySelector('.content').scrollTop=0;document.querySelectorAll('.view').forEach(el=>el.hidden=el.id!=='view-'+page);document.querySelectorAll('.nav-link').forEach(b=>b.classList.toggle('selected',b.dataset.view===page));$('projectMenu').hidden=page!=='projects';}
-function setFullLog(on){const d=$('details');d.hidden=!on;$('overviewEvents').hidden=on;$('overviewLogs').textContent=on?'Свернуть журнал':'Весь журнал';if(on)d.scrollTop=d.scrollHeight;}
-$('sidebarToggle').onclick=()=>{const c=document.body.classList.toggle('sidebar-collapsed'),b=$('sidebarToggle');b.textContent=c?'»':'«';b.title=c?'Развернуть панель':'Свернуть панель';b.setAttribute('aria-label',b.title);};
+function navigate(page){if(page==='journal')setFullLog(true);if(page==='settings')$('settingsDialog').showModal();}
+function setFullLog(on){$('buildLiveLog').scrollIntoView({block:'nearest'});}
+
 function renderAppUpdate(){$('appUpdate').disabled=appUpdating||building||busy;$('appUpdate').textContent=appUpdating?'Обновление…':'Обновить приложение';}
 async function updateApp(){
  if(appUpdating||building||busy)return;
@@ -106,7 +106,7 @@ async function runBuild(launch=true,historical=false){if(!active||!selectedProfi
 async function stopBuild(){if(!building||stopRequested)return;stopRequested=true;$('buildCurrentOperation').textContent='Останавливаем текущий процесс и дочерние процессы…';render();try{await invoke('stop_build');log('Запрошена остановка процесса; ожидаем завершения Job Object.');}catch(e){stopRequested=false;log('Ошибка Stop: '+String(e));$('buildCurrentOperation').textContent='Ошибка остановки: '+String(e);render();}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
 async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked,nativeJobs:Number($('nativeJobs').value),productionBuild:$('productionBuild').checked,previewUpdates:$('previewUpdates').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
-document.querySelectorAll('.nav-link').forEach(b=>b.onclick=()=>navigate(b.dataset.view));
+$('settingsOpen').onclick=()=>navigate('settings');$('settingsClose').onclick=()=>$('settingsDialog').close();
 for(const id of ['new','overviewAdd','heroBrowse'])$(id).onclick=browse;
 $('browse').onclick=browse;$('project-form').onsubmit=e=>{e.preventDefault();inspect(false);};$('save').onclick=()=>inspect(true);
 $('workspace').oninput=()=>{hint('Нажмите «Проверить», чтобы загрузить введённый проект.');};
@@ -118,7 +118,7 @@ $('refreshRevisions').onclick=async()=>{if(!active||busy||building)return;lock(t
 async function updateVersion(){
  if(!active||busy||building||updating)return;
  const workspace=active.workspace,expectedSha=active.sha,dirty=active.dirty,selected=$('revisionChoice').value;
- const candidate=selected?null:(availableProfiles.find(p=>p.compatible&&profileTarget(p))||availableProfiles.find(p=>profileTarget(p)));
+ const candidate=selected?null:(availableProfiles.find(p=>p.id==='drmllmstudio'&&profileTarget(p))||availableProfiles.find(p=>p.compatible&&profileTarget(p))||availableProfiles.find(p=>profileTarget(p)));
  const requestedTarget=selected||profileTarget(candidate);
  if(!requestedTarget){hint('Нет профиля или выбранной ревизии для обновления.');return;}
  updating=true;lock(true);
@@ -148,7 +148,7 @@ $('removeProject').onclick=async()=>{if(!active||building||busy||updating)return
 $('runBuild').onclick=()=>buildWithUpdate(true);$('stopBuild').onclick=stopBuild;$('showLogs').onclick=()=>navigate('journal');
 $('openResult').onclick=async()=>{if(!active&&!settings.outputDirectory)return;try{const path=settings.outputDirectory||await invoke('output_location',{workspace:active.workspace,profileId:selectedProfile});await invoke('open_output',{path});}catch(e){log(String(e));navigate('journal');}};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('details').textContent);}catch(e){log('Ошибка копирования: '+e);}};
-$('clear').onclick=()=>{$('details').textContent='';};
+$('clear').onclick=()=>{$('details').textContent='';$('overviewEvents').textContent='';$('buildLiveLog').textContent='';};
 $('browseOutput').onclick=chooseOutput;$('saveSettings').onclick=saveSettings;
 $('theme').onchange=()=>{settings.theme=$('theme').value;applyTheme();};
 async function init(){
@@ -301,3 +301,5 @@ init();
 // Native window chrome: drag only empty layout surfaces, never interactive controls or text.
 for(const [id,action] of [['winMin','minimize'],['winMax','toggle_maximize'],['winClose','close']]) $(id).onclick=()=>invoke('window_action',{action}).catch(e=>log(String(e)));
 document.addEventListener('mousedown',e=>{if(e.button!==0||e.target.closest('button,input,select,textarea,a,label,pre,code,[role=log]'))return;if(!e.target.matches('body,main,.sidebar,.topbar,.content,.view,.page-heading,.brand,.top-actions,.window-controls'))return;invoke('window_action',{action:e.detail===2?'toggle_maximize':'drag'}).catch(e=>log(String(e)));});
+
+for(const card of document.querySelectorAll('[data-card]')){const activate=()=>{const id={projects:'projectSearch',project:'overviewPath',engine:'buildCurrentOperation',profile:'buildProfileSelect'}[card.dataset.card];const target=$(id);target.scrollIntoView({block:'nearest'});if(target.matches('input,select'))target.focus();else{target.tabIndex=-1;target.focus();}};card.onclick=activate;card.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate();}};}
