@@ -1,0 +1,3 @@
+# Overlay trace — Windows 10
+
+Capture with Microsoft Sysinternals Process Monitor on the affected machine. Start capture before opening Builder; reproduce separately: startup, source sync, build only, build and launch, folder selection. Record exact wall-clock time of popup and stop capture. Save PML and process tree; inspect Process Create and registry accesses containing ms-gamingoverlay, including parent PID and command line. Correlate timestamps with Builder logs. Do not change protocol registrations or Game Bar settings. Redact personal paths and credentials before sharing. A registry lookup alone is not proof of activation. Root cause remains open until the initiating process is identified.
