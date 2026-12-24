@@ -170,13 +170,52 @@ fn generated_studio_paths_are_filtered_without_hiding_source(){
     }
     assert_eq!(unexpected_generated_paths("https://github.com/other/drmLLMstudio",generated).len(),5);
 }
+fn fetch_source_refs(root:&Path)->Result<Vec<String>,String>{
+        git(root,&["fetch","--prune","--tags","origin","+refs/heads/*:refs/remotes/origin/*"])?;
+        let refs=git(root,&["for-each-ref","--format=%(refname)","refs/heads","refs/remotes/origin","refs/tags"])?;
+        Ok(refs.lines().filter(|s|!s.ends_with("/HEAD")).map(str::to_owned).collect())
+}
+#[test]
+fn source_sync_preserves_dirty_checkout(){
+    let base=std::env::temp_dir().join(format!("dbm-source-sync-{}",std::process::id()));
+    let _=std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let remote=base.join("remote");
+    let local=base.join("local");
+    std::fs::create_dir_all(&remote).unwrap();
+    git(&remote,&["init","-b","main"]).unwrap();
+    git(&remote,&["config","user.name","Fixture"]).unwrap();
+    git(&remote,&["config","user.email","fixture@example.invalid"]).unwrap();
+    std::fs::write(remote.join("tracked.txt"),"base").unwrap();
+    git(&remote,&["add","."]).unwrap();
+    git(&remote,&["commit","-m","base"]).unwrap();
+    git(&base,&["clone","remote","local"]).unwrap();
+    let head=git(&local,&["rev-parse","HEAD"]).unwrap();
+    std::fs::write(local.join("tracked.txt"),"staged").unwrap();
+    git(&local,&["add","tracked.txt"]).unwrap();
+    std::fs::write(local.join("tracked.txt"),"unstaged").unwrap();
+    std::fs::write(local.join("untracked.txt"),"local").unwrap();
+    let status=git(&local,&["status","--porcelain"]).unwrap();
+    let index=git(&local,&["diff","--cached"]).unwrap();
+    git(&remote,&["checkout","-b","new-branch"]).unwrap();
+    std::fs::write(remote.join("tracked.txt"),"remote").unwrap();
+    git(&remote,&["commit","-am","remote"]).unwrap();
+    git(&remote,&["tag","new-tag"]).unwrap();
+    let refs=fetch_source_refs(&local).unwrap();
+    assert!(refs.contains(&"refs/remotes/origin/new-branch".to_string()));
+    assert!(refs.contains(&"refs/tags/new-tag".to_string()));
+    assert_eq!(git(&local,&["rev-parse","HEAD"]).unwrap(),head);
+    assert_eq!(git(&local,&["status","--porcelain"]).unwrap(),status);
+    assert_eq!(git(&local,&["diff","--cached"]).unwrap(),index);
+    assert_eq!(std::fs::read_to_string(local.join("tracked.txt")).unwrap(),"unstaged");
+    assert_eq!(std::fs::read_to_string(local.join("untracked.txt")).unwrap(),"local");
+    std::fs::remove_dir_all(&base).unwrap();
+}
 #[tauri::command]
 async fn git_revisions(workspace:String)->Result<Vec<String>,String>{
     tauri::async_runtime::spawn_blocking(move||{
         let p=inspect(workspace)?;let root=Path::new(&p.workspace);
-        git(root,&["fetch","--prune","--tags","origin","+refs/heads/*:refs/remotes/origin/*"])?;
-        let refs=git(root,&["for-each-ref","--format=%(refname)","refs/heads","refs/remotes/origin","refs/tags"])?;
-        Ok(refs.lines().filter(|s|!s.ends_with("/HEAD")).map(str::to_owned).collect())
+        fetch_source_refs(root)
     }).await.map_err(|e|e.to_string())?
 }
 fn revision_is_sha(target:&str)->Result<bool,String>{
