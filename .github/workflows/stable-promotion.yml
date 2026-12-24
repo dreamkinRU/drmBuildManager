@@ -10,14 +10,36 @@ concurrency:
   group: stable-promotion
   cancel-in-progress: false
 jobs:
-  validate:
+  preflight:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/release/promote-stable.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stable-backup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            baseline-channel/
+            stable-backup.json
+          if-no-files-found: error
+  verify-backup:
+    needs: preflight
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stable-backup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: durable-backup
+      - shell: pwsh
         run: |
-          $errors=$null
-          $tokens=$null
-          [System.Management.Automation.Language.Parser]::ParseFile("$pwd/tools/release/promote-stable.ps1",[ref]$tokens,[ref]$errors) | Out-Null
-          if ($errors) { throw ($errors | Out-String) }
-          Write-Output 'Promotion disabled; syntax validation only'
+          ./tests/packaging/verify-update-manifest.ps1 -Destination durable-backup/baseline-channel
+          $metadata=Get-Content durable-backup/stable-backup.json -Raw | ConvertFrom-Json
+          foreach ($asset in $metadata.assets) {
+            $hash=(Get-FileHash (Join-Path durable-backup/baseline-channel $asset.name)).Hash.ToLowerInvariant()
+            if ($asset.digest -ne "sha256:$hash") { throw 'Backup digest mismatch' }
+          }
+          Write-Output 'Dynamic backup transfer PASS; no release writes'
