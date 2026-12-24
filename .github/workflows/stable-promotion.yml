@@ -1,0 +1,81 @@
+name: Stable Promotion
+on:
+  push:
+    branches: [release/stable-promotion]
+    paths: ['release/stable-request.json', '.github/workflows/stable-promotion.yml', 'tools/release/**']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stable-promotion
+  cancel-in-progress: false
+jobs:
+  preflight:
+    outputs:
+      publish: ${{ steps.request.outputs.publish }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: request
+        shell: pwsh
+        run: |
+          $q=Get-Content release/stable-request.json -Raw | ConvertFrom-Json
+          "publish=$($q.publish -eq $true)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/release/promote-stable.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stable-backup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            baseline-channel/
+            stable-backup.json
+          if-no-files-found: error
+  verify-backup:
+    needs: preflight
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stable-backup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: durable-backup
+      - shell: pwsh
+        run: |
+          ./tests/packaging/verify-update-manifest.ps1 -Destination durable-backup/baseline-channel
+          $metadata=Get-Content durable-backup/stable-backup.json -Raw | ConvertFrom-Json
+          foreach ($asset in $metadata.assets) {
+            $hash=(Get-FileHash (Join-Path durable-backup/baseline-channel $asset.name)).Hash.ToLowerInvariant()
+            if ($asset.digest -ne "sha256:$hash") { throw 'Backup digest mismatch' }
+          }
+          Write-Output 'Dynamic backup transfer PASS; no release writes'
+      - name: Isolated rollback regression
+        shell: pwsh
+        run: ./tools/release/test-rollback.ps1 -Backup durable-backup/baseline-channel
+  publish:
+    needs: [preflight, verify-backup]
+    if: needs.preflight.outputs.publish == 'true' && github.actor == 'dreamkinRU' && github.ref == 'refs/heads/release/stable-promotion'
+    permissions:
+      contents: write
+      actions: read
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stable-backup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: durable-backup
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/release/promote-stable.ps1 -Publish -BackupDirectory durable-backup
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stable-promotion-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            stable-update-evidence.json
+            zero-rebuild-evidence.json
+            rollback-channel/
+          if-no-files-found: warn

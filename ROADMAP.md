@@ -180,3 +180,11 @@ MASTER интегрирует и проверяет; независимых ис
 - CI: [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185293), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185246), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51667474005), [Capability Probe](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51677749717), [Preflight](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678149215), [Stable Publish](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678277936) — PASS.
 - Stable E2E выполнен в успешном задании публикации без компиляции; [артефакт доказательств](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678277936/artifacts/17805389449) существует, содержимое отдельно не прочитано. Rollback не потребовался, аварийная ветвь не испытана.
 - Независимый маршрут push через `release/stable-promotion` доказан. Перед следующим релизом обязательны новый запрос владельца, актуальные SHA и baseline, новый preflight и backup, проверка rollback и устранение жёсткой привязки к артефакту v0.1.17. Не запускать повторно старый запрос. Интеграция универсального механизма в main остаётся OPEN.
+
+
+## Постоянная инфраструктура Stable Promotion
+
+- Проверенный HEAD: `2b555b239977a24dd13408d741ed71e5347fcc17`.
+- [Infrastructure CI 51682366340](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51682366340): Preflight PASS, Verify Backup и локальная Rollback Regression PASS, Publish SKIPPED.
+- Шесть файлов интегрированы без экспериментального probe. Запрос publish=false; повторная публикация v0.1.17 запрещена. Динамический backup, CAS, идемпотентность, Zero Rebuild.
+- Ограничение: реальный сетевой rollback не проверен; локальная регрессия не заменяет его. Для будущего релиза требуется явное разрешение владельца и актуальный запрос в release/stable-promotion.
