@@ -472,6 +472,19 @@ fn profile_file(id:&str)->Result<PathBuf,String>{
  let file=profile_folder()?.join(id).join("profile.json");
  if !file.is_file(){return Err(format!("Профиль не найден: {id}"))}Ok(file)
 }
+#[tauri::command]
+async fn sync_release_profile(workspace:String,state:tauri::State<'_,AppState>)->Result<String,String>{
+ let shared=state.0.clone();
+ tauri::async_runtime::spawn_blocking(move||{
+ let guard=shared.lock().map_err(|e|e.to_string())?;
+ if guard.running||guard.updating{return Err("Сборка или обновление выполняется".into())}
+ let project=inspect(workspace)?;
+ let folder=profile_folder()?;
+ let current=read_profile("drmllmstudio")?;
+ if !current.matches_repository(&project.origin){return Ok("Другой репозиторий".into())}
+ app_update::sync_studio_profile(&folder,Path::new(&project.workspace))
+ }).await.map_err(|e|e.to_string())?
+}
 fn read_profile(id:&str)->Result<BuildProfile,String>{serde_json::from_str(&std::fs::read_to_string(profile_file(id)?).map_err(|e|e.to_string())?).map_err(|e|e.to_string())}
 #[tauri::command]
 async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String>{
@@ -502,6 +515,7 @@ struct BuildProfile {
     #[serde(default)] repository:Option<String>,
     #[serde(default)] source_sha:Option<String>,
     #[serde(default)] source_ref:Option<String>,
+    #[serde(default)] release_tag:Option<String>,
     steps:Vec<BuildStep>,
     outputs:Vec<BuildOutput>,
     #[serde(default)] prerequisites:HashMap<String,String>,
@@ -1669,7 +1683,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
                     if let Some(mapping)=&native_drive{cmd.current_dir(&mapping.root);}
                 }
-                let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH"];
+                let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH","DRM_BUILD_RELEASE_TAG"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
                 if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
                     let limit=4;
@@ -2139,7 +2153,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]

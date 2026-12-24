@@ -1,0 +1,214 @@
+{
+  "repository": "dreamkinRU/drmLLMstudio",
+  "sourceSha": "f7dbf8281414810acaf78ec3ab16d63ea4c1aa0e",
+  "target": "x86_64-pc-windows-msvc",
+  "steps": [
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "npm",
+      "args": [
+        "ci",
+        "--prefer-offline"
+      ],
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "frontend"
+    },
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "npm",
+      "args": [
+        "run",
+        "build"
+      ],
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "frontend"
+    },
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "python",
+      "args": [
+        "scripts/make_icon.py"
+      ],
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "frontend"
+    },
+    {
+      "cwd": ".",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "fetch",
+        "--manifest-path",
+        "tools/llama-native/Cargo.toml",
+        "--locked",
+        "--target",
+        "x86_64-pc-windows-msvc"
+      ],
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "worker"
+    },
+    {
+      "cwd": ".",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "build",
+        "--manifest-path",
+        "tools/llama-native/Cargo.toml",
+        "--release",
+        "--locked",
+        "--offline",
+        "--features",
+        "local-worker,vulkan",
+        "--bin",
+        "drm-stdio-local-worker"
+      ],
+      "env": {
+        "LLAMA_BUILD_SHARED_LIBS": "0",
+        "GGML_CCACHE": "OFF",
+        "GGML_NATIVE": "OFF",
+        "CMAKE_BUILD_PARALLEL_LEVEL": "1",
+        "CMAKE_GENERATOR": "Ninja",
+        "CARGO_TARGET_DIR": ".dbm-vk",
+        "LIBCLANG_PATH": "C:\\Program Files\\LLVM\\bin"
+      },
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "worker"
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "mkdir",
+      "to": "binaries",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "worker"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": ".dbm-vk/release/drm-stdio-local-worker.exe",
+      "to": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "worker"
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "metadata",
+        "--locked",
+        "--format-version",
+        "1",
+        "--no-deps"
+      ],
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "desktop"
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "fetch",
+        "--locked",
+        "--target",
+        "x86_64-pc-windows-msvc"
+      ],
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "desktop"
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "test",
+        "--release",
+        "--locked"
+      ],
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "desktop",
+      "productionOnly": true
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "build",
+        "--release",
+        "--locked"
+      ],
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 .github/workflows/desktop-candidate.yml (Portable command)",
+      "execution": "NOT RUN",
+      "component": "desktop"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
+      "to": "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe",
+      "verification": "UPDATED FROM PINNED WORKFLOW; NOT EXECUTED",
+      "source": "drmLLMstudio f7dbf828 apps/desktop/src-tauri/src/local_inference.rs:worker_binary; .github/workflows/desktop-candidate.yml",
+      "execution": "NOT RUN",
+      "component": "desktop"
+    }
+  ],
+  "outputs": [
+    {
+      "kind": "desktop",
+      "path": "apps/desktop/src-tauri/target/release/drmLLMstudio.exe",
+      "verification": "VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "worker",
+      "path": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
+      "verification": "VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "worker",
+      "path": "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe",
+      "verification": "VERIFIED",
+      "execution": "NOT RUN"
+    }
+  ],
+  "prerequisites": {
+    "rust": "1.100.1",
+    "vulkanSdk": "1.4.363.1",
+    "cmakeGenerator": "Ninja",
+    "nodeVersionFile": ".github/ci/node-version",
+    "sdkSha256": "c02932bd9a968b22d404536108adaacac908c081cd6b0113f5bfefc523dd0a6a"
+  }
+}

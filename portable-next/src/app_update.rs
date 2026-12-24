@@ -228,6 +228,41 @@ fn fetch_manifest(preview:bool)->Result<UpdateManifest,String>{
     let _=std::fs::remove_file(path);
     result
 }
+pub(crate) fn sync_studio_profile(folder:&Path,workspace:&Path)->Result<String,String>{
+ let root=app_root()?;
+ let _lock=try_acquire_update_lock(&root)?;
+ let manifest=fetch_manifest(true)?;
+ let expected=entry(&manifest,"profile-drmllmstudio.json");
+ let stage=folder.join(format!(".profile-{}-{}",std::process::id(),nonce()));
+ let result=(||{
+ download(&asset_url(true,"profile-drmllmstudio.json")?,&stage,expected.bytes)?;
+ if std::fs::metadata(&stage).map_err(|e|e.to_string())?.len()!=expected.bytes||!file_sha256(&stage)?.eq_ignore_ascii_case(&expected.sha256){return Err("Контрольная сумма профиля не совпала".into())}
+ let bytes=std::fs::read(&stage).map_err(|e|e.to_string())?;
+ let profile:crate::BuildProfile=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+ if profile.repository.as_deref()!=Some("dreamkinRU/drmLLMstudio"){return Err("Чужой профиль".into())}
+ let tag=profile.release_tag.as_deref().ok_or("В профиле отсутствует релизный тег")?;
+ version_tuple(tag.strip_prefix('v').ok_or("Некорректный тег")?)?;
+ let sha=profile.resolve_source_sha(workspace)?;
+ let actual=crate::git(workspace,&["rev-parse","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")])?;
+ if actual!=sha{return Err("Тег не соответствует SHA профиля".into())}
+ let dest=folder.join("drmllmstudio").join("profile.json");
+ if dest.exists(){
+ let previous=std::fs::read(&dest).map_err(|e|e.to_string())?;
+ if previous==bytes{return Ok(format!("Профиль {tag} актуален"))}
+ let old:crate::BuildProfile=serde_json::from_slice(&previous).map_err(|e|e.to_string())?;
+ if let Some(old_tag)=old.release_tag.as_deref(){if version_tuple(tag.trim_start_matches('v'))?<version_tuple(old_tag.trim_start_matches('v'))?{return Err("Отклонён устаревший профиль".into())}}
+ let archive=folder.join(format!("drmllmstudio-history-{}",crate::build_graph::digest(&previous)));
+ std::fs::create_dir_all(&archive).map_err(|e|e.to_string())?;
+ let saved=archive.join("profile.json");
+ if !saved.exists(){std::fs::write(&saved,&previous).map_err(|e|e.to_string())?;}
+ if std::fs::read(&saved).map_err(|e|e.to_string())?!=previous{return Err("Исторический профиль повреждён".into())}
+ }
+ std::fs::rename(&stage,&dest).map_err(|e|e.to_string())?;
+ Ok(format!("Профиль {tag} обновлён"))
+ })();
+ let _=std::fs::remove_file(stage);
+ result
+}
 fn entry<'a>(manifest:&'a UpdateManifest,asset:&str)->&'a UpdateFile{
     manifest.files.iter().find(|file|file.asset==asset).expect("validated update manifest")
 }
