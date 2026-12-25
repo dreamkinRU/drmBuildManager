@@ -43,6 +43,8 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Test modular import contracts
         run: python tests/packaging/test_modular_import.py
+      - name: Verify actual pinned Studio modular release
+        run: python tools/modular/acquire_release.py tools/modular/studio-preview-745.json modular-cache modular-verified
       - name: Select regression scope
         id: scope
         shell: pwsh
