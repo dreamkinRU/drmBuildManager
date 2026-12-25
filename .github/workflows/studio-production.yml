@@ -265,6 +265,25 @@ jobs:
       - name: Verify five sequential production acceptance gates
         shell: pwsh
         run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE -VerifyPortableRuntime
+      - name: Measure verified Smart Skip after Production Gate
+        if: inputs.repeat == true || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'product-acceptance'))
+        shell: pwsh
+        env:
+          DBM_CI_SMART_SKIP: 'true'
+        run: |
+          $previous=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          Copy-Item $env:DBM_CI_GUI_EVIDENCE portable-dist/production-gui.json
+          Copy-Item portable-dist/native-window.png portable-dist/production-window.png
+          Remove-Item $env:DBM_CI_GUI_EVIDENCE,portable-dist/native-window.png,portable-dist/native-window-evidence.json -Force
+          ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+          $log=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          if (!$log -or $log.FullName -eq $previous.FullName) { throw 'Smart Skip log missing' }
+          $lines=Get-Content $log.FullName
+          foreach ($component in @('frontend','worker','desktop')) {
+            if (!($lines -match "Performance: component $component cache decision [0-9]+ ms; hit=true")) { throw "Smart Skip miss: $component" }
+          }
+          $lines | Where-Object { $_ -match 'Performance:' } | Tee-Object -FilePath portable-dist/smart-skip-timings.txt
+          Copy-Item $log.FullName portable-dist/smart-skip.log
       - name: Bind generated Tauri permissions to the accepted target
         if: steps.studio-target.outputs.cache-hit != 'true'
         shell: pwsh

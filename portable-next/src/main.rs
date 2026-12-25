@@ -1688,7 +1688,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     }
     report("timing",format!("Performance: toolchain preparation {} ms",profile_started.elapsed().as_millis()),0);
     let verification_started=std::time::Instant::now();
-    let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some());
+    let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some()&&std::env::var("DBM_CI_SMART_SKIP").as_deref()!=Ok("true"));
     #[cfg(windows)]
     let (tools,standalone_rust)=if build.repository.is_some(){verify_toolchain(root,build,&portable_env,&report)?}else{(String::new(),false)};
     #[cfg(not(windows))]
@@ -1716,11 +1716,13 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         }
         if group_cached {
             report("step",format!("{}/{} · {}: проверенный кэш",i+1,total,step.component),i+1);
-            report("cached",format!("{}: SHA входов и результатов совпали",step.component),i+1);continue
+            report("cached",format!("{}: SHA входов и результатов совпали",step.component),i+1);
+            report("timing",format!("Шаг {}/{}: 0 мс (кэш)",i+1,total),i+1);continue
         }
         if step.production_only && !production {
             report("step",format!("{}/{} · Production only",i+1,total),i+1);
-            report("skipped","Fast: тестовый шаг не выполнялся".into(),i+1);continue
+            report("skipped","Fast: тестовый шаг не выполнялся".into(),i+1);
+            report("timing",format!("Шаг {}/{}: 0 мс (пропущен)",i+1,total),i+1);continue
         }
         report("step",format!("{}/{} · {} {} {}",i+1,total,step.operation,step.executable,step.args.join(" ")),i+1);
         let cwd=safe_relative(&root,&step.cwd)?;
