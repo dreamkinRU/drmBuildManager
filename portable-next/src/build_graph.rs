@@ -29,7 +29,7 @@ fn paths(name: &str) -> &'static [&'static str] {
 fn input_for(name: &str, path: &str) -> bool {
     if path == "README.md" || path.starts_with("docs/") { return false; }
     match name {
-        "worker" => !(path.starts_with("apps/desktop/src/") || path.starts_with("apps/desktop/public/") ||
+        "worker" | "runtime" | "shader" => !(path.starts_with("apps/desktop/src/") || path.starts_with("apps/desktop/public/") ||
             matches!(path, "apps/desktop/index.html" | "apps/desktop/package.json" | "apps/desktop/package-lock.json") ||
             path.starts_with("apps/desktop/vite.config.")),
         "frontend" => !path.starts_with("tools/llama-native/"),
@@ -122,7 +122,22 @@ impl Graph {
         let backup=safe_relative(&root,&format!("apps/desktop/src-tauri/target/dbm-backups/{unique}"))?;
         Ok(Some(Self{root,tree,env,records,file,backup,production,modular}))
     }
+    fn modular_budget(&self) -> Result<(),String> {
+        let mut bytes=0u64;
+        for p in paths("runtime").iter().chain(paths("shader")) {
+            let path=safe_relative(&self.root,p)?;
+            let m=std::fs::symlink_metadata(&path).map_err(|e|e.to_string())?;
+            if !m.is_file() || m.file_type().is_symlink() || m.len()==0 ||
+                !path.canonicalize().map_err(|e|e.to_string())?.starts_with(&self.root) {
+                return Err(format!("Invalid modular artifact: {p}"));
+            }
+            bytes=bytes.checked_add(m.len()).ok_or("Runtime size overflow")?;
+        }
+        if bytes>49_901_568 { return Err("Runtime exceeds legacy size budget".into()); }
+        Ok(())
+    }
     fn outputs(&self,name:&str) -> Result<BTreeMap<String,String>,String> {
+        if self.modular && matches!(name,"shader"|"desktop") { self.modular_budget()?; }
         let mut result=BTreeMap::new();
         for p in paths(name) {
             let path=safe_relative(&self.root,p)?;
@@ -172,6 +187,10 @@ mod tests {
         let old="100644 blob 111\tapps/desktop/src/App.tsx\n100644 blob 222\ttools/llama-native/src/lib.rs\n100644 blob 333\tcrates/drm-llm/src/lib.rs";
         let new=old.replace("blob 111","blob 999");
         assert_eq!(input_tree("worker",old),input_tree("worker",&new));
+        for name in ["runtime","shader"] {
+            assert_eq!(input_tree(name,old),input_tree(name,&new));
+            assert_ne!(input_tree(name,old),input_tree(name,&old.replace("blob 222","blob 999")));
+        }
         assert_ne!(input_tree("desktop",old),input_tree("desktop",&new));
         assert_ne!(input_tree("frontend",old),input_tree("frontend",&new));
         assert_ne!(input_tree("worker",old),input_tree("worker",&old.replace("blob 333","blob 444")));
