@@ -1778,7 +1778,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 }
                 let mut cmd=Command::new(&executable);
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
-                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else{Ok(arg)}).collect::<Result<_,String>>()?;
+                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
                 cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]
                 {
