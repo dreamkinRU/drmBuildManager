@@ -20,7 +20,7 @@ Rust/Tauri — единственный текущий движок. .NET CLI/NS
 
 ## Обновление приложения
 
-Stable `latest` (v0.1.17) и opt-in `preview` (v0.1.17) — отдельные каналы.
+Stable `latest` (v0.1.18) и opt-in `preview` (v0.1.18) — отдельные каналы.
 Пользовательская версия не может перейти на более старый Stable: выберите
 Настройки → Preview → Сохранить настройки → Обновить приложение. После первого
 подтверждения канал сохраняется. Если Stable отстаёт от установленной версии,
@@ -36,4 +36,4 @@ Stable `latest` (v0.1.17) и opt-in `preview` (v0.1.17) — отдельные �
 [ROADMAP.md](ROADMAP.md) — канонический план и текущие release gates.
 [Архитектура](docs/ARCHITECTURE.md) · [Блокеры](docs/RELEASE_BLOCKERS.md) ·
 [Рабочие пакеты](docs/WORK_PACKAGES.md) · [Инструкция Portable](portable-next/README.md).
-Stable и Preview v0.1.17 приняты владельцем на Windows 10; утечка памяти при эксплуатации не наблюдалась. [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185293), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51664185246), [Stable Publish](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51678277936) — PASS. [Регламент Stable Promotion](docs/STABLE_PROMOTION.md). [CI инфраструктуры](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51682366340) — PASS, Publish SKIPPED. Реальный сетевой rollback инфраструктуры не проверен.
+Stable и Preview v0.1.18 опубликованы; физическая приёмка владельцем подтверждена в [PR #43](https://github.com/dreamkinRU/drmBuildManager/pull/43#issuecomment-8066819748). Принятый HEAD `d635ced4`, squash merge `7b2011c6`. [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327817), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327875), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51782877258), [Stable Promotion](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51789469016) — PASS. SHA-256 4/4 совпадают между каналами; реальное сетевое обновление кнопкой 0.1.17 → 0.1.18, перезапуск и сохранение пользовательских данных подтверждены. Доставка без пересборки. Реальный сетевой rollback инфраструктуры не проверен. [Регламент Stable Promotion](docs/STABLE_PROMOTION.md).

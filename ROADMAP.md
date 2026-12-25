@@ -2,7 +2,9 @@
 
 ## Актуальное состояние — 25.12.2026
 
-Stable и Preview: **v0.1.17**, физическая приёмка владельцем завершена. Постоянная инфраструктура Stable Promotion интегрирована в main `6a7eb998`. [CI инфраструктуры](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51682366340): 2/2 PASS, Publish SKIPPED. Исторические снимки ниже не являются текущими статусами. Следующий продуктовый пакет определяется новым требованием или воспроизводимым дефектом; повторять закрытые gates не нужно. Сетевой rollback инфраструктуры остаётся непроверенным.
+Stable и Preview v0.1.18 опубликованы; физическая приёмка владельцем подтверждена в [PR #43](https://github.com/dreamkinRU/drmBuildManager/pull/43#issuecomment-8066819748). Принятый HEAD `d635ced4`, squash merge `7b2011c6`. [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327817), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327875), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51782877258), [Stable Promotion](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51789469016) — PASS. SHA-256 4/4 совпадают между каналами; реальное сетевое обновление кнопкой 0.1.17 → 0.1.18, перезапуск и сохранение пользовательских данных подтверждены. Доставка без пересборки. Реальный сетевой rollback инфраструктуры не проверен.
+
+Следующий продуктовый пакет определяется новым требованием или воспроизводимым дефектом. Исторические снимки ниже не являются текущими статусами.
 
 ## 25.12.2026 — Smart Skip, кандидат v0.1.18
 
