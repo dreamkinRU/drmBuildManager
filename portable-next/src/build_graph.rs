@@ -18,6 +18,8 @@ fn paths(name: &str) -> &'static [&'static str] {
         "frontend" => &["apps/desktop/dist", "apps/desktop/src-tauri/icons/icon.ico"],
         "worker" => &[".dbm-vk/release/drm-stdio-local-worker.exe", "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"],
         "desktop" => &["apps/desktop/src-tauri/target/release/drmLLMstudio.exe", "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe"],
+        "runtime" => &["runtime-candidate/drm-stdio-local-worker.exe", "runtime-candidate/ggml-base.dll", "runtime-candidate/ggml-cpu.dll", "runtime-candidate/ggml-vulkan.dll", "runtime-candidate/ggml.dll", "runtime-candidate/llama-common.dll", "runtime-candidate/llama.dll"],
+        "shader" => &["runtime-candidate/drm-shaders.pack"],
         _ => &[],
     }
 }
@@ -95,6 +97,7 @@ pub(crate) struct Graph {
     file: PathBuf,
     backup: PathBuf,
     production: bool,
+    modular: bool,
 }
 
 impl Graph {
@@ -108,19 +111,22 @@ impl Graph {
             if paths(&step.component).is_empty() { return Err("Unknown or missing graph component".into()); }
             if order.last()!=Some(&step.component) { order.push(step.component.clone()); }
         }
-        if order.iter().map(String::as_str).collect::<Vec<_>>() != vec!["frontend","worker","desktop"] { return Err("Invalid component dependency order".into()); }
+        let names=order.iter().map(String::as_str).collect::<Vec<_>>();
+        let modular=names==vec!["frontend","runtime","shader","desktop"];
+        if !modular && names!=vec!["frontend","worker","desktop"] { return Err("Invalid component dependency order".into()); }
         let root=root.canonicalize().map_err(|e|e.to_string())?;
         let tree=git(&root,&["ls-tree","-r","--full-tree","HEAD"])?;
-        let file=safe_relative(&root,"apps/desktop/src-tauri/target/dbm-graph-v1.json")?;
+        let file=safe_relative(&root,if modular {"apps/desktop/src-tauri/target/dbm-graph-modular-v1.json"} else {"apps/desktop/src-tauri/target/dbm-graph-v1.json"})?;
         let records=std::fs::read(&file).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
         let unique=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
         let backup=safe_relative(&root,&format!("apps/desktop/src-tauri/target/dbm-backups/{unique}"))?;
-        Ok(Some(Self{root,tree,env,records,file,backup,production}))
+        Ok(Some(Self{root,tree,env,records,file,backup,production,modular}))
     }
     fn outputs(&self,name:&str) -> Result<BTreeMap<String,String>,String> {
         let mut result=BTreeMap::new();
         for p in paths(name) {
             let path=safe_relative(&self.root,p)?;
+            if matches!(name,"runtime"|"shader") && !std::fs::metadata(&path).is_ok_and(|m|m.is_file() && m.len()>0) { return Err(format!("Missing or empty modular artifact: {p}")); }
             hash_path(&self.root,&path,&mut result)?;
         }
         // A directory containing only empty subdirs is not a frontend hit.
@@ -133,8 +139,10 @@ impl Graph {
     }
     pub(crate) fn start(&mut self, name:&str, steps:&[BuildStep]) -> Result<(String,bool),String> {
         let deps:Vec<String>=if name=="desktop" {
-            ["frontend","worker"].iter().map(|n|self.records.get(*n).ok_or("Missing component dependency".to_string())
+            (if self.modular { &["frontend","runtime","shader"][..] } else { &["frontend","worker"][..] }).iter().map(|n|self.records.get(*n).ok_or("Missing component dependency".to_string())
                 .and_then(|r|serde_json::to_vec(r).map(|v|digest(&v)).map_err(|e|e.to_string()))).collect::<Result<_,_>>()?
+        }else if name=="shader" && self.modular {
+            vec![digest(&serde_json::to_vec(self.records.get("runtime").ok_or("Missing runtime dependency")?).map_err(|e|e.to_string())?)]
         }else{Vec::new()};
         let key=key(name,&self.tree,steps,&self.env,&deps)?;
         let matched=self.records.get(name).is_some_and(|r|r.key==key && self.outputs(name).is_ok_and(|v|v==r.outputs));
@@ -199,6 +207,13 @@ mod tests {
         assert!(!temp.join("apps/desktop/dist/index.html").exists());
         assert!(graph.backup.join("apps/desktop/dist/index.html").exists());
         fs::remove_dir_all(&temp).unwrap();
+    }
+    #[test]
+    fn modular_inventory_is_disjoint_and_complete() {
+        assert_eq!(paths("runtime").len(),7);
+        assert_eq!(paths("shader"), &["runtime-candidate/drm-shaders.pack"]);
+        assert!(paths("runtime").iter().all(|p| !paths("shader").contains(p)));
+        assert_eq!(paths("worker").len(),2);
     }
     #[test]
     fn digest_known_vector() {
