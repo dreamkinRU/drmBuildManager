@@ -526,6 +526,17 @@ fn profile_folder()->Result<PathBuf,String>{
  let path=historical.join("profile.json");
  let bytes=include_bytes!("../../profiles/drmllmstudio-historical/profile.json");
  if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
+ let modular=folder.join("drmllmstudio-modular-745");
+ std::fs::create_dir_all(&modular).map_err(|e|e.to_string())?;
+ for (name,bytes) in [
+ ("profile.json",include_bytes!("../../profiles/drmllmstudio-modular-745/profile.json").as_slice()),
+ ("acquire_release.py",include_bytes!("../../tools/modular/acquire_release.py").as_slice()),
+ ("import_release.py",include_bytes!("../../tools/modular/import_release.py").as_slice()),
+ ("studio-preview-745.json",include_bytes!("../../tools/modular/studio-preview-745.json").as_slice())] {
+ let path=modular.join(name);
+ if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
+ if std::fs::read(&path).map_err(|e|e.to_string())? != bytes {return Err(format!("Модульный профиль повреждён: {name}"))}
+ }
  Ok(folder)
 }
 fn profile_file(id:&str)->Result<PathBuf,String>{
@@ -1767,6 +1778,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 }
                 let mut cmd=Command::new(&executable);
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
+                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else{Ok(arg)}).collect::<Result<_,String>>()?;
                 cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]
                 {

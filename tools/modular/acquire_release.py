@@ -33,6 +33,9 @@ def acquire(pin_path, cache, output):
             if not valid(candidate):
                 raise ValueError("Asset digest mismatch")
             candidate.replace(target)
+    if output.exists():
+        adapter.verify(output, pin["assets"]["SHA256SUMS.txt"]["sha256"], pin["assets"]["drmSkinStudio.zip.sha256"]["sha256"])
+        return
     adapter.stage(cache, output, pin["assets"]["SHA256SUMS.txt"]["sha256"], pin["assets"]["drmSkinStudio.zip.sha256"]["sha256"])
 
 if __name__ == "__main__":

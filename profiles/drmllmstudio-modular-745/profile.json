@@ -1,0 +1,73 @@
+{
+  "repository": "dreamkinRU/drmLLMstudio",
+  "sourceSha": "ebb1389c9bae9424e8907a6a2926a53ac4cc0766",
+  "steps": [
+    {
+      "operation": "process",
+      "cwd": ".",
+      "executable": "python",
+      "args": [
+        "-c",
+        "import sys; sys.path.insert(0,sys.argv[1]); from acquire_release import acquire; from pathlib import Path; acquire(Path(sys.argv[1])/'studio-preview-745.json',Path('runtime-candidate-cache'),Path('runtime-candidate'))",
+        "__DBM_MODULAR_TOOLS__"
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/drm-shaders.pack"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/drm-stdio-local-worker.exe"
+    },
+    {
+      "kind": "desktop",
+      "path": "runtime-candidate/drmLLMstudio.exe"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/drmSkinStudio.zip"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/drmSkinStudio.zip.sha256"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/ggml-base.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/ggml-cpu.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/ggml-vulkan.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/ggml.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/llama-common.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/llama.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/README.md"
+    },
+    {
+      "kind": "asset",
+      "path": "runtime-candidate/SHA256SUMS.txt"
+    }
+  ],
+  "prerequisites": {
+    "rust": "1.100.1"
+  }
+}
