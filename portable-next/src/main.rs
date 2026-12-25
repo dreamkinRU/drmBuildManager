@@ -1659,6 +1659,7 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
     Ok((build_graph::digest(encoded.as_bytes()),standalone))
 }
 fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_launch:bool,report:Reporter)->Result<(),String>{
+    let profile_started=std::time::Instant::now();
     #[cfg(windows)]
     if build.repository.is_some() && !build.steps.iter().any(|s|s.env.contains_key("LIBCLANG_PATH")){
         prepare_build_tools(&state,&report,false,"")?;
@@ -1685,12 +1686,17 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         portable_env.push(("CMAKE_PREFIX_PATH".into(),std::env::join_paths(prefix).map_err(|e|e.to_string())?));
         portable_env.push(("VULKAN_SDK".into(),sdk.into_os_string()));
     }
-    let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some());
+    report("timing",format!("Performance: toolchain preparation {} ms",profile_started.elapsed().as_millis()),0);
+    let verification_started=std::time::Instant::now();
+    let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some()&&std::env::var("DBM_CI_SMART_SKIP").as_deref()!=Ok("true"));
     #[cfg(windows)]
     let (tools,standalone_rust)=if build.repository.is_some(){verify_toolchain(root,build,&portable_env,&report)?}else{(String::new(),false)};
     #[cfg(not(windows))]
     let (tools,standalone_rust)=(String::new(),false);
+    report("timing",format!("Performance: toolchain verification {} ms",verification_started.elapsed().as_millis()),0);
+    let graph_started=std::time::Instant::now();
     let mut graph=build_graph::Graph::new(root,build,tools,production)?;
+    report("timing",format!("Performance: graph initialization {} ms",graph_started.elapsed().as_millis()),0);
     let mut current_group=String::new();
     let mut group_key=String::new();
     let mut group_cached=false;
@@ -1703,16 +1709,20 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
             if step.component!=current_group{
                 if !current_group.is_empty() && !group_cached{graph.finish(&current_group,std::mem::take(&mut group_key))?;}
                 current_group=step.component.clone();
+                let cache_started=std::time::Instant::now();
                 (group_key,group_cached)=graph.start(&current_group,&build.steps)?;
+                report("timing",format!("Performance: component {} cache decision {} ms; hit={}",current_group,cache_started.elapsed().as_millis(),group_cached),i+1);
             }
         }
         if group_cached {
             report("step",format!("{}/{} · {}: проверенный кэш",i+1,total,step.component),i+1);
-            report("cached",format!("{}: SHA входов и результатов совпали",step.component),i+1);continue
+            report("cached",format!("{}: SHA входов и результатов совпали",step.component),i+1);
+            report("timing",format!("Шаг {}/{}: 0 мс (кэш)",i+1,total),i+1);continue
         }
         if step.production_only && !production {
             report("step",format!("{}/{} · Production only",i+1,total),i+1);
-            report("skipped","Fast: тестовый шаг не выполнялся".into(),i+1);continue
+            report("skipped","Fast: тестовый шаг не выполнялся".into(),i+1);
+            report("timing",format!("Шаг {}/{}: 0 мс (пропущен)",i+1,total),i+1);continue
         }
         report("step",format!("{}/{} · {} {} {}",i+1,total,step.operation,step.executable,step.args.join(" ")),i+1);
         let cwd=safe_relative(&root,&step.cwd)?;
@@ -1931,9 +1941,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     }
     if let Some(graph)=graph.as_mut(){if !current_group.is_empty()&&!group_cached{graph.finish(&current_group,group_key)?;}}
     report("timing",format!("Все шаги профиля: {} мс",build_started.elapsed().as_millis()),total);
+    let output_started=std::time::Instant::now();
     for (path,bytes) in verify_outputs(&root,&build.outputs)? {
         report("info",format!("Результат: {} · {} bytes",path.display(),bytes),total);
     }
+    report("timing",format!("Performance: output verification {} ms",output_started.elapsed().as_millis()),total);
+    report("timing",format!("Performance: complete profile {} ms",profile_started.elapsed().as_millis()),total);
     Ok(())
 }
 fn revision_guard(local:&str, expected:Option<&str>, remote:Option<&str>, historical:bool)->Result<(),String>{

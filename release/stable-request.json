@@ -1,15 +1,15 @@
 {
-  "version": "0.1.17",
-  "sourceSha": "8e6ff48d8d40e3709f11034d03ced2406b50c1c3",
-  "mainSha": "95149f5be40030feaa1fdcc1038d1cccbad4c0c5",
+  "version": "0.1.18",
+  "sourceSha": "d635ced44b89dfe2c43d1680b7b7512cba7cc868",
+  "mainSha": "7b2011c63777983dd487b89f588dc3c7284bb31e",
   "stableId": 489324751,
-  "baselineVersion": "0.1.7",
-  "baselineManifestSha256": "adb0c65cf5b198ac8d5ac27845e07b4bd8000e29b3cf447428e0fed054c7bd46",
-  "exeSha256": "dc9a7fca07dda5c81d7f0141e107f70e34e67dd7311a1ca1005f1ada08329989",
+  "baselineVersion": "0.1.17",
+  "baselineManifestSha256": "b73ef155935a58581823b82e3a668dee0407a90f3b054d8f662374b84f857a1c",
+  "exeSha256": "5700645a8ac39cbc626a166e16fa23cb0a0e01ec1aa6e9089a6e86a0836f6f92",
   "runs": [
-    51664185293,
-    51664185246,
-    51667474005
+    51780327817,
+    51780327875,
+    51782877258
   ],
-  "publish": false
+  "publish": true
 }

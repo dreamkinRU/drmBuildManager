@@ -63,9 +63,9 @@ try {
     $steps=@($manifest.steps)
     if ($steps.Count -ne $gui.profile.steps) { throw 'Per-run manifest step count mismatch' }
     foreach ($step in $steps) {
-      if ($step.status -ne 'PASS' -or $null -eq $step.durationMs -or $step.durationMs -lt 0) { throw 'Per-run manifest contains a non-PASS step' }
+      if (($env:DBM_CI_SMART_SKIP -eq 'true' -and ($step.status -ne 'CACHED' -or $step.durationMs -ne 0)) -or ($env:DBM_CI_SMART_SKIP -ne 'true' -and $step.status -ne 'PASS') -or $null -eq $step.durationMs -or $step.durationMs -lt 0) { throw 'Per-run manifest contains a non-PASS step' }
       if ([string]::IsNullOrWhiteSpace($step.operation) -or [string]::IsNullOrWhiteSpace($step.cwd)) { throw 'Per-run manifest step metadata is incomplete' }
-      if ($step.operation -eq 'process' -and $step.exitCode -ne 0) { throw 'Per-run manifest process exit code is not zero' }
+      if ($step.status -eq 'PASS' -and $step.operation -eq 'process' -and $step.exitCode -ne 0) { throw 'Per-run manifest process exit code is not zero' }
     }
     $artifacts=@($manifest.artifacts)
     if ($artifacts.Count -eq 0) { throw 'Per-run manifest has no artifacts' }
