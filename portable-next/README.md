@@ -1,37 +1,27 @@
-# drmBuildManager Portable · v0.1.5 Preview
+# drmBuildManager Portable · v0.1.18
 
-Windows 10 x64, Rust/Tauri. Сохраните рядом с drmbuildmanager.exe каталог
-profiles/ с профилями обоих проектов. В настройках выбираются Fast / Production,
-Preview-канал (opt-in), тема, CMake jobs 1/2/4 и папка для быстрого открытия
-(не меняет фактический путь outputs).
+Windows 10 x64, Rust/Tauri. Актуальные каналы: [Stable](https://github.com/dreamkinRU/drmBuildManager/releases/latest) и [Preview](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview). Сохраните рядом с drmbuildmanager.exe каталог profiles/ с профилями обоих проектов.
 
-- «Обновить версию» переключает Git checkout на профиль; dirty checkout
-  остаётся на месте, для pinned-сборки создаётся отдельный worktree.
-- «Собрать и запустить» сначала проверяет SHA, профиль, инструменты и результаты.
-- Fast может переиспользовать проверенные component receipts; Production
-  выполняет команды и тесты. Cargo/CMake cache не очищается.
-- «Запустить» требует успешного манифеста и повторной проверки хешей outputs.
-- «Обновить приложение» получает manifest выбранного канала, скачивает только
-  несовпадающие EXE/профили, подтверждает fingerprint, проверяет SHA-256.
-  При отсутствии acknowledgement GUI helper восстанавливает резервные файлы.
-  Настройки, проекты и журналы не входят в payload. Независимая подпись ещё
-  не реализована, проверка чистой Windows 10 остаётся открытой.
+## Работа
 
-Инструменты: профиль закрепляет Rust и для Studio Node/Vulkan; Rust, Node,
-libclang, CMake и Ninja могут готовиться рядом с приложением. Git, MSVC,
-Windows SDK, Python, Vulkan SDK и WebView2 должны быть доступны; ошибки
-preflight содержат сведения о недостающей зависимости. Нет загрузки моделей.
-Сборка Studio Portable не запускает NSIS.
+Выберите текущий проект и профиль в шапке. «Обновить исходники» обновляет сведения Git и профили. Для закреплённой ревизии используется отдельный worktree при необходимости; dirty checkout сохраняется.
 
-Выпуск v0.1.5 Preview после Fast/Production: https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview
+«Собрать и запустить» проверяет ревизию, профиль, инструменты и результаты. Fast переиспользует проверенные component receipts (Smart Skip); Production выполняет команды и тесты. Cargo/CMake cache не очищается. «Запустить» требует успешного манифеста и повторной проверки хешей outputs.
 
-Изменения v0.1.5: наблюдаемая подготовка Rust/Node/CMake/Ninja/LLVM, сообщения
-каждые 5 секунд с текущим этапом, ограниченные загрузки и корректная остановка
-Job Object. Старые native caches не очищаются. Физический FAIL v0.1.4 описан
-в docs/TOOLCHAIN_RECOVERY.md; приёмка v0.1.5 не объявляется до Windows тестов.
-Файлы обновления: EXE, два профиля и update.json. Старый Stable v0.1.2
-не тронут. v0.1.4: Настройки → Preview → Сохранить настройки → Обновить
-приложение. Предыдущий сетевой переход v0.1.3→v0.1.4 PASS в Windows CI
-#50813478491; переход v0.1.4→v0.1.5 требует отдельного теста.
-Физическая проверка на Windows 10 остаётся открытой; инструкция —
-docs/WINDOWS10_ACCEPTANCE.md. Нет необходимости загружать ZIP для обновления.
+## Обновление приложения
+
+Выберите канал в настройках и используйте кнопку обновления приложения. Манифест определяет изменившиеся файлы; SHA-256 проверяется перед применением. Journaled recovery, резервные файлы и блокировка нескольких экземпляров защищают транзакцию. Настройки, проекты и журналы не входят в payload. Файлы канала: EXE, два профиля и update.json. ZIP для обновления не требуется.
+
+Независимая подпись не реализована (DESCOPE для личного использования); возможны предупреждения SmartScreen. Реальный сетевой rollback инфраструктуры Stable Promotion не проверен.
+
+## Инструменты
+
+Профиль закрепляет Rust и для Studio Node/Vulkan; Rust, Node, libclang, CMake и Ninja могут готовиться рядом с приложением. Git, MSVC, Windows SDK, Python, Vulkan SDK и WebView2 должны быть доступны; диагностика сообщает о недостающих зависимостях. Нет загрузки моделей. Сборка Studio Portable не запускает NSIS.
+
+## Приёмка
+
+Принятый HEAD `d635ced4`, squash merge `7b2011c6`, [PR #43](https://github.com/dreamkinRU/drmBuildManager/pull/43). [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327817), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327875), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51782877258), [Stable Promotion](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51789469016) — PASS.
+
+Физическая Windows 10 принята владельцем. Сетевой переход 0.1.17 → 0.1.18 подтверждён, SHA-256 4/4 между каналами, доставка без пересборки. Подробности: [ROADMAP](../ROADMAP.md), [Release gates](../docs/RELEASE_BLOCKERS.md), [Performance](../docs/PERFORMANCE.md).
+
+Историческая инструкция v0.1.5 сохранена в [Git](https://github.com/dreamkinRU/drmBuildManager/blob/1793345d69acd6451acc95f295581d1ef0b1c283/portable-next/README.md).
