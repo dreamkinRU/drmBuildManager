@@ -1413,6 +1413,9 @@ fn discover_vulkan_sdk()->Option<PathBuf>{
     let mut candidates=Vec::new();
     if let Some(p)=std::env::var_os("VULKAN_SDK"){candidates.push(PathBuf::from(p));}
     if let Ok(p)=config_file("dependencies"){candidates.push(p.join("vulkan"));candidates.push(p.join("vulkan").join("1.4.363.1"));}
+    // Prefer explicit and portable SDKs without probing unrelated drives.
+    if let Some(sdk)=candidates.into_iter().find(|p|valid_vulkan_sdk(p)){return Some(sdk)}
+    let mut candidates=Vec::new();
     for drive in 'C'..='Z'{
         let root=PathBuf::from(format!("{drive}:\\VulkanSDK"));
         if let Ok(entries)=std::fs::read_dir(root){
