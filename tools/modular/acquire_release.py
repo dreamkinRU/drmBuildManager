@@ -33,8 +33,15 @@ def acquire(pin_path, cache, output):
             if not valid(candidate):
                 raise ValueError("Asset digest mismatch")
             candidate.replace(target)
+    # A cached installation is accepted only when every file still matches
+    # the externally pinned release. Never silently accept a modified DLL.
     if output.exists():
+        if output.is_symlink() or not output.is_dir():
+            raise ValueError("Invalid modular output directory")
         adapter.verify(output, pin["assets"]["SHA256SUMS.txt"]["sha256"], pin["assets"]["drmSkinStudio.zip.sha256"]["sha256"])
+        for name, entry in pin["assets"].items():
+            if not valid(output / name):
+                raise ValueError(f"Existing modular output differs from pinned release: {name}")
         return
     adapter.stage(cache, output, pin["assets"]["SHA256SUMS.txt"]["sha256"], pin["assets"]["drmSkinStudio.zip.sha256"]["sha256"])
 
