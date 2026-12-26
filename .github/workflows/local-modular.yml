@@ -206,54 +206,7 @@ jobs:
           $stableJson=gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/latest"
           if ($LASTEXITCODE) { throw 'Unable to verify published Stable baseline' }
           $stable=$stableJson | ConvertFrom-Json
-          $stableMatch=[regex]::Match([string]$stable.name, '^drmBuildManager Stable v(\d+\.\d+\.\d+)
-          if ([version]$version -le [version]$stableVersion) { throw "Candidate $version does not advance Stable $stableVersion" }
-          $binaryHash=(Get-FileHash -LiteralPath builder-output/drmbuildmanager.exe -Algorithm SHA256).Hash
-          if ($binaryHash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Fast Builder EXE checksum mismatch' }
-          ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha $head -BuilderTree $tree
-          if ($LASTEXITCODE) { throw 'Portable staging failed' }
-          ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
-          if ($LASTEXITCODE) { throw 'Portable integrity verification failed' }
-          ./tests/packaging/stage-update.ps1 -Destination portable-dist -BuilderOutput builder-output -ProfilesRoot profiles -Output update-channel -SourceSha $head -Version $version
-          if ($LASTEXITCODE) { throw 'Preview staging failed' }
-          ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
-          if ($LASTEXITCODE) { throw 'Preview manifest integrity verification failed' }
-          $update=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
-          if ($update.sourceSha -ne $head -or $update.version -ne $version) { throw 'Candidate metadata disagrees with PR HEAD' }
-          $receipt=[ordered]@{
-            schemaVersion=1
-            state='STAGED_NOT_PUBLISHED'
-            version=$version
-            sourceSha=$head
-            builderTree=$tree
-            builderExeSha256=$binaryHash.ToLowerInvariant()
-            fastProducerRun=[long]$producer
-            nativeAcceptanceRun=[long]$env:GITHUB_RUN_ID
-            nativeAcceptance='PASS_OR_ATTESTED_PREVIOUS_PASS'
-            productionAcceptance='NOT RUN'
-            physicalWindows10Acceptance='NOT RUN'
-            releasePublication='NOT RUN'
-            stableBaselineVersion=$stableVersion
-            studioCompilationDuringCandidateStaging='NOT RUN'
-          }
-          $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath update-channel/candidate-evidence.json -Encoding UTF8
-          "Candidate v$version staged. Fast producer $producer; Native gate in this workflow PASS; ZIP and update SHA-256 verified. No Studio compilation/publication; Production and physical acceptance NOT RUN." >> $env:GITHUB_STEP_SUMMARY
-      - name: Upload Preview candidate (not published)
-        uses: actions/upload-artifact@v6
-        with:
-          name: builder-preview-update-${{ github.event.pull_request.head.sha }}
-          path: update-channel/
-          if-no-files-found: error
-      - name: Upload Portable candidate (not published)
-        uses: actions/upload-artifact@v6
-        with:
-          name: builder-portable-candidate-${{ github.event.pull_request.head.sha }}
-          path: |
-            portable-dist/drmBuildManager-Portable-win-x64.zip
-            portable-dist/release-manifest.json
-            portable-dist/evidence.json
-          if-no-files-found: error
-)
+          $stableMatch=[regex]::Match([string]$stable.name, '^drmBuildManager Stable v(\d+\.\d+\.\d+)$')
           if ($stable.draft -or $stable.prerelease -or !$stableMatch.Success) {
             throw 'Stable baseline is ambiguous; candidate is not staged'
           }
@@ -285,7 +238,7 @@ jobs:
             physicalWindows10Acceptance='NOT RUN'
             releasePublication='NOT RUN'
             stableBaselineVersion=$stableVersion
-            studioSourceCompilation='NOT RUN'
+            studioCompilationDuringCandidateStaging='NOT RUN'
           }
           $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath update-channel/candidate-evidence.json -Encoding UTF8
           "Candidate v$version staged. Fast producer $producer; Native gate in this workflow PASS; ZIP and update SHA-256 verified. No Studio compilation/publication; Production and physical acceptance NOT RUN." >> $env:GITHUB_STEP_SUMMARY
