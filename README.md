@@ -20,7 +20,7 @@ Rust/Tauri — единственный текущий движок. .NET CLI/NS
 
 ## Обновление приложения
 
-Stable `latest` (v0.1.18) и opt-in `preview` (v0.1.18) — отдельные каналы.
+Stable `latest` (v0.1.20) и opt-in `preview` (v0.1.20) — отдельные каналы.
 Пользовательская версия не может перейти на более старый Stable: выберите
 Настройки → Preview → Сохранить настройки → Обновить приложение. После первого
 подтверждения канал сохраняется. Если Stable отстаёт от установленной версии,
@@ -36,4 +36,6 @@ Stable `latest` (v0.1.18) и opt-in `preview` (v0.1.18) — отдельные �
 [ROADMAP.md](ROADMAP.md) — канонический план и текущие release gates.
 [Архитектура](docs/ARCHITECTURE.md) · [Блокеры](docs/RELEASE_BLOCKERS.md) ·
 [Рабочие пакеты](docs/WORK_PACKAGES.md) · [Инструкция Portable](portable-next/README.md).
-Stable и Preview v0.1.18 опубликованы; физическая приёмка владельцем подтверждена в [PR #43](https://github.com/dreamkinRU/drmBuildManager/pull/43#issuecomment-8066819748). Принятый HEAD `d635ced4`, squash merge `7b2011c6`. [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327817), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327875), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51782877258), [Stable Promotion](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51789469016) — PASS. SHA-256 4/4 совпадают между каналами; реальное сетевое обновление кнопкой 0.1.17 → 0.1.18, перезапуск и сохранение пользовательских данных подтверждены. Доставка без пересборки. Реальный сетевой rollback инфраструктуры не проверен. [Регламент Stable Promotion](docs/STABLE_PROMOTION.md).
+Stable и Preview v0.1.20 опубликованы; приёмка владельцем подтверждена в [PR #44](https://github.com/dreamkinRU/drmBuildManager/pull/44#issuecomment-8092583352). [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51943848832), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51943848865), [Stable Promotion](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51946686157) — PASS. SHA-256 всех четырёх файлов совпали между каналами; реальное сетевое обновление 0.1.18 → 0.1.20 с сохранением пользовательских данных подтверждено. Поставка без повторной компиляции. [Регламент Stable Promotion](docs/STABLE_PROMOTION.md).
+
+Новый кандидат v0.1.21 подготавливается в [Draft PR #46](https://github.com/dreamkinRU/drmBuildManager/pull/46). Граф компилирует Frontend/Desktop локально, а Runtime/Shader использует только из закреплённого проверенного комплекта. CI формирует SHA-256-проверенные ZIP и direct-update payload **без публикации**. Production и физическая приёмка кандидата — отдельные разрешительные этапы; Studio не изменяется.

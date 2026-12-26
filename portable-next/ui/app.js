@@ -199,7 +199,7 @@ $('launchOnly').onclick=async()=>{if(!active||busy||building)return;lock(true);t
 
 /* CI-only desktop automation: use the actual UI handlers and rendered event log.
  * Activated by Rust only when CI=true and a local Git fixture is supplied. */
-window.__DBM_CI_AUTORUN=async({workspace})=>{
+window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
  const versionCase=window.__DBM_CI_VERSION_CASE===true;
  const proof={pass:false,scenario:versionCase?'native-version-manager-git-update-build':'native-webview-git-profile-build-launch-events',workspace};
  const until=async(predicate,label,timeout=90000)=>{
@@ -261,6 +261,7 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
     navigate('overview');
   }
   await until(()=>!busy&&active?.workspace&&selectedProfile,'Git connection and pinned profile');
+  if(requestedProfile){const select=$('buildProfileSelect');select.value=requestedProfile;select.dispatchEvent(new Event('change'));if(selectedProfile!==requestedProfile)throw Error('Requested profile was not selected');}
   const bar=document.querySelector('.topbar').getBoundingClientRect(),brand=document.querySelector('.topbar .brand').getBoundingClientRect();
   proof.headerGeometry={barHeight:bar.height,brandOffset:brand.left-bar.left,selectors:['headerProject','buildProfileSelect'].map(id=>{const b=$(id).getBoundingClientRect();return {id,height:b.height,inside:b.top>=bar.top&&b.bottom<=bar.bottom&&b.left>=bar.left&&b.right<=bar.right};})};
   if(proof.headerGeometry.brandOffset>12||proof.headerGeometry.selectors.some(x=>!x.inside||x.height>24||x.height<=0))throw new Error('Compact header geometry failed');
@@ -269,7 +270,7 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   proof.project={name:name(active.workspace),workspace:active.workspace,branch:active.branch,sha:active.sha,origin:active.origin,dirty:active.dirty};
   proof.profile={id:selectedProfile,sha:choice.sourceSha,steps:choice.steps,compatible:choice.compatible};
   proof.projectCount=$('projectCount').textContent;
-  const modularCase=choice.id==='drmllmstudio-modular-745';
+  const modularCase=['drmllmstudio-modular-745','drmllmstudio-modular-local'].includes(choice.id);
   const previousConfirm=window.confirm;
   try{
    if(modularCase)window.confirm=message=>String(message).startsWith('Профиль закреплён на '+choice.sourceSha.slice(0,12)+';')&&String(message).endsWith('Собрать именно эту историческую ревизию?');
@@ -291,11 +292,11 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   proof.eventStepCount=(eventLog.match(modularCase?/ · process python\b/g:/ · process (rustc|cargo|npm)/g)||[]).length;
   proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&proof.liveLog&&proof.buildScreen&&proof.elapsedVisible&&proof.elapsedMs>=0&&proof.stepTimings.length===choice.steps+1&&
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
-   eventLog.includes('Результат:')&&(proof.eventStepCount>=1||choice.id==='drmllmstudio')&&
+   eventLog.includes('Результат:')&&(proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local'].includes(choice.id))&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&proof.appUpdateLabel==='Обновить приложение'&&
    proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2));
   if(!proof.pass){
-   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents:proof.eventStepCount>=1||choice.id==='drmllmstudio',overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2)};
+   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents:proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local'].includes(choice.id),overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2)};
    proof.failedChecks=Object.keys(checks).filter(key=>!checks[key]);
    proof.error='GUI evidence assertions failed: '+proof.failedChecks.join(', ');
   }

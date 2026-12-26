@@ -1,0 +1,133 @@
+{
+  "repository": "dreamkinRU/drmLLMstudio",
+  "sourceSha": "ebb1389c9bae9424e8907a6a2926a53ac4cc0766",
+  "target": "x86_64-pc-windows-msvc",
+  "steps": [
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "npm",
+      "args": [
+        "ci",
+        "--prefer-offline"
+      ],
+      "component": "frontend"
+    },
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "npm",
+      "args": [
+        "run",
+        "build"
+      ],
+      "component": "frontend"
+    },
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "python",
+      "args": [
+        "scripts/make_icon.py"
+      ],
+      "component": "frontend"
+    },
+    {
+      "cwd": ".",
+      "operation": "process",
+      "executable": "python",
+      "args": [
+        "-c",
+        "import sys; sys.path.insert(0,sys.argv[1]); from materialize import materialize; from pathlib import Path; materialize(Path(sys.argv[1])/'studio-preview-745.json',Path('target/dbm-modular-local/cache'),Path('target/dbm-modular-local/candidate'),sys.argv[2])",
+        "__DBM_LOCAL_MODULAR_TOOLS__",
+        "runtime"
+      ],
+      "component": "runtime"
+    },
+    {
+      "cwd": ".",
+      "operation": "process",
+      "executable": "python",
+      "args": [
+        "-c",
+        "import sys; sys.path.insert(0,sys.argv[1]); from materialize import materialize; from pathlib import Path; materialize(Path(sys.argv[1])/'studio-preview-745.json',Path('target/dbm-modular-local/cache'),Path('target/dbm-modular-local/candidate'),sys.argv[2])",
+        "__DBM_LOCAL_MODULAR_TOOLS__",
+        "shader"
+      ],
+      "component": "shader"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "target/dbm-modular-local/candidate/drm-stdio-local-worker.exe",
+      "to": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
+      "component": "desktop"
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "build",
+        "--release",
+        "--locked",
+        "--target-dir",
+        "target/dbm-modular-local-cargo"
+      ],
+      "env": {
+        "DRM_BUILD_RELEASE_TAG": "local"
+      },
+      "component": "desktop"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "apps/desktop/src-tauri/target/dbm-modular-local-cargo/release/drmLLMstudio.exe",
+      "to": "target/dbm-modular-local/candidate/drmLLMstudio.exe",
+      "component": "desktop"
+    }
+  ],
+  "outputs": [
+    {
+      "kind": "desktop",
+      "path": "target/dbm-modular-local/candidate/drmLLMstudio.exe"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-local/candidate/drm-stdio-local-worker.exe"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-local/candidate/ggml-base.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-local/candidate/ggml-cpu.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-local/candidate/ggml-vulkan.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-local/candidate/ggml.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-local/candidate/llama-common.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-local/candidate/llama.dll"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-local/candidate/drm-shaders.pack"
+    }
+  ],
+  "prerequisites": {
+    "rust": "1.100.1",
+    "nodeVersionFile": ".github/ci/node-version"
+  }
+}

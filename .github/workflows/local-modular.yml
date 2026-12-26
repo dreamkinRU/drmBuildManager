@@ -1,0 +1,259 @@
+name: Local modular graph acceptance
+on:
+  pull_request:
+    paths:
+      - 'profiles/drmllmstudio-modular-local/**'
+      - 'tools/modular/materialize.py'
+      - 'portable-next/src/build_graph.rs'
+      - '.github/workflows/local-modular.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Validate impact classification and evidence reuse guards
+        shell: pwsh
+        run: |
+          python tests/packaging/test_ci_native_impact.py
+          if ($LASTEXITCODE -ne 0) { throw 'CI classifier tests failed' }
+          node --test tests/packaging/test_ci_reuse_pr.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'CI artifact-reuse tests failed' }
+      - name: Reuse previous acceptance only for verified unchanged product inputs
+        id: reuse
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const findEvidence = require(process.env.GITHUB_WORKSPACE + '/tests/packaging/ci_reuse_pr.cjs')
+            let result
+            try {
+              result = await findEvidence({github, context, exec, workflow: '.github/workflows/local-modular.yml', artifactKind: 'native'})
+            } catch (error) {
+              core.warning('CI reuse lookup unavailable; fail closed and run full checks: ' + String(error))
+              result = {reuse:false, reason:'Lookup failed'}
+            }
+            core.setOutput('reuse', String(result.reuse))
+            core.info('Scoped acceptance: ' + JSON.stringify(result))
+            if (result.reuse) {
+              core.notice('Verified prior acceptance from run ' + result.runId + '; native/product inputs unchanged')
+              await core.summary.addRaw('Reusing successful ' + result.artifact + ' from run ' + result.runId +
+                ' at ' + result.baseline + '; current HEAD is metadata/CI-only. No Studio recompile.').write()
+            }
+      - name: Find successful Fast artifact for this revision
+        if: steps.reuse.outputs.reuse != 'true'
+        id: producer
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const repo = context.repo
+            const head = context.payload.pull_request?.head.sha || context.sha
+            const {stdout} = await exec.getExecOutput('git', ['rev-parse', 'HEAD:portable-next'])
+            const tree = stdout.trim()
+            if (!/^[a-f0-9]{40}$/.test(tree)) throw Error('Invalid Builder tree')
+            const name = 'builder-release-exe-' + tree
+            for (let attempt = 0; attempt < 61; attempt++) {
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({
+                ...repo, head_sha: head, per_page: 100
+              })
+              const runs = data.workflow_runs.filter(r =>
+                r.path.split('@')[0] === '.github/workflows/portable-next.yml' &&
+                r.head_sha === head && r.head_repository?.full_name === process.env.GITHUB_REPOSITORY &&
+                ['pull_request','push','workflow_dispatch'].includes(r.event))
+              for (const run of runs.filter(r => r.conclusion === 'success')) {
+                const {data} = await github.rest.actions.listWorkflowRunArtifacts({...repo, run_id: run.id, name})
+                if (!data.artifacts.some(a => a.name === name && !a.expired)) continue
+                core.setOutput('run', String(run.id))
+                core.setOutput('name', name)
+                core.info('Reusing ' + name + ' from ' + run.html_url)
+                return
+              }
+              if ((runs.length && !runs.some(r => r.status !== 'completed')) || attempt === 60) break
+              await new Promise(resolve => setTimeout(resolve, 20000))
+            }
+            throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
+      - uses: actions/download-artifact@v7
+        if: steps.reuse.outputs.reuse != 'true'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.producer.outputs.run }}
+          name: ${{ steps.producer.outputs.name }}
+          path: builder-output
+      - name: Verify Fast checksum before execution
+        if: steps.reuse.outputs.reuse != 'true'
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
+          if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
+          "Reused Builder from Fast ${{ steps.producer.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Pinned Studio checkout and toolchain
+        if: steps.reuse.outputs.reuse != 'true'
+        shell: pwsh
+        run: |
+          $pin=Get-Content tools/modular/studio-preview-745.json -Raw | ConvertFrom-Json
+          $workspace=Join-Path $env:RUNNER_TEMP 'studio-modular-local'
+          git clone --filter=blob:none --no-checkout "https://github.com/$($pin.repository).git" $workspace
+          if ($LASTEXITCODE) { throw 'Clone failed' }
+          git -C $workspace checkout --detach $pin.sourceSha
+          if ($LASTEXITCODE) { throw 'Pinned checkout failed' }
+          "DBM_CI_GUI_WORKSPACE=$workspace" >> $env:GITHUB_ENV
+          "DBM_CI_GUI_PROFILE=drmllmstudio-modular-local" >> $env:GITHUB_ENV
+          "STUDIO_NODE=$((Get-Content (Join-Path $workspace '.github/ci/node-version') -Raw).Trim())" >> $env:GITHUB_ENV
+      - uses: actions/setup-node@v5
+        if: steps.reuse.outputs.reuse != 'true'
+        with:
+          node-version: ${{ env.STUDIO_NODE }}
+      - name: Bootstrap MSVC x64
+        if: steps.reuse.outputs.reuse != 'true'
+        shell: pwsh
+        run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
+      - name: Launch locally compiled Desktop and frozen components through Builder GUI
+        if: steps.reuse.outputs.reuse != 'true'
+        shell: pwsh
+        run: |
+          $root=(Resolve-Path builder-output).Path
+          $env:DBM_CI_GUI_EVIDENCE=Join-Path $root 'cold-gui.json'
+          ./tests/native/capture-window.ps1 -Exe (Join-Path $root 'drmbuildmanager.exe') -Evidence $root
+          $proof=Get-Content $env:DBM_CI_GUI_EVIDENCE -Raw | ConvertFrom-Json
+          if ($proof.profile.id -ne 'drmllmstudio-modular-local') { throw 'Wrong profile' }
+          Copy-Item (Join-Path $root 'local-modular-launch.json') (Join-Path $root 'cold-launch.json')
+          Copy-Item (Join-Path $root 'native-window.png') (Join-Path $root 'cold-window.png')
+          Remove-Item (Join-Path $root 'native-window.png'),(Join-Path $root 'native-window-evidence.json') -Force
+          $env:DBM_CI_GUI_EVIDENCE=Join-Path $root 'warm-gui.json'
+          $env:DBM_CI_SMART_SKIP='true'
+          ./tests/native/capture-window.ps1 -Exe (Join-Path $root 'drmbuildmanager.exe') -Evidence $root
+          $cold=Get-Content (Join-Path $root 'cold-launch.json') -Raw | ConvertFrom-Json
+          $warm=Get-Content (Join-Path $root 'local-modular-launch.json') -Raw | ConvertFrom-Json
+          if ($cold.sha256 -ne $warm.sha256) { throw 'Warm executable SHA mismatch' }
+          if (git -C $env:DBM_CI_GUI_WORKSPACE status --porcelain --untracked-files=no) { throw 'Tracked Studio sources changed' }
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.reuse.outputs.reuse != 'true'
+        with:
+          name: local-modular-native-evidence
+          path: |
+            builder-output/*.json
+            builder-output/*.png
+            builder-output/logs/
+          if-no-files-found: warn
+
+  candidate:
+    name: Stage SHA-verified Portable and Preview candidate (no publication)
+    needs: native
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Locate successful Fast binary on exact PR HEAD
+        id: producer
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const head = context.payload.pull_request.head.sha
+            const source = await exec.getExecOutput('git', ['rev-parse', 'HEAD'])
+            if (source.stdout.trim() !== head) throw Error('Checkout is not exact PR HEAD')
+            const {stdout} = await exec.getExecOutput('git', ['rev-parse', 'HEAD:portable-next'])
+            const tree = stdout.trim()
+            if (!/^[a-f0-9]{40}$/.test(tree)) throw Error('Invalid Builder source tree')
+            const name = 'builder-release-exe-' + tree
+            for (let attempt = 0; attempt < 18; attempt++) {
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({
+                ...context.repo, head_sha: head, per_page: 100,
+              })
+              const runs = data.workflow_runs.filter(r =>
+                r.path.split('@')[0] === '.github/workflows/portable-next.yml' &&
+                r.head_sha === head && r.head_repository?.full_name === process.env.GITHUB_REPOSITORY &&
+                r.event === 'pull_request' && (r.pull_requests || []).some(p => p.number === context.issue.number))
+              for (const run of runs.filter(r => r.conclusion === 'success')) {
+                const {data:assets} = await github.rest.actions.listWorkflowRunArtifacts({
+                  ...context.repo, run_id: run.id, name,
+                })
+                if (!assets.artifacts.some(a => a.name === name && !a.expired && a.size_in_bytes > 0)) continue
+                core.setOutput('run', String(run.id))
+                core.setOutput('name', name)
+                core.setOutput('tree', tree)
+                core.notice('Staging verified Builder binary from ' + run.html_url)
+                return
+              }
+              if (runs.length && !runs.some(r => r.status !== 'completed')) break
+              await new Promise(resolve => setTimeout(resolve, 10000))
+            }
+            throw Error('No matching successful Fast artifact on exact PR HEAD; candidate not staged')
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.producer.outputs.run }}
+          name: ${{ steps.producer.outputs.name }}
+          path: builder-output
+      - name: Stage and verify candidate against published Stable baseline
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $head='${{ github.event.pull_request.head.sha }}'
+          $tree='${{ steps.producer.outputs.tree }}'
+          $producer='${{ steps.producer.outputs.run }}'
+          if ((git rev-parse HEAD).Trim() -ne $head) { throw 'Checkout HEAD changed during staging' }
+          if ((git rev-parse HEAD:portable-next).Trim() -ne $tree) { throw 'Builder tree changed' }
+          $version=(Get-Content portable-next/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $stableJson=gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/latest"
+          if ($LASTEXITCODE) { throw 'Unable to verify published Stable baseline' }
+          $stable=$stableJson | ConvertFrom-Json
+          $stableMatch=[regex]::Match([string]$stable.name, '^drmBuildManager Stable v(\d+\.\d+\.\d+)$')
+          if ($stable.draft -or $stable.prerelease -or !$stableMatch.Success) {
+            throw 'Stable baseline is ambiguous; candidate is not staged'
+          }
+          $stableVersion=$stableMatch.Groups[1].Value
+          if ([version]$version -le [version]$stableVersion) { throw "Candidate $version does not advance Stable $stableVersion" }
+          $binaryHash=(Get-FileHash -LiteralPath builder-output/drmbuildmanager.exe -Algorithm SHA256).Hash
+          if ($binaryHash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Fast Builder EXE checksum mismatch' }
+          ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha $head -BuilderTree $tree
+          if ($LASTEXITCODE) { throw 'Portable staging failed' }
+          ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
+          if ($LASTEXITCODE) { throw 'Portable integrity verification failed' }
+          ./tests/packaging/stage-update.ps1 -Destination portable-dist -BuilderOutput builder-output -ProfilesRoot profiles -Output update-channel -SourceSha $head -Version $version
+          if ($LASTEXITCODE) { throw 'Preview staging failed' }
+          ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
+          if ($LASTEXITCODE) { throw 'Preview manifest integrity verification failed' }
+          $update=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
+          if ($update.sourceSha -ne $head -or $update.version -ne $version) { throw 'Candidate metadata disagrees with PR HEAD' }
+          $receipt=[ordered]@{
+            schemaVersion=1
+            state='STAGED_NOT_PUBLISHED'
+            version=$version
+            sourceSha=$head
+            builderTree=$tree
+            builderExeSha256=$binaryHash.ToLowerInvariant()
+            fastProducerRun=[long]$producer
+            nativeAcceptanceRun=[long]$env:GITHUB_RUN_ID
+            nativeAcceptance='PASS_OR_ATTESTED_PREVIOUS_PASS'
+            productionAcceptance='NOT RUN'
+            physicalWindows10Acceptance='NOT RUN'
+            releasePublication='NOT RUN'
+            stableBaselineVersion=$stableVersion
+            studioCompilationDuringCandidateStaging='NOT RUN'
+          }
+          $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath update-channel/candidate-evidence.json -Encoding UTF8
+          "Candidate v$version staged. Fast producer $producer; Native gate in this workflow PASS; ZIP and update SHA-256 verified. No Studio compilation/publication; Production and physical acceptance NOT RUN." >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload Preview candidate (not published)
+        uses: actions/upload-artifact@v6
+        with:
+          name: builder-preview-update-${{ github.event.pull_request.head.sha }}
+          path: update-channel/
+          if-no-files-found: error
+      - name: Upload Portable candidate (not published)
+        uses: actions/upload-artifact@v6
+        with:
+          name: builder-portable-candidate-${{ github.event.pull_request.head.sha }}
+          path: |
+            portable-dist/drmBuildManager-Portable-win-x64.zip
+            portable-dist/release-manifest.json
+            portable-dist/evidence.json
+          if-no-files-found: error

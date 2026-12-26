@@ -43,6 +43,32 @@ try {
       $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue
       if (!$studio) { throw 'Studio process not running after GUI launch' }
       $studio | Stop-Process -Force
+    } elseif ($gui.profile.id -eq 'drmllmstudio-modular-local') {
+      $pin=Get-Content tools/modular/studio-preview-745.json -Raw | ConvertFrom-Json
+      $root=$env:DBM_CI_GUI_WORKSPACE
+      if ($gui.project.sha -ne $pin.sourceSha -or (& git -C $root rev-parse HEAD).Trim() -ne $pin.sourceSha) { throw 'Local modular source mismatch' }
+      $package=Join-Path $root 'target/dbm-modular-local/candidate'
+      $frozenNames=@('drm-stdio-local-worker.exe','ggml-base.dll','ggml-cpu.dll','ggml-vulkan.dll','ggml.dll','llama-common.dll','llama.dll','drm-shaders.pack')
+      foreach ($name in $frozenNames) {
+        $entry=$pin.assets.$name
+        if (!$entry) { throw "Frozen artifact pin absent: $name" }
+        $asset=Get-Item -LiteralPath (Join-Path $package $name)
+        if ($asset.Length -ne $entry.size -or (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.sha256) { throw "Frozen artifact mismatch: $name" }
+      }
+      $expected=(Resolve-Path (Join-Path $package 'drmLLMstudio.exe')).Path
+      $deadline=(Get-Date).AddSeconds(30)
+      $studio=$null
+      do {
+        $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $expected -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        if (!$studio) { Start-Sleep -Milliseconds 250 }
+      } until ($studio -or (Get-Date) -ge $deadline)
+      if (!$studio) { throw 'Locally compiled Studio process/window not observed' }
+      try {
+        Start-Sleep -Seconds 3
+        $studio.Refresh()
+        if ($studio.HasExited -or !$studio.MainWindowHandle) { throw 'Local Studio exited or window disappeared' }
+        @{status='PASS';sourceSha=$pin.sourceSha;path=$expected;pid=$studio.Id;windowTitle=$studio.MainWindowTitle;sha256=(Get-FileHash -LiteralPath $expected -Algorithm SHA256).Hash.ToLowerInvariant()} | ConvertTo-Json | Set-Content (Join-Path $Evidence 'local-modular-launch.json')
+      } finally { Stop-Process -Id $studio.Id -Force -ErrorAction SilentlyContinue }
     } elseif ($gui.profile.id -eq 'drmllmstudio-modular-745') {
       $pin=Get-Content (Join-Path (Split-Path $resolved) 'profiles/drmllmstudio-modular-745/studio-preview-745.json') -Raw | ConvertFrom-Json
       $root=$env:DBM_CI_GUI_WORKSPACE

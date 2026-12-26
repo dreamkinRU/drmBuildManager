@@ -52,7 +52,7 @@ foreach($window in $windows){
     # The exact expected message is preferred. In this isolated fixture the old app has
     # only one action pending (the already verified Preview update). Accept its own
     # two-button confirmation if the provider hides the message text. No other windows.
-    $expected=$text -match '0\.1\.4' -and $text -match 'Preview' -and $text -match 'Скачать и установить'
+    $expected=($text -match '0\.1\.21') -and ($text -match 'Preview') -and ($text -match 'Скачать и установить')
     if($ok.Count -eq 1 -and ($expected -or ($ownedWindow -and $cancel.Count -eq 1))){
         InvokeButton $ok[0]
         @{confirmed=$true;exactText=$expected;dialog=Name $window} | ConvertTo-Json -Compress
