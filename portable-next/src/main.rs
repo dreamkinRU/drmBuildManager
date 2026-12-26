@@ -2047,12 +2047,16 @@ async fn open_output(path:String)->Result<(),String>{
     Ok(())
 }
 #[tauri::command]
-fn window_action(window:tauri::Window,action:String)->Result<(),String>{
+fn window_action(window:tauri::Window,action:String,state:tauri::State<'_,AppState>)->Result<(),String>{
     let result=match action.as_str(){
         "drag"=>window.start_dragging(),
         "minimize"=>window.hide(),
         "toggle_maximize"=>if window.is_maximized().map_err(|e|e.to_string())?{window.unmaximize()}else{window.maximize()},
-        "close"=>{window.app_handle().exit(0);Ok(())},
+        "close"=>{
+            let job=state.0.lock().map_err(|e|e.to_string())?;
+            if job.running||job.updating{return Err("Дождитесь завершения сборки или обновления".into())}
+            window.app_handle().exit(0);Ok(())
+        },
         _=>return Err("Unknown window action".into())
     };result.map_err(|e|e.to_string())
 }
@@ -2224,13 +2228,73 @@ fn run_doctor()->Vec<DoctorCheck>{
 #[tauri::command]
 fn doctor()->Vec<DoctorCheck>{run_doctor()}
 
+#[cfg(windows)]
+mod instance {
+    use std::{fs::{File,OpenOptions},io,os::windows::fs::OpenOptionsExt,path::Path};
+    // Keep the lock file on disk: deleting it would race a new owner.
+    pub fn acquire(root:&Path)->io::Result<Option<File>> {
+        match OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .share_mode(0).open(root.join(".builder-instance.lock")) {
+            Ok(file)=>Ok(Some(file)),
+            Err(e) if e.raw_os_error()==Some(32)=>Ok(None),
+            Err(e)=>Err(e),
+        }
+    }
+    #[test]
+    fn exclusive_per_install_and_released_on_exit(){
+        let root=std::env::temp_dir().join(format!("dbm-instance-{}",std::process::id()));
+        let other=root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let owner=acquire(&root).unwrap().unwrap();
+        assert!(acquire(&root).unwrap().is_none());
+        assert!(acquire(&other).unwrap().is_some());
+        drop(owner);
+        assert!(acquire(&root).unwrap().is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 fn main(){
+    #[cfg(windows)]
+    let (_instance_owner,activation)={
+        let root=std::env::current_exe().and_then(|p|p.canonicalize())
+            .expect("Cannot resolve Builder installation");
+        let root=root.parent().expect("Missing installation directory");
+        let activation=root.join(".builder-activate");
+        match instance::acquire(root){
+            Ok(Some(owner))=> (owner,activation),
+            Ok(None)=>{
+                let _=std::fs::write(&activation,b"activate");
+                return;
+            }
+            Err(error)=>{
+                eprintln!("Cannot acquire Builder instance lock: {error}");
+                std::process::exit(4);
+            }
+        }
+    };
     if let app_update::BootGuard::Exit(code)=app_update::boot_guard(){
         std::process::exit(code);
     }
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .on_window_event(|window,event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. }=event {
+                let state=window.state::<AppState>();
+                if state.0.lock().map(|job|job.running||job.updating).unwrap_or(true){api.prevent_close();}
+            }
+        })
+        .setup(move |app| {
+            #[cfg(windows)]
+            if let Some(window)=app.get_webview_window("main") {
+                let activation=activation.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if std::fs::remove_file(&activation).is_ok(){
+                        let _=window.show();let _=window.unminimize();let _=window.set_focus();
+                    }
+                });
+            }
             let mut tray = tauri::tray::TrayIconBuilder::new().tooltip("drmBuildManager").on_tray_icon_event(|tray,event| {
                 if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = event {
                     if let Some(window)=tray.app_handle().get_webview_window("main"){let _=window.show();let _=window.unminimize();let _=window.set_focus();}
