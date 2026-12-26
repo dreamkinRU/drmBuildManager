@@ -1688,6 +1688,8 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         let node=build.prerequisites.get("nodeVersionFile").map(|file|std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())).transpose()?.unwrap_or_default();
         prepare_build_tools(&state,&report,!node.trim().is_empty(),node.trim())?;
     }
+    report("timing",format!("Performance: dependency preparation (without clang) {} ms",profile_started.elapsed().as_millis()),0);
+    let clang_started=std::time::Instant::now();
     #[cfg(windows)]
     report("info","Toolchain: начинается подготовка компонентов до компиляции".into(),0);
     let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
@@ -1696,8 +1698,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
             prepare_build_tools(&state,&report,true,version.trim())?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
         None=>None
     };
+    report("timing",format!("Performance: clang/dependency preparation {} ms",clang_started.elapsed().as_millis()),0);
+    let environment_started=std::time::Instant::now();
     #[cfg(windows)]
     let mut portable_env=portable_environment(&report)?;
+    report("timing",format!("Performance: portable environment {} ms",environment_started.elapsed().as_millis()),0);
+    let vulkan_started=std::time::Instant::now();
     #[cfg(windows)]
     if build.steps.iter().any(|s|s.args.iter().any(|a|a.split(',').any(|f|f=="vulkan"))){
         let sdk=prepare_vulkan_sdk(&state,&report)?;
@@ -1710,6 +1716,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         portable_env.push(("CMAKE_PREFIX_PATH".into(),std::env::join_paths(prefix).map_err(|e|e.to_string())?));
         portable_env.push(("VULKAN_SDK".into(),sdk.into_os_string()));
     }
+    report("timing",format!("Performance: Vulkan discovery {} ms",vulkan_started.elapsed().as_millis()),0);
     report("timing",format!("Performance: toolchain preparation {} ms",profile_started.elapsed().as_millis()),0);
     let verification_started=std::time::Instant::now();
     let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some()&&std::env::var("DBM_CI_SMART_SKIP").as_deref()!=Ok("true"));
