@@ -1396,9 +1396,50 @@ fn clang_resolver_skips_missing_directory(){
     std::fs::remove_dir_all(root).unwrap();
 }
 #[cfg(windows)]
+fn portable_build_tools_ready(native:bool,node_version:&str)->bool{
+    let Ok(deps)=config_file("dependencies") else{return false};
+    portable_tools_ready_at(&deps,native,node_version)
+}
+#[cfg(windows)]
+fn portable_tools_ready_at(deps:&Path,native:bool,node_version:&str)->bool{
+    let rust=deps.join("rust");
+    if !rust.join("bin/cargo.exe").is_file() || !rust.join("bin/rustc.exe").is_file() || !rust.join("lib/rustlib/x86_64-pc-windows-msvc/lib").is_dir(){return false}
+    if native && (!deps.join("cmake/bin/cmake.exe").is_file() || !deps.join("ninja/ninja.exe").is_file()){return false}
+    if !node_version.is_empty(){
+        let node=deps.join("node/node.exe");
+        if !node.is_file() || !deps.join("node/npm.cmd").is_file(){return false}
+        let Ok(out)=Command::new(node).arg("--version").output() else{return false};
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim()!=format!("v{}",node_version.trim_start_matches('v')){return false}
+    }
+    true
+}
+#[cfg(all(test,windows))]
+#[test]
+fn provisioning_fast_path_fails_closed_when_missing_or_mismatched(){
+    let root=std::env::temp_dir().join(format!("dbm-provision-test-{}",std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    // Require a truly complete portable toolchain, never accept a bare binary.
+    assert!(!portable_tools_ready_at(&root,true,"22.23.5"));
+    for file in ["rust/bin/cargo.exe","rust/bin/rustc.exe","cmake/bin/cmake.exe","ninja/ninja.exe"]{
+        let path=root.join(file);std::fs::create_dir_all(path.parent().unwrap()).unwrap();std::fs::write(path,b"fixture").unwrap();
+    }
+    std::fs::create_dir_all(root.join("rust/lib/rustlib/x86_64-pc-windows-msvc/lib")).unwrap();
+    assert!(portable_tools_ready_at(&root,true,""));
+    assert!(!portable_tools_ready_at(&root,true,"22.23.5"));
+    std::fs::remove_file(root.join("ninja/ninja.exe")).unwrap();
+    assert!(!portable_tools_ready_at(&root,true,""));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+#[cfg(windows)]
 fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter,native:bool,node_version:&str)->Result<(),String>{
     let deps=config_file("dependencies")?;
     std::fs::create_dir_all(&deps).map_err(|e|e.to_string())?;
+    // Only skip provisioning if the entire pinned portable bundle is present.
+    // The full version/SHA/environment verification still runs in verify_toolchain.
+    if portable_build_tools_ready(native,node_version){
+        report("info","Toolchain: portable bundle present; provisioning subprocess skipped (full verification follows)".into(),0);
+        return Ok(())
+    }
     let script=include_str!("prepare-build-tools.ps1");
     let mut cmd=Command::new("powershell.exe");
     cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&deps).env("DBM_NATIVE_TOOLS",if native{"true"}else{"false"}).env("DBM_NODE_VERSION",node_version).stdout(Stdio::piped()).stderr(Stdio::piped());
