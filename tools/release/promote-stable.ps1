@@ -12,7 +12,14 @@ function Download($tag,$dir) { New-Item -ItemType Directory -Force $dir | Out-Nu
 function Hash($p) { (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Upload($dir) { foreach($name in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) { gh release upload latest --repo $repo (Join-Path $dir $name) --clobber } }
 function Compare($a,$b) { foreach($f in Get-ChildItem $a -File) { if ((Hash $f.FullName) -ne (Hash (Join-Path $b $f.Name))) { throw "Byte mismatch: $($f.Name)" } } }
-foreach($id in $q.runs) { $run=Api "actions/runs/$id"; if($run.conclusion -ne 'success' -or $run.head_sha -ne $q.sourceSha) { throw "CI mismatch $id" } }
+foreach($id in $q.runs) {
+ $run=Api "actions/runs/$id"
+ if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo) { throw "CI mismatch $id" }
+ if($run.head_sha -ne $q.sourceSha) {
+  $comparison=Api "compare/$($q.sourceSha)...$($run.head_sha)"
+  if($comparison.status -ne 'ahead' -or $comparison.merge_base_commit.sha -ne $q.sourceSha -or @($comparison.files).Count -ne 1 -or $comparison.files[0].filename -ne '.github/workflows/studio-production.yml' -or $comparison.total_commits -ne 1) { throw "CI product inputs mismatch $id" }
+ }
+}
 if ($q.version -notmatch '^\d+\.\d+\.\d+$' -or $q.sourceSha -notmatch '^[a-f0-9]{40}$' -or $q.mainSha -notmatch '^[a-f0-9]{40}$' -or $q.exeSha256 -notmatch '^[a-f0-9]{64}$' -or @($q.runs | Select-Object -Unique).Count -lt 3) { throw 'Invalid release request' }
 $stable=Snapshot latest
 $preview=Snapshot preview
