@@ -46,7 +46,7 @@ function Move-WithRetry([string]$Source, [string]$Target) {
     $lastError = $null
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         try {
-            if ([IO.File]::Exists($Target)) { [IO.File]::Replace($Source, $Target, $null) } else { [IO.File]::Move($Source, $Target) }
+            if ([IO.File]::Exists($Target)) { [IO.File]::Replace($Source, $Target, [string]$null) } else { [IO.File]::Move($Source, $Target) }
             return
         } catch {
             $lastError = $_
