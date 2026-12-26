@@ -89,21 +89,25 @@ fn asset_url(preview:bool,asset:&str)->Result<String,String>{
     Ok(format!("{}{asset}",base(preview)))
 }
 fn http_error(error:&reqwest::Error)->String{
-    let mut message=format!("{error}");
-    let mut source=std::error::Error::source(error);
-    while let Some(cause)=source{
-        message.push_str(&format!("; причина: {cause}"));
-        source=cause.source();
+    // Redirect URLs may contain signed credentials. Never persist them.
+    format!("HTTP transport: timeout={}, connect={}, status={:?}",error.is_timeout(),error.is_connect(),error.status())
+}
+fn update_trace(message:&str){
+    use std::io::Write;
+    if let Ok(root)=app_root(){
+        let logs=root.join("logs");
+        if std::fs::create_dir_all(&logs).is_ok(){
+            if let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(logs.join("app-update-download.log")){
+                let _=writeln!(file,"{} pid={} {}",nonce(),std::process::id(),message);
+            }
+        }
     }
-    if let Some(status)=error.status(){message.push_str(&format!("; HTTP {status}"))}
-    if let Some(url)=error.url(){message.push_str(&format!("; URL {url}"))}
-    message.chars().take(4000).collect()
 }
 #[cfg(windows)]
 fn download_with_curl(url:&str,partial:&Path,max_bytes:u64)->Result<(),String>{
     let mut command=Command::new("curl.exe");
     command
-        .args(["-fsSL","--proto","=https","--tlsv1.2","--connect-timeout","20","--max-time","120","--retry","2","--max-filesize"])
+        .args(["-fsSL","--proto","=https","--tlsv1.2","--connect-timeout","10","--max-time","45","--retry","0","--max-filesize"])
         .arg((max_bytes.saturating_add(1)).to_string())
         .arg("-o").arg(partial).arg(url);
     {
@@ -114,20 +118,14 @@ fn download_with_curl(url:&str,partial:&Path,max_bytes:u64)->Result<(),String>{
         .output()
         .map_err(|e|format!("Запуск curl.exe: {e}"))?;
     if !output.status.success(){
-        return Err(format!("curl.exe завершился с кодом {}: {}",output.status,get_output_tail(&output)))
+        return Err(format!("curl.exe завершился с кодом {}",output.status))
     }
     Ok(())
 }
-#[cfg(windows)]
-fn get_output_tail(output:&std::process::Output)->String{
-    let stderr=String::from_utf8_lossy(&output.stderr);
-    let stdout=String::from_utf8_lossy(&output.stdout);
-    format!("{}{}",stderr.trim(),stdout.trim()).chars().rev().take(2000).collect::<String>().chars().rev().collect()
-}
 fn download_with_reqwest(url:&str,partial:&Path,max_bytes:u64)->Result<(),String>{
     let client=reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::custom(|attempt|{
             if attempt.url().scheme()!="https"{attempt.error("Отклонён не-HTTPS redirect")}else if attempt.previous().len()>=5{attempt.error("Слишком много redirects")}else{attempt.follow()}
         }))
@@ -136,7 +134,7 @@ fn download_with_reqwest(url:&str,partial:&Path,max_bytes:u64)->Result<(),String
         .map_err(|e|format!("Загрузка {url}: {}",http_error(&e)))?;
     let response=client.get(url).send().map_err(|e|format!("Загрузка {url}: {}",http_error(&e)))?;
     let status=response.status();
-    if !status.is_success(){return Err(format!("Загрузка {url}: HTTP {status} ({})",response.url()))}
+    if !status.is_success(){return Err(format!("Загрузка {url}: HTTP {status}"))}
     if response.content_length().is_some_and(|length|length>max_bytes){return Err(format!("Загрузка {url}: файл превышает лимит {max_bytes} байт"))}
     let mut file=std::fs::File::create(partial).map_err(|e|format!("Создание {}: {e}",partial.display()))?;
     let mut limited=response.take(max_bytes.saturating_add(1));
@@ -151,12 +149,17 @@ fn download(url:&str,destination:&Path,max_bytes:u64)->Result<(),String>{
     let mut partial=destination.as_os_str().to_os_string();
     partial.push(".part");
     let partial=PathBuf::from(partial);
+    let asset=url.rsplit('/').next().unwrap_or("unknown");
+    let started=Instant::now();
+    update_trace(&format!("asset={asset} transport=reqwest phase=start limit={max_bytes}"));
     let result=download_with_reqwest(url,&partial,max_bytes);
     #[cfg(windows)]
     let result=match result{
         Ok(())=>Ok(()),
         Err(reqwest_error)=>{
             let _=std::fs::remove_file(&partial);
+            update_trace(&format!("asset={asset} transport=reqwest phase=failed elapsed_ms={}",started.elapsed().as_millis()));
+            update_trace(&format!("asset={asset} transport=curl phase=start"));
             match download_with_curl(url,&partial,max_bytes){
                 Ok(())=>Ok(()),
                 Err(curl_error)=>Err(format!("{reqwest_error}; fallback curl.exe: {curl_error}")),
@@ -164,10 +167,13 @@ fn download(url:&str,destination:&Path,max_bytes:u64)->Result<(),String>{
         }
     };
     if let Err(error)=result{
+        update_trace(&format!("asset={asset} phase=failed elapsed_ms={}",started.elapsed().as_millis()));
         let _=std::fs::remove_file(&partial);
         return Err(error)
     }
+    let bytes=std::fs::metadata(&partial).map(|m|m.len()).unwrap_or(0);
     std::fs::rename(&partial,destination).map_err(|e|format!("Финализация {}: {e}",destination.display()))?;
+    update_trace(&format!("asset={asset} phase=downloaded bytes={bytes} elapsed_ms={}",started.elapsed().as_millis()));
     Ok(())
 }
 fn valid_sha(value:&str)->bool{value.len()==64&&value.bytes().all(|b|b.is_ascii_hexdigit())}
@@ -582,6 +588,7 @@ pub(crate) async fn install_app_update(app:AppHandle,state:State<'_,AppState>,co
     }
     let worker=shared.clone();
     let result=tauri::async_runtime::spawn_blocking(move||->Result<AppUpdateInstall,String>{
+        update_trace(&format!("install phase=start preview={preview}"));
         let manifest=fetch_manifest(preview)?;
         check_version(&manifest)?;
         if !manifest.source_sha.eq_ignore_ascii_case(&expected_source_sha)||manifest_id(&manifest)?!=expected_manifest_id{
@@ -612,6 +619,7 @@ pub(crate) async fn install_app_update(app:AppHandle,state:State<'_,AppState>,co
             let _=std::fs::remove_dir_all(&stage);
             return Err(error)
         }
+        update_trace("install phase=helper-handoff");
         drop(lock);
         app.exit(0);
         Ok(AppUpdateInstall{started:true,version:manifest.version,source_sha:manifest.source_sha})
@@ -622,6 +630,7 @@ pub(crate) async fn install_app_update(app:AppHandle,state:State<'_,AppState>,co
             Ok(value)
         }
         Ok(Err(error))=>{
+            update_trace("install phase=failed");
             if let Ok(mut job)=worker.lock(){job.updating=false;}
             Err(error)
         }
