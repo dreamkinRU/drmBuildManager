@@ -1651,8 +1651,18 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
             return Err(format!("Нужен Node.js {}, обнаружен {actual}. Установите указанную версию Node.js.",expected.trim()))
         }
         versions.insert("node".into(),actual);
-        for (tool,args) in [("npm.cmd",vec!["--version"]),("python",vec!["--version"]),("cmake",vec!["--version"]),("ninja",vec!["--version"])]{
-            versions.insert(tool.into(),probe(tool,&args)?);
+        // Independent read-only probes: retain the original result order and digest.
+        let results=std::thread::scope(|scope|{
+            let handles=["npm.cmd","python","cmake","ninja"].into_iter()
+                .map(|tool|(tool,scope.spawn(move ||probe(tool,&["--version"]))))
+                .collect::<Vec<_>>();
+            handles.into_iter().map(|(tool,handle)|{
+                let result=handle.join().unwrap_or_else(|_|Err(format!("Проверка {tool}: поток завершился аварийно")));
+                (tool,result)
+            }).collect::<Vec<_>>()
+        });
+        for (tool,result) in results{
+            versions.insert(tool.into(),result?);
         }
     }
     if let Some(expected)=build.prerequisites.get("vulkanSdk"){
