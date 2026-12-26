@@ -74,6 +74,37 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b"keep")
         self.assertEqual(list(self.out.iterdir()), [sentinel])
 
+
+    def test_existing_package_rejects_modified_pinned_asset(self):
+        import json
+        import sys
+        from unittest.mock import patch
+        acquire_path = Path(__file__).resolve().parents[2] / "tools/modular/acquire_release.py"
+        spec = importlib.util.spec_from_file_location("acquire_release", acquire_path)
+        with patch.dict(sys.modules, {"import_release": m}):
+            acquire_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(acquire_module)
+        self.stage()
+        self.out.joinpath("ggml.dll").write_bytes(b"corrupted")
+        pin = {
+            "repository": "dreamkinRU/drmLLMstudio",
+            "tag": "preview-modular-v0.1.20-745",
+            "assets": {
+                name: {"size": (self.root / name).stat().st_size,
+                       "sha256": m.digest(self.root / name)}
+                for name in m.BASE + m.RUNTIME + m.SKIN + ("SHA256SUMS.txt",)
+            },
+        }
+        pin_file = self.root.parent / "pin.json"
+        pin_file.write_text(json.dumps(pin), encoding="utf-8")
+        cache = self.root.parent / "cache"
+        cache.mkdir()
+        for name in pin["assets"]:
+            (cache / name).write_bytes((self.root / name).read_bytes())
+        with self.assertRaisesRegex(ValueError, "Invalid manifest entry|differs from pinned release"):
+            acquire_module.acquire(pin_file, cache, self.out)
+        self.assertEqual(self.out.joinpath("ggml.dll").read_bytes(), b"corrupted")
+
     def test_duplicate_manifest(self):
         p = self.root / "SHA256SUMS.txt"
         p.write_bytes(p.read_bytes() + p.read_bytes().splitlines()[0] + b"\n")
