@@ -1540,6 +1540,20 @@ fn msvc_cache_matches(previous:&MsvcActivation,vc:&Path,inherited:&[(String,Opti
 }
 #[cfg(all(test,windows))]
 #[test]
+fn msvc_cache_reason_explains_misses_without_exposing_environment(){
+    let vc=PathBuf::from("C:/Program Files/Microsoft Visual Studio/VC/Auxiliary/Build/vcvars64.bat");
+    let inherited=vec![("PATH".into(),Some(std::ffi::OsString::from("private-environment")))];
+    let signatures=vec![(vc.clone(),3,"hash".into())];
+    let entry=MsvcActivation{vc:vc.clone(),env:Vec::new(),inherited:inherited.clone(),signatures:signatures.clone()};
+    assert_eq!(msvc_cache_miss_reason(&entry,&vc,&inherited,&signatures),None);
+    assert_eq!(msvc_cache_miss_reason(&entry,&vc.with_file_name("other.bat"),&inherited,&signatures),Some("Visual Studio installation selection changed"));
+    let changed=vec![("PATH".into(),Some(std::ffi::OsString::from("another-private-environment")))];
+    assert_eq!(msvc_cache_miss_reason(&entry,&vc,&changed,&signatures),Some("inherited process environment changed"));
+    let changed_signatures=vec![(vc.clone(),3,"newhash".into())];
+    assert_eq!(msvc_cache_miss_reason(&entry,&vc,&inherited,&changed_signatures),Some("MSVC/SDK file signatures changed"));
+}
+#[cfg(all(test,windows))]
+#[test]
 fn msvc_activation_cache_invalidates_on_changes(){
     let root=std::env::temp_dir().join(format!("dbm-msvc-cache-test-{}",std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
@@ -1571,29 +1585,53 @@ fn msvc_activation_cache_invalidates_on_changes(){
     std::fs::remove_dir_all(&root).unwrap();
 }
 #[cfg(windows)]
+fn msvc_cache_miss_reason(previous:&MsvcActivation,vc:&Path,inherited:&[(String,Option<std::ffi::OsString>)],signatures:&[(PathBuf,u64,String)])->Option<&'static str>{
+    if previous.vc!=vc{return Some("Visual Studio installation selection changed")}
+    if previous.inherited!=inherited{return Some("inherited process environment changed")}
+    if previous.signatures!=signatures{return Some("MSVC/SDK file signatures changed")}
+    None
+}
+#[cfg(windows)]
 fn msvc_activation_cached(report:&Reporter)->Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>{
     let inherited=msvc_inherited();
     let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
     let previous=cache.lock().map_err(|_|"MSVC activation cache poisoned")?.clone();
     if let Some(previous)=previous{
-        // Run vswhere every time so a different latest VS installation cannot be hidden.
-        if let Ok(vc)=msvc_setup_script(){
-            if let Ok(signatures)=msvc_signatures(&vc,&previous.env){
-                if msvc_cache_matches(&previous,&vc,&inherited,&signatures){
+        // Re-run discovery before cache reuse so an updated VS installation is noticed.
+        match msvc_setup_script(){
+            Ok(vc)=>match msvc_signatures(&vc,&previous.env){
+                Ok(signatures)=>{
+                    if let Some(reason)=msvc_cache_miss_reason(&previous,&vc,&inherited,&signatures){
+                        report("info",format!("MSVC: in-process activation cache invalidated: {reason}"),0);
+                    }else{
                         report("info","MSVC: in-process activation cache hit; compiler and SDK validation follows".into(),0);
                         return Ok((vc,previous.env))
+                    }
                 }
-            }
+                Err(error)=>report("info",format!("MSVC: in-process activation cache unavailable: {error}; activating fresh environment"),0),
+            },
+            Err(error)=>report("info",format!("MSVC: in-process activation cache unavailable: {error}; retrying discovery"),0),
         }
         *cache.lock().map_err(|_|"MSVC activation cache poisoned")?=None;
+    }else{
+        report("info","MSVC: in-process activation cache empty; activating fresh environment".into(),0);
     }
     let vc=msvc_setup_script()?;
     let mut cmd=msvc_activation_command(&vc)?;
     let env=read_msvc_environment(&mut cmd)?;
-    let signatures=msvc_signatures(&vc,&env)?;
-    *cache.lock().map_err(|_|"MSVC activation cache poisoned")?=Some(MsvcActivation{
-        vc:vc.clone(),env:env.clone(),inherited,signatures
-    });
+    // File signatures are solely a cache optimization, never a prerequisite
+    // for using a successfully activated environment.
+    match msvc_signatures(&vc,&env){
+        Ok(signatures)=>{
+            *cache.lock().map_err(|_|"MSVC activation cache poisoned")?=Some(MsvcActivation{
+                vc:vc.clone(),env:env.clone(),inherited,signatures
+            });
+            report("info","MSVC: in-process activation cache primed; compiler and SDK validation follows".into(),0);
+        }
+        Err(error)=>{
+            report("info",format!("MSVC: in-process activation cache not primed: {error}; fresh environment retained for full toolchain validation"),0);
+        }
+    }
     Ok((vc,env))
 }
 #[cfg(windows)]
