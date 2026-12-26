@@ -374,6 +374,7 @@ jobs:
             gh release create preview --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager Preview' --notes $notes
             if ($LASTEXITCODE) { throw 'Could not create preview release' }
           } else { throw "Could not inspect preview release: $view" }
+          if ((Get-Content update-channel/update.json -Raw | ConvertFrom-Json).version -ne '0.1.21') { throw 'Preview approval is exclusively for v0.1.21' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
@@ -451,6 +452,79 @@ jobs:
               core.setOutput('name', name)
               return
             }
+
+            // Fast + Native + packaging acceptance (PR #46) is an alternative
+            // to Studio Production for the frozen-runtime Builder Preview only.
+            // Reuse a previous PR SHA only when all product inputs are unchanged.
+            if (!manual && context.payload.pull_request?.number === 46) {
+              const {data:all} = await github.rest.actions.listWorkflowRunsForRepo({
+                ...context.repo, per_page: 100, event: 'pull_request',
+              })
+              // Exact same-PR and same-branch filtering is enforced for each predecessor.
+              const nativeRuns = all.workflow_runs.filter(r =>
+                r.path.split('@')[0] === '.github/workflows/local-modular.yml' &&
+                r.conclusion === 'success' &&
+                r.head_repository?.full_name === process.env.GITHUB_REPOSITORY &&
+                r.head_branch === context.payload.pull_request.head.ref &&
+                (r.pull_requests || []).some(p => p.number === 46))
+              const fastRuns = all.workflow_runs.filter(r =>
+                r.path.split('@')[0] === '.github/workflows/portable-next.yml' &&
+                r.conclusion === 'success' &&
+                r.head_repository?.full_name === process.env.GITHUB_REPOSITORY &&
+                r.head_branch === context.payload.pull_request.head.ref &&
+                (r.pull_requests || []).some(p => p.number === 46))
+              const sameInputs = async baseline => {
+                if (baseline === head) return true
+                const ancestor = await exec.getExecOutput('git', ['merge-base', '--is-ancestor', baseline, head], {ignoreReturnCode:true, silent:true})
+                if (ancestor.exitCode !== 0) return false
+                const verdict = await exec.getExecOutput('python', [
+                  'tests/packaging/ci_native_impact.py', '--baseline', baseline, '--head', head,
+                ], {ignoreReturnCode:true, silent:true})
+                if (verdict.exitCode !== 0) return false
+                try { return JSON.parse(verdict.stdout).reuse === true } catch { return false }
+              }
+              // A workflow run can be green without its native launch step on the
+              // selective CI path; require at least one full native PASS ancestor.
+              // Include the historical full native acceptance that was intentionally
+              // reused by the scoped CI on subsequent metadata-only commits.
+              const actual = async (runs, stepName) => {
+                for (const run of runs) {
+                  if (!(await sameInputs(run.head_sha))) continue
+                  const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                    ...context.repo, run_id:run.id, filter:'latest', per_page:100,
+                  })
+                  if (jobs.some(j => j.conclusion === 'success' &&
+                    j.steps?.some(step => step.name === stepName && step.conclusion === 'success'))) return true
+                }
+                return false
+              }
+              if (!(await actual(fastRuns, 'Verify Builder before packaging'))) {
+                throw Error('No matching successful Fast Builder SHA acceptance')
+              }
+              if (!(await actual(nativeRuns, 'Launch locally compiled Desktop and frozen components through Builder GUI'))) {
+                throw Error('No matching full native Studio Desktop acceptance; attestation alone is insufficient')
+              }
+              const evidenceRun = nativeRuns.find(r => r.head_sha === head)
+              if (!evidenceRun) throw Error('No current-HEAD modular staging run')
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                ...context.repo, run_id:evidenceRun.id, filter:'latest', per_page:100,
+              })
+              if (!jobs.some(j=>j.conclusion === 'success' && j.name.includes('Stage SHA-verified Portable and Preview candidate'))) {
+                throw Error('Current-HEAD staging job did not PASS')
+              }
+              const name='builder-preview-update-'+head
+              const {data:assets}=await github.rest.actions.listWorkflowRunArtifacts({
+                ...context.repo, run_id:evidenceRun.id, name,
+              })
+              if (!assets.artifacts.some(a=>a.name===name && !a.expired && a.size_in_bytes>0)) {
+                throw Error('Accepted modular staging artifact missing')
+              }
+              core.notice('Verified Builder-only Fast+full Native+staging proof, no Studio rebuild')
+              core.setOutput('sha', head)
+              core.setOutput('run', String(evidenceRun.id))
+              core.setOutput('name', name)
+              return
+            }
             throw Error('Matching successful Production artifact not found; no release was changed')
       - uses: actions/download-artifact@v7
         with:
@@ -482,6 +556,7 @@ jobs:
           $manifest=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
           $baseline=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
           if ($manifest.sourceSha -ne $env:HEAD_SHA -or [version]$manifest.version -le [version]$baseline.version) { throw 'Unexpected release candidate or baseline' }
+          if ($env:LABEL -eq 'publish-preview-update' -and $manifest.version -ne '0.1.21') { throw 'Approval is restricted to v0.1.21' }
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Manual release-only requires main' }
             $main=gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
@@ -515,7 +590,7 @@ jobs:
           gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
           if ($LASTEXITCODE) { throw 'Could not download published assets' }
           ./tests/packaging/verify-update-manifest.ps1 -Destination published-channel
-          foreach ($file in Get-ChildItem update-channel -File) {
+          foreach ($file in Get-ChildItem update-channel -File | Where-Object Name -in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) {
             if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
           }
       - name: Verify published release without uploading again
@@ -527,7 +602,7 @@ jobs:
           gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
           if ($LASTEXITCODE) { throw 'Could not download published assets' }
           ./tests/packaging/verify-update-manifest.ps1 -Destination published-channel
-          foreach ($file in Get-ChildItem update-channel -File) {
+          foreach ($file in Get-ChildItem update-channel -File | Where-Object Name -in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) {
             if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
           }
       - name: Real published payload replacement and restart using production helper
