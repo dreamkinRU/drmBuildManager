@@ -1849,10 +1849,18 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
         let resolved=if matches!(exe,"cargo"|"rustc"){
             resolve_env_exe(env,&format!("{exe}.exe")).ok_or_else(||format!("Не найден {exe} в PATH сборки"))?
         }else{PathBuf::from(exe)};
+        let started=std::time::Instant::now();
         let out=Command::new(resolved).args(args).envs(env.iter().map(|(k,v)|(k,v))).current_dir(external_path(root))
             .creation_flags(0x08000000).output().map_err(|e|format!("Не найден {exe}: {e}"))?;
+        report("timing",format!("Performance: toolchain probe {exe} {} ms",started.elapsed().as_millis()),0);
         if !out.status.success(){return Err(format!("Проверка {exe} {:?}: {}",args,String::from_utf8_lossy(&out.stderr)))}
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let timed_hash=|label:&str,path:&Path|->Result<String,String>{
+        let started=std::time::Instant::now();
+        let result=file_sha256(path);
+        report("timing",format!("Performance: toolchain hash {label} {} ms",started.elapsed().as_millis()),0);
+        result
     };
     let mut versions=std::collections::BTreeMap::new();
     let required=build.prerequisites.get("rust").map(String::as_str).ok_or("Профиль не содержит версию Rust")?;
@@ -1863,7 +1871,7 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
     versions.insert("git".into(),probe("git",&["--version"])?);
     let cl=resolve_env_exe(env,"cl.exe").ok_or("MSVC x64: cl.exe не найден после активации Visual Studio. Проверьте компонент C++ Build Tools (MSVC x64/x86) и журнал MSVC/vswhere выше.")?;
     versions.insert("where.exe".into(),cl.to_string_lossy().into_owned());
-    versions.insert("msvc-sha256".into(),file_sha256(&cl)?);
+    versions.insert("msvc-sha256".into(),timed_hash("msvc",&cl)?);
     for key in ["RUSTFLAGS","CARGO_ENCODED_RUSTFLAGS","CC","CXX","CFLAGS","CXXFLAGS","CARGO_TARGET_DIR","CARGO_BUILD_TARGET","RUSTUP_TOOLCHAIN","CMAKE_PREFIX_PATH","CMAKE_TOOLCHAIN_FILE","RUSTC_WRAPPER","RUSTC_WORKSPACE_WRAPPER"]{
         if let Some(value)=std::env::var_os(key){versions.insert(format!("env:{key}"),value.to_string_lossy().into_owned());}
     }
@@ -1898,7 +1906,7 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
         if !header.lines().any(|l|l.split_whitespace().collect::<Vec<_>>()==["#define","VK_HEADER_VERSION",patch]){
             return Err(format!("Нужен Vulkan SDK {expected}; версия headers не соответствует"))
         }
-        versions.insert("vulkan-sdk".into(),format!("{} · glslc {}",sdk.display(),file_sha256(&sdk.join("Bin/glslc.exe"))?));
+        versions.insert("vulkan-sdk".into(),format!("{} · glslc {}",sdk.display(),timed_hash("glslc",&sdk.join("Bin/glslc.exe"))?));
     }
     for (k,v) in env.iter().filter(|(k,_)|!matches!(k.as_str(),"TEMP"|"TMP")){
         versions.insert(format!("env:{k}"),v.to_string_lossy().into_owned());
@@ -1906,7 +1914,7 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
     if let Some(hint)=build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
         let clang=discover_clang(hint).ok_or("Libclang не найден")?;
         let dll=if clang.join("libclang.dll").is_file(){clang.join("libclang.dll")}else{clang.join("clang.dll")};
-        versions.insert("libclang".into(),file_sha256(&dll)?);
+        versions.insert("libclang".into(),timed_hash("libclang",&dll)?);
     }
     // Record tool versions, not the full inherited process environment.
     for (k,v) in versions.iter().filter(|(k,_)|!k.starts_with("env:")){report("toolchain",format!("{k}: {v}"),0);}
