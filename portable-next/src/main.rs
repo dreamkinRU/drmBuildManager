@@ -1477,6 +1477,80 @@ fn prepare_vulkan_sdk(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<Path
     Err("Vulkan SDK не найден: необходимы Include/vulkan/vulkan.h, Lib/vulkan-1.lib и Bin/glslc.exe. Автоматическая компактная загрузка пока недоступна.".into())
 }
 #[cfg(windows)]
+#[derive(Clone)]
+struct MsvcActivation {
+    vc:PathBuf,
+    env:Vec<(String,std::ffi::OsString)>,
+    // Exact inherited state which can influence vcvars64.bat.
+    inherited:Vec<(String,Option<std::ffi::OsString>)>,
+    signatures:Vec<(PathBuf,u64,String)>,
+}
+#[cfg(windows)]
+static MSVC_ACTIVATION:std::sync::OnceLock<Mutex<Option<MsvcActivation>>>=std::sync::OnceLock::new();
+#[cfg(windows)]
+fn msvc_inherited()->Vec<(String,Option<std::ffi::OsString>)>{
+    ["PATH","INCLUDE","LIB","LIBPATH","ProgramFiles(x86)","ProgramFiles","SystemRoot","VSINSTALLDIR",
+     "VCINSTALLDIR","VCToolsInstallDir","VCToolsVersion","WindowsSdkDir","WindowsSDKVersion",
+     "UniversalCRTSdkDir","UCRTVersion","VSCMD_ARG_HOST_ARCH","VSCMD_ARG_TGT_ARCH","__VSCMD_PREINIT_PATH",
+     "VisualStudioVersion","VSCMD_VER","VSCMD_SKIP_SENDTELEMETRY","VSCMD_DEBUG","VSCMD_START_DIR",
+     "PROCESSOR_ARCHITECTURE","PROCESSOR_IDENTIFIER","PreferredToolArchitecture","Platform","CommandPromptType"]
+       .into_iter().map(|k|(k.to_owned(),std::env::var_os(k))).collect()
+}
+#[cfg(windows)]
+fn msvc_signatures(vc:&Path,env:&[(String,std::ffi::OsString)])->Result<Vec<(PathBuf,u64,String)>,String>{
+    let vswhere=PathBuf::from(std::env::var_os("ProgramFiles(x86)").ok_or("ProgramFiles(x86) не задан")?)
+        .join("Microsoft Visual Studio/Installer/vswhere.exe");
+    let cl=resolve_env_exe(env,"cl.exe").ok_or("MSVC x64 compiler not found")?;
+    let link=cl.with_file_name("link.exe");
+    let vc_dir=vc.parent().ok_or("vcvars64 parent missing")?;
+    let vcinstall=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("VCINSTALLDIR")).map(|(_,v)|PathBuf::from(v));
+    let sdk=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("WindowsSdkDir")).map(|(_,v)|PathBuf::from(v));
+    let mut files=vec![vswhere,vc.to_path_buf(),vc_dir.join("vcvarsall.bat"),cl,link];
+    if let Some(dir)=vcinstall{
+        files.push(dir.join("Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"));
+        files.push(dir.join("Auxiliary/Build/Microsoft.VCToolsVersion.v143.default.txt"));
+        files.push(dir.join("Auxiliary/Build/vcvarsall.bat"));
+    }
+    if let Some(dir)=sdk{
+        files.push(dir.join("Include").join("um").join("windows.h"));
+    }
+    files.sort();files.dedup();
+    files.into_iter().map(|path|{
+        // A missing optional version file is represented explicitly and not silently ignored.
+        if !path.is_file(){return Ok((path,0,String::new()))}
+        let meta=std::fs::metadata(&path).map_err(|e|format!("MSVC metadata {}: {e}",path.display()))?;
+        Ok((path.clone(),meta.len(),file_sha256(&path)?))
+    }).collect()
+}
+#[cfg(windows)]
+fn msvc_activation_cached(report:&Reporter)->Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>{
+    let inherited=msvc_inherited();
+    let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
+    let previous=cache.lock().map_err(|_|"MSVC activation cache poisoned")?.clone();
+    if let Some(previous)=previous{
+        // Run vswhere every time so a different latest VS installation cannot be hidden.
+        if let Ok(vc)=msvc_setup_script(){
+            if vc==previous.vc && previous.inherited==inherited {
+                if let Ok(signatures)=msvc_signatures(&vc,&previous.env){
+                    if signatures==previous.signatures{
+                        report("info","MSVC: in-process activation cache hit; compiler and SDK validation follows".into(),0);
+                        return Ok((vc,previous.env))
+                    }
+                }
+            }
+        }
+        *cache.lock().map_err(|_|"MSVC activation cache poisoned")?=None;
+    }
+    let vc=msvc_setup_script()?;
+    let mut cmd=msvc_activation_command(&vc)?;
+    let env=read_msvc_environment(&mut cmd)?;
+    let signatures=msvc_signatures(&vc,&env)?;
+    *cache.lock().map_err(|_|"MSVC activation cache poisoned")?=Some(MsvcActivation{
+        vc:vc.clone(),env:env.clone(),inherited,signatures
+    });
+    Ok((vc,env))
+}
+#[cfg(windows)]
 fn msvc_setup_script()->Result<PathBuf,String>{
     let pf=std::env::var_os("ProgramFiles(x86)").ok_or("ProgramFiles(x86) не задан")?;
     let vswhere=PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
@@ -1759,10 +1833,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         report("info","MSVC: поиск vswhere и активация установленного окружения".into(),0);
         let activation=scope.spawn(||{
             let started=std::time::Instant::now();
-            let result=msvc_setup_script().and_then(|vc|{
-                let mut cmd=msvc_activation_command(&vc)?;
-                read_msvc_environment(&mut cmd).map(|env|(vc,env))
-            });
+            let result=msvc_activation_cached(&report);
             (result,started.elapsed())
         });
         let clang=prepare_dependencies();
