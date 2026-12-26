@@ -2047,12 +2047,16 @@ async fn open_output(path:String)->Result<(),String>{
     Ok(())
 }
 #[tauri::command]
-fn window_action(window:tauri::Window,action:String)->Result<(),String>{
+fn window_action(window:tauri::Window,action:String,state:tauri::State<'_,AppState>)->Result<(),String>{
     let result=match action.as_str(){
         "drag"=>window.start_dragging(),
         "minimize"=>window.hide(),
         "toggle_maximize"=>if window.is_maximized().map_err(|e|e.to_string())?{window.unmaximize()}else{window.maximize()},
-        "close"=>{window.app_handle().exit(0);Ok(())},
+        "close"=>{
+            let job=state.0.lock().map_err(|e|e.to_string())?;
+            if job.running||job.updating{return Err("Дождитесь завершения сборки или обновления".into())}
+            window.app_handle().exit(0);Ok(())
+        },
         _=>return Err("Unknown window action".into())
     };result.map_err(|e|e.to_string())
 }
@@ -2274,6 +2278,12 @@ fn main(){
     }
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window,event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. }=event {
+                let state=window.state::<AppState>();
+                if state.0.lock().map(|job|job.running||job.updating).unwrap_or(true){api.prevent_close();}
+            }
+        })
         .setup(move |app| {
             #[cfg(windows)]
             if let Some(window)=app.get_webview_window("main") {
