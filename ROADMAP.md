@@ -12,6 +12,13 @@
 
 Исторические снимки ниже не являются текущими статусами.
 
+## Проверка релизного кандидата Builder v0.1.21 — 26.12.2026
+
+- [Draft PR #46](https://github.com/dreamkinRU/drmBuildManager/pull/46) реализует локальную сборку Frontend/Desktop с замороженными Runtime/Shader. Полный source-built граф Runtime/Shader остаётся PARTIAL в [#45](https://github.com/dreamkinRU/drmBuildManager/issues/45), не является обязательным условием самостоятельного релиза Builder.
+- После успешных Fast и Native отдельный этап **стадирует, но не публикует** Portable ZIP и direct-update payload, привязанные к PR HEAD. Проверяет Fast SHA-256, файлы и лимиты манифеста, версию выше опубликованного Stable. Использует ранее принятое Native-доказательство при неизменных продуктовых входах; сборка Studio не запускается.
+- Контрольное ускорение CI-only изменений: [Fast #51956174018](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51956174018) PASS за 44 секунды; [Native #51956174158](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51956174158) PASS за 28 секунд с повторным использованием [Native #51953816934](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51953816934). Реальные продуктовые изменения по-прежнему требуют полного Native.
+- Первый запуск нового этапа упаковки должен быть отдельно подтверждён CI. Для публикации необходимы последующая приёмка и разрешение владельца; main/Stable v0.1.20 не изменены, Studio #354/#355 приостановлены.
+
 ## Утверждённая программа развития — 26.12.2026
 
 Порядок направлений согласован владельцем 25.12.2026. Завершённые работы не повторять.
