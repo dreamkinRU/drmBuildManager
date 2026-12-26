@@ -374,7 +374,6 @@ jobs:
             gh release create preview --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager Preview' --notes $notes
             if ($LASTEXITCODE) { throw 'Could not create preview release' }
           } else { throw "Could not inspect preview release: $view" }
-          if ((Get-Content update-channel/update.json -Raw | ConvertFrom-Json).version -ne '0.1.21') { throw 'Preview approval is exclusively for v0.1.21' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
@@ -581,6 +580,7 @@ jobs:
             gh release create preview --draft --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $env:HEAD_SHA --title "drmBuildManager Preview v$version" --notes $notes
             if ($LASTEXITCODE) { throw 'Could not create preview draft' }
           } else { throw "Could not inspect preview release: $view" }
+          if ((Get-Content update-channel/update.json -Raw | ConvertFrom-Json).version -ne '0.1.21') { throw 'Preview approval is exclusively for v0.1.21' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
