@@ -1,22 +1,42 @@
 # drmBuildManager — Product First
 
-## Актуальное состояние — 25.12.2026
+## Актуальное состояние — 26.12.2026
 
-Stable и Preview v0.1.18 опубликованы; физическая приёмка владельцем подтверждена в [PR #43](https://github.com/dreamkinRU/drmBuildManager/pull/43#issuecomment-8066819748). Принятый HEAD `d635ced4`, squash merge `7b2011c6`. [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327817), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327875), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51782877258), [Stable Promotion](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51789469016) — PASS. SHA-256 4/4 совпадают между каналами; реальное сетевое обновление кнопкой 0.1.17 → 0.1.18, перезапуск и сохранение пользовательских данных подтверждены. Доставка без пересборки. Реальный сетевой rollback инфраструктуры не проверен.
+**Stable и Preview v0.1.20 опубликованы, физическая приёмка обновления и работы Builder владельцем завершена.** [PR #44](https://github.com/dreamkinRU/drmBuildManager/pull/44) объединён squash: принятый исходный HEAD `53adcb0ef68663215a8c1078112f907de1a462ef`, кодовая база main `931c58680efd86b3f296a4649ec60f84681fe7b1`. Git tree `49f6b158419de290a0ab77e38feadf6476ddf77d` совпал с принятым HEAD. Последующие документальные коммиты не меняют код или опубликованный EXE.
+
+- [Fast 51943848832](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51943848832) PASS (61/61 нативных тестов); [Production 51943848865](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51943848865) PASS (реальный импорт/запуск Studio Preview 745, пять нативных ворот); [Historical 51943848879](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51943848879) PASS (воспроизведён тихий rollback исходной 0.1.17 и проверен внешний мост); [Release-only 51945139781](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51945139781) PASS.
+- [Приёмка владельца PR #44](https://github.com/dreamkinRU/drmBuildManager/pull/44#issuecomment-8092583352): обновление прошло, приложение работает, принято. Исправлены атомарная замена файлов, внешний recovery, изоляция режимов install/rollback и удаление переменных транзакции перед перезапуском. Исторический сценарий с наследованием rollback воспроизведён на оригинальном EXE; подтверждение владельца относится к успешному обновлению/работе, не к отдельному новому тесту Vulkan GGUF.
+- [Stable Preflight 51946404129](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51946404129) PASS (publish skipped); [Stable Promotion 51946686157](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51946686157) PASS. [Stable/latest](https://github.com/dreamkinRU/drmBuildManager/releases/tag/latest) v0.1.20, [Preview](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview) v0.1.20. SHA-256 всех 4 публичных файлов совпали между каналами; EXE `e919a34b3e16a0d4246adece958ee4c6f5939467b441e139f3b369f4dd9c8cf5`. Реальная кнопка Stable 0.1.18 → 0.1.20, перезапуск, сохранность данных, отсутствие повторного обновления PASS. Компиляций Builder и Studio при продвижении — 0.
+- Доказательства: [принятый артефакт 17911016561](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51943848865/artifacts/17911016561), [Stable delivery 17910898436](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51946686157/artifacts/17910898436), [резервная копия 0.1.18 17911672427](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51946686157/artifacts/17911672427). Локальный rollback fixture PASS; фактический сетевой аварийный rollback не был необходим и не доказан.
+- Текущая физическая Vulkan/GGUF приёмка модульного Studio 745 не подтверждена отдельно. Исторические подтверждения не переносить автоматически. Не считать импорт/запуск готового модульного пакета доказательством независимой локальной компиляции его частей.
 
 Исторические снимки ниже не являются текущими статусами.
 
-## Утверждённая программа развития — 25.12.2026
+## Утверждённая программа развития — 26.12.2026
 
-Владелец согласовал пять направлений. База `b3831bfa`, Stable/Preview v0.1.18. Закрытые работы не повторять.
+Порядок направлений согласован владельцем 25.12.2026. Завершённые работы не повторять.
 
-1. **Modular Build Graph — ACTIVE.** Сверить актуальные контракты Studio; независимые Runtime и Shader, безопасный порядок и параллелизм. Приёмка: изменение одного модуля не вызывает необоснованной пересборки других; прежние профили совместимы.
-2. **Instant Build — WAIT.** Оптимизировать измеренный критический путь Toolchain; ориентир Smart Skip 1000 мс против исторических 3198 мс в сопоставимых условиях, без ослабления SHA-256.
+1. **Modular Build Graph — PARTIAL / ACTIVE.** Этап A (проверенный импорт 13 закреплённых активов Studio Preview 745, отдельный профиль, Legacy совместим, GUI launch, доставка Builder) — CLOSED. Этап B (активация локального компонентного графа и доказательство избирательной сборки) — NEXT, критерии ниже.
+2. **Instant Build — WAIT.** Оптимизировать измеренный критический путь Toolchain; ориентир Smart Skip 1000 мс против исторических 3198 мс в сопоставимых условиях, без ослабления SHA-256. Не начинать новый бенчмарк до готовности маршрута этапа B.
 3. **Environment Doctor — WAIT.** Предварительная диагностика, адресное восстановление, общий контекст Toolchain. Приёмка: моделируемые отказы обнаруживаются до компиляции, исправные кэши сохраняются.
 4. **Build Intelligence — WAIT.** План до сборки, причины cache hit/miss, локальная история и прогноз по измерениям. Использовать существующие receipts, manifests и stepTimings.
 5. **Release Control Center — WAIT.** Интегрировать существующие CI, артефакты, каналы и Stable Promotion в Unified Workspace. Приёмка: привязка к HEAD, Zero Rebuild, Stable только по разрешению владельца.
 
-Порядок +1 → +2 → +3 → +4 → +5; совместимые изменения объединять. Windows 10, Portable-only, Cache First, CAS force=false, отдельные рабочие PR, без запуска независимых исполнителей. Целевой показатель 1000 мс — ориентир, не подтверждённый результат. Расширение за пределы двух существующих проектов не входит в текущую приёмку.
+Windows 10, Portable-only, Cache First, CAS force=false, отдельные рабочие PR, без запуска независимых исполнителей. Целевой показатель 1000 мс — ориентир, не подтверждённый результат. Не расширять обязательный scope за пределы двух проектов.
+
+## Следующая продуктовая задача — Modular Build Graph B ([#45](https://github.com/dreamkinRU/drmBuildManager/issues/45))
+
+**Цель:** настоящий локальный профиль Studio с независимо отслеживаемыми frontend/runtime/shader/desktop и избирательной сборкой, а не повторная проверка готового импорта.
+
+- Фактический разрыв: `profiles/drmllmstudio-modular-745/profile.json` содержит единственный process-step `acquire_release` без `component`. `Graph::new` в `portable-next/src/build_graph.rs` при всех пустых component возвращает `None`; модульный граф не используется этим профилем. Существующий адаптер уже проверяет и переиспользует закреплённые файлы по SHA-256. Это успешный маршрут доставки, не локальная независимая компиляция.
+- Сверить реальные поддерживаемые команды Studio для отдельных компонентов на выбранной закреплённой ревизии (live Studio main на 26.12.2026: `fe4852bc89dc00c4fbc6fb9a6e8c07b1c45f2b68`; PR317 merged). Не изменять Studio, Shader Freeze и принятый импорт 745; не выдавать вымышленные команды за поддерживаемые. Если контракт независимого Shader отсутствует, отметить конкретный внешний блокер и реализовать только доказанные компоненты.
+- Добавить отдельный локальный модульный профиль/маршрут с реальными component-steps и receipts; оставить Legacy и импорт 745 без изменений. Подключить граф к GUI Builder. Перед запуском проверять полные хеши необходимых outputs, зависимости Runtime→Shader и frontend/runtime/shader→Desktop, бюджет Runtime. Сохранять кэши.
+- **Приёмка:** фактический профиль даёт `Graph::new = Some`, команды строят/формируют реальные выходы с корректными SHA-256; изменение известного frontend-only входа не пересобирает Runtime/Shader; изменение Shader не инвалидирует независимые Frontend/Runtime при неизменных входах и контракте; Runtime-инвалидация затрагивает зависимые Shader/Desktop; tamper вызывает отказ/безопасное восстановление; повторный запуск подтверждает cache-hit (без лишней компиляции); реальный GUI запускает проверенный Desktop. Legacy и импорт 745 не ломаются. При отсутствии поддержки раздельного билда — статус PARTIAL, не подменять импортом прежнего комплекта.
+- Один целевой цикл Fast/Production на рабочем PR после реализации; не перезапускать историческую регрессию updater или уже принятую доставку 745 без изменения соответствующего кода. Stable v0.1.20 не изменять.
+
+## 25.12.2026 — исторический снимок Stable/Preview v0.1.18
+
+Stable и Preview v0.1.18 были опубликованы; физическая приёмка владельцем подтверждена в [PR #43](https://github.com/dreamkinRU/drmBuildManager/pull/43#issuecomment-8066819748). Принятый HEAD `d635ced4`, squash merge `7b2011c6`. [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327817), [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51780327875), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51782877258), [Stable Promotion](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51789469016) — PASS. SHA-256 4/4 совпали; реальное сетевое обновление 0.1.17 → 0.1.18 и доставка без пересборки подтверждены.
 
 ## 25.12.2026 — Smart Skip, кандидат v0.1.18
 
@@ -38,7 +58,7 @@ drmLLMstudio, проверенную ревизию, собрать только
 целевой Windows 10. Portable-only; NSIS, универсальный CLI и произвольные
 проекты исключены из обязательного MVP. Legacy .NET/NSIS остаются историей.
 
-## Текущее состояние (23.12.2026)
+## Снимок состояния (23.12.2026, исторический)
 
 - По явному решению владельца PR #26 влит в `main`: merge-коммит `6566362`,
   head `af45ecb` (линия Preview v0.1.3→v0.1.7). Post-merge Fast на `main`:
@@ -154,7 +174,7 @@ drmLLMstudio, проверенную ревизию, собрать только
 [Windows 10 — точные шаги и доказательства](docs/WINDOWS10_ACCEPTANCE.md).
 После фактического теста владельца только он выставляет итоговый вердикт.
 
-## Очередь приёмки
+## Историческая очередь приёмки MVP (не текущая программа развития)
 
 | Stage | Реализация / критерий | Gate |
 |---|---|---|
