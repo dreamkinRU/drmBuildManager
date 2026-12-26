@@ -12,12 +12,41 @@ permissions:
 jobs:
   native:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
+      - name: Validate impact classification and evidence reuse guards
+        shell: pwsh
+        run: |
+          python tests/packaging/test_ci_native_impact.py
+          if ($LASTEXITCODE -ne 0) { throw 'CI classifier tests failed' }
+          node --test tests/packaging/test_ci_reuse_pr.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'CI artifact-reuse tests failed' }
+      - name: Reuse previous acceptance only for verified unchanged product inputs
+        id: reuse
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const findEvidence = require(process.env.GITHUB_WORKSPACE + '/tests/packaging/ci_reuse_pr.cjs')
+            let result
+            try {
+              result = await findEvidence({github, context, exec, workflow: '.github/workflows/local-modular.yml', artifactKind: 'native'})
+            } catch (error) {
+              core.warning('CI reuse lookup unavailable; fail closed and run full checks: ' + String(error))
+              result = {reuse:false, reason:'Lookup failed'}
+            }
+            core.setOutput('reuse', String(result.reuse))
+            core.info('Scoped acceptance: ' + JSON.stringify(result))
+            if (result.reuse) {
+              core.notice('Verified prior acceptance from run ' + result.runId + '; native/product inputs unchanged')
+              await core.summary.addRaw('Reusing successful ' + result.artifact + ' from run ' + result.runId +
+                ' at ' + result.baseline + '; current HEAD is metadata/CI-only. No Studio recompile.').write()
+            }
       - name: Find successful Fast artifact for this revision
+        if: steps.reuse.outputs.reuse != 'true'
         id: producer
         uses: actions/github-script@v8
         with:
@@ -49,18 +78,21 @@ jobs:
             }
             throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
       - uses: actions/download-artifact@v7
+        if: steps.reuse.outputs.reuse != 'true'
         with:
           github-token: ${{ github.token }}
           run-id: ${{ steps.producer.outputs.run }}
           name: ${{ steps.producer.outputs.name }}
           path: builder-output
       - name: Verify Fast checksum before execution
+        if: steps.reuse.outputs.reuse != 'true'
         shell: pwsh
         run: |
           $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
           if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
           "Reused Builder from Fast ${{ steps.producer.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
       - name: Pinned Studio checkout and toolchain
+        if: steps.reuse.outputs.reuse != 'true'
         shell: pwsh
         run: |
           $pin=Get-Content tools/modular/studio-preview-745.json -Raw | ConvertFrom-Json
@@ -73,12 +105,15 @@ jobs:
           "DBM_CI_GUI_PROFILE=drmllmstudio-modular-local" >> $env:GITHUB_ENV
           "STUDIO_NODE=$((Get-Content (Join-Path $workspace '.github/ci/node-version') -Raw).Trim())" >> $env:GITHUB_ENV
       - uses: actions/setup-node@v5
+        if: steps.reuse.outputs.reuse != 'true'
         with:
           node-version: ${{ env.STUDIO_NODE }}
       - name: Bootstrap MSVC x64
+        if: steps.reuse.outputs.reuse != 'true'
         shell: pwsh
         run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
       - name: Launch locally compiled Desktop and frozen components through Builder GUI
+        if: steps.reuse.outputs.reuse != 'true'
         shell: pwsh
         run: |
           $root=(Resolve-Path builder-output).Path
@@ -97,7 +132,7 @@ jobs:
           if ($cold.sha256 -ne $warm.sha256) { throw 'Warm executable SHA mismatch' }
           if (git -C $env:DBM_CI_GUI_WORKSPACE status --porcelain --untracked-files=no) { throw 'Tracked Studio sources changed' }
       - uses: actions/upload-artifact@v6
-        if: always()
+        if: always() && steps.reuse.outputs.reuse != 'true'
         with:
           name: local-modular-native-evidence
           path: |

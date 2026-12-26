@@ -41,6 +41,33 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Validate impact classification and evidence reuse guards
+        shell: pwsh
+        run: |
+          python tests/packaging/test_ci_native_impact.py
+          if ($LASTEXITCODE -ne 0) { throw 'CI classifier tests failed' }
+          node --test tests/packaging/test_ci_reuse_pr.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'CI artifact-reuse tests failed' }
+      - name: Reuse previous acceptance only for verified unchanged product inputs
+        id: reuse
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const findEvidence = require(process.env.GITHUB_WORKSPACE + '/tests/packaging/ci_reuse_pr.cjs')
+            let result
+            try {
+              result = await findEvidence({github, context, exec, workflow: '.github/workflows/portable-next.yml', artifactKind: 'builder'})
+            } catch (error) {
+              core.warning('CI reuse lookup unavailable; fail closed and run full checks: ' + String(error))
+              result = {reuse:false, reason:'Lookup failed'}
+            }
+            core.setOutput('reuse', String(result.reuse))
+            core.info('Scoped acceptance: ' + JSON.stringify(result))
+            if (result.reuse) {
+              core.notice('Verified prior acceptance from run ' + result.runId + '; native/product inputs unchanged')
+              await core.summary.addRaw('Reusing successful ' + result.artifact + ' from run ' + result.runId +
+                ' at ' + result.baseline + '; current HEAD is metadata/CI-only. No Studio recompile.').write()
+            }
       - name: Parse native GUI acceptance script before compiling
         shell: pwsh
         run: |
@@ -71,6 +98,11 @@ jobs:
             $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|ui/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/(native|packaging)/|^\.github/(workflows|actions)/' })
           } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             $required=[bool](ConvertFrom-Json '${{ inputs.regression }}')
+          }
+          if ('${{ steps.reuse.outputs.reuse }}' -eq 'true') {
+            $required=$false
+            $toolchain=$false
+            Write-Host 'Scoped Fast: previously proven native regressions reused; retain Builder binary hash check'
           }
           "regression=$($required.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "toolchain=$($toolchain.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
