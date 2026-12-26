@@ -1862,60 +1862,88 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
         report("timing",format!("Performance: toolchain hash {label} {} ms",started.elapsed().as_millis()),0);
         result
     };
-    let mut versions=std::collections::BTreeMap::new();
     let required=build.prerequisites.get("rust").map(String::as_str).ok_or("Профиль не содержит версию Rust")?;
-    let (rust,cargo,standalone)=select_rust_invocation(required,|exe,args|probe(exe,args))?;
+    // Each group reads the already assembled environment. Resolve the real tools
+    // and hash their bytes on every invocation, even when Smart Skip will hit.
+    // Wait for EVERY group before returning an error; no detached verification.
+    let (rust_result,git_result,msvc_result,node_result,vulkan_result,clang_result)=std::thread::scope(|scope|{
+        let rust=scope.spawn(||select_rust_invocation(required,|exe,args|probe(exe,args)));
+        let git=scope.spawn(||probe("git",&["--version"]));
+        let msvc=scope.spawn(||->Result<(PathBuf,String),String>{
+            let cl=resolve_env_exe(env,"cl.exe").ok_or("MSVC x64: cl.exe не найден после активации Visual Studio. Проверьте компонент C++ Build Tools (MSVC x64/x86) и журнал MSVC/vswhere выше.")?;
+            let sha=timed_hash("msvc",&cl)?;
+            Ok((cl,sha))
+        });
+        let node=scope.spawn(||->Result<Option<(String,Vec<(&str,Result<String,String>)>)>,String>{
+            let Some(node_file)=build.prerequisites.get("nodeVersionFile") else{return Ok(None)};
+            let expected=std::fs::read_to_string(safe_relative(root,node_file)?).map_err(|e|e.to_string())?;
+            let actual=probe("node",&["--version"])?;
+            if actual.trim_start_matches('v')!=expected.trim().trim_start_matches('v'){
+                return Err(format!("Нужен Node.js {}, обнаружен {actual}. Установите указанную версию Node.js.",expected.trim()))
+            }
+            // These four probes are independent; join all before returning.
+            let results=std::thread::scope(|inner|{
+                let handles=["npm.cmd","python","cmake","ninja"].into_iter()
+                    .map(|tool|(tool,inner.spawn(move ||probe(tool,&["--version"]))))
+                    .collect::<Vec<_>>();
+                handles.into_iter().map(|(tool,handle)|{
+                    let result=handle.join().unwrap_or_else(|_|Err(format!("Проверка {tool}: поток завершился аварийно")));
+                    (tool,result)
+                }).collect::<Vec<_>>()
+            });
+            Ok(Some((actual,results)))
+        });
+        let vulkan=scope.spawn(||->Result<Option<String>,String>{
+            let Some(expected)=build.prerequisites.get("vulkanSdk") else{return Ok(None)};
+            let sdk=env.iter().find(|(k,_)|k=="VULKAN_SDK").map(|(_,v)|PathBuf::from(v)).ok_or("Vulkan SDK не найден")?;
+            if !valid_vulkan_sdk(&sdk){return Err("Vulkan SDK неполный".into())}
+            // CI compact bundle has its own manifest verification. Other SDKs
+            // retain the exact header and executable-byte SHA checks.
+            let header=std::fs::read_to_string(sdk.join("Include/vulkan/vulkan_core.h")).map_err(|e|e.to_string())?;
+            let patch=expected.rsplit('.').nth(1).ok_or("Неверная версия Vulkan SDK")?;
+            if !header.lines().any(|l|l.split_whitespace().collect::<Vec<_>>()==["#define","VK_HEADER_VERSION",patch]){
+                return Err(format!("Нужен Vulkan SDK {expected}; версия headers не соответствует"))
+            }
+            let sha=timed_hash("glslc",&sdk.join("Bin/glslc.exe"))?;
+            Ok(Some(format!("{} · glslc {sha}",sdk.display())))
+        });
+        let clang=scope.spawn(||->Result<Option<String>,String>{
+            let Some(hint)=build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")) else{return Ok(None)};
+            let clang=discover_clang(hint).ok_or("Libclang не найден")?;
+            let dll=if clang.join("libclang.dll").is_file(){clang.join("libclang.dll")}else{clang.join("clang.dll")};
+            Ok(Some(timed_hash("libclang",&dll)?))
+        });
+        // Joining all verification threads before applying any result preserves
+        // the deterministic failure and final BTreeMap insertion order.
+        let rust=rust.join().unwrap_or_else(|_|Err("Проверка Rust: поток завершился аварийно".into()));
+        let git=git.join().unwrap_or_else(|_|Err("Проверка git: поток завершился аварийно".into()));
+        let msvc=msvc.join().unwrap_or_else(|_|Err("Проверка MSVC: поток завершился аварийно".into()));
+        let node=node.join().unwrap_or_else(|_|Err("Проверка Node: поток завершился аварийно".into()));
+        let vulkan=vulkan.join().unwrap_or_else(|_|Err("Проверка Vulkan: поток завершился аварийно".into()));
+        let clang=clang.join().unwrap_or_else(|_|Err("Проверка libclang: поток завершился аварийно".into()));
+        (rust,git,msvc,node,vulkan,clang)
+    });
+    let mut versions=std::collections::BTreeMap::new();
+    let (rust,cargo,standalone)=rust_result?;
     report("info",format!("Rust mode: {}",if standalone{"portable/standalone (без +toolchain)"}else{"rustup (+toolchain)"}),0);
     versions.insert("rustc".to_owned(),rust);
     versions.insert("cargo".into(),cargo);
-    versions.insert("git".into(),probe("git",&["--version"])?);
-    let cl=resolve_env_exe(env,"cl.exe").ok_or("MSVC x64: cl.exe не найден после активации Visual Studio. Проверьте компонент C++ Build Tools (MSVC x64/x86) и журнал MSVC/vswhere выше.")?;
+    versions.insert("git".into(),git_result?);
+    let (cl,cl_sha)=msvc_result?;
     versions.insert("where.exe".into(),cl.to_string_lossy().into_owned());
-    versions.insert("msvc-sha256".into(),timed_hash("msvc",&cl)?);
+    versions.insert("msvc-sha256".into(),cl_sha);
     for key in ["RUSTFLAGS","CARGO_ENCODED_RUSTFLAGS","CC","CXX","CFLAGS","CXXFLAGS","CARGO_TARGET_DIR","CARGO_BUILD_TARGET","RUSTUP_TOOLCHAIN","CMAKE_PREFIX_PATH","CMAKE_TOOLCHAIN_FILE","RUSTC_WRAPPER","RUSTC_WORKSPACE_WRAPPER"]{
         if let Some(value)=std::env::var_os(key){versions.insert(format!("env:{key}"),value.to_string_lossy().into_owned());}
     }
-    if let Some(node_file)=build.prerequisites.get("nodeVersionFile"){
-        let expected=std::fs::read_to_string(safe_relative(root,node_file)?).map_err(|e|e.to_string())?;
-        let actual=probe("node",&["--version"])?;
-        if actual.trim_start_matches('v')!=expected.trim().trim_start_matches('v'){
-            return Err(format!("Нужен Node.js {}, обнаружен {actual}. Установите указанную версию Node.js.",expected.trim()))
-        }
+    if let Some((actual,results))=node_result?{
         versions.insert("node".into(),actual);
-        // Independent read-only probes: retain the original result order and digest.
-        let results=std::thread::scope(|scope|{
-            let handles=["npm.cmd","python","cmake","ninja"].into_iter()
-                .map(|tool|(tool,scope.spawn(move ||probe(tool,&["--version"]))))
-                .collect::<Vec<_>>();
-            handles.into_iter().map(|(tool,handle)|{
-                let result=handle.join().unwrap_or_else(|_|Err(format!("Проверка {tool}: поток завершился аварийно")));
-                (tool,result)
-            }).collect::<Vec<_>>()
-        });
-        for (tool,result) in results{
-            versions.insert(tool.into(),result?);
-        }
+        for (tool,result) in results{versions.insert(tool.into(),result?);}
     }
-    if let Some(expected)=build.prerequisites.get("vulkanSdk"){
-        let sdk=env.iter().find(|(k,_)|k=="VULKAN_SDK").map(|(_,v)|PathBuf::from(v)).ok_or("Vulkan SDK не найден")?;
-        if !valid_vulkan_sdk(&sdk){return Err("Vulkan SDK неполный".into())}
-        // Compact CI bundle is validated by its SHA manifest in compact-vulkan.ps1;
-        // other SDK installs must expose the expected version in their headers.
-        let header=std::fs::read_to_string(sdk.join("Include/vulkan/vulkan_core.h")).map_err(|e|e.to_string())?;
-        let patch=expected.rsplit('.').nth(1).ok_or("Неверная версия Vulkan SDK")?;
-        if !header.lines().any(|l|l.split_whitespace().collect::<Vec<_>>()==["#define","VK_HEADER_VERSION",patch]){
-            return Err(format!("Нужен Vulkan SDK {expected}; версия headers не соответствует"))
-        }
-        versions.insert("vulkan-sdk".into(),format!("{} · glslc {}",sdk.display(),timed_hash("glslc",&sdk.join("Bin/glslc.exe"))?));
-    }
+    if let Some(sdk)=vulkan_result?{versions.insert("vulkan-sdk".into(),sdk);}
     for (k,v) in env.iter().filter(|(k,_)|!matches!(k.as_str(),"TEMP"|"TMP")){
         versions.insert(format!("env:{k}"),v.to_string_lossy().into_owned());
     }
-    if let Some(hint)=build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
-        let clang=discover_clang(hint).ok_or("Libclang не найден")?;
-        let dll=if clang.join("libclang.dll").is_file(){clang.join("libclang.dll")}else{clang.join("clang.dll")};
-        versions.insert("libclang".into(),timed_hash("libclang",&dll)?);
-    }
+    if let Some(sha)=clang_result?{versions.insert("libclang".into(),sha);}
     // Record tool versions, not the full inherited process environment.
     for (k,v) in versions.iter().filter(|(k,_)|!k.starts_with("env:")){report("toolchain",format!("{k}: {v}"),0);}
     let encoded=serde_json::to_string(&versions).map_err(|e|e.to_string())?;
