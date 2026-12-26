@@ -1523,6 +1523,34 @@ fn msvc_signatures(vc:&Path,env:&[(String,std::ffi::OsString)])->Result<Vec<(Pat
     }).collect()
 }
 #[cfg(windows)]
+fn msvc_cache_matches(previous:&MsvcActivation,vc:&Path,inherited:&[(String,Option<std::ffi::OsString>)],signatures:&[(PathBuf,u64,String)])->bool{
+    previous.vc==vc && previous.inherited==inherited && previous.signatures==signatures
+}
+#[cfg(all(test,windows))]
+#[test]
+fn msvc_activation_cache_invalidates_on_changes(){
+    let root=std::env::temp_dir().join(format!("dbm-msvc-cache-test-{}",std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let vc=root.join("vcvars64.bat");
+    let other=root.join("other-vcvars64.bat");
+    std::fs::write(&vc,b"set A=1").unwrap();
+    let digest=file_sha256(&vc).unwrap();
+    let inherited=vec![("PATH".to_owned(),Some(std::ffi::OsString::from("fixture")))];
+    let signatures=vec![(vc.clone(),7,digest.clone())];
+    let entry=MsvcActivation{vc:vc.clone(),env:Vec::new(),inherited:inherited.clone(),signatures:signatures.clone()};
+    assert!(msvc_cache_matches(&entry,&vc,&inherited,&signatures));
+    assert!(!msvc_cache_matches(&entry,&other,&inherited,&signatures));
+    let changed_env=vec![("PATH".to_owned(),Some(std::ffi::OsString::from("changed")))];
+    assert!(!msvc_cache_matches(&entry,&vc,&changed_env,&signatures));
+    std::fs::write(&vc,b"set A=2").unwrap();
+    let changed=vec![(vc.clone(),7,file_sha256(&vc).unwrap())];
+    assert_ne!(digest,changed[0].2);
+    assert!(!msvc_cache_matches(&entry,&vc,&inherited,&changed));
+    let mut missing=signatures.clone();missing[0].2.clear();
+    assert!(!msvc_cache_matches(&entry,&vc,&inherited,&missing));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+#[cfg(windows)]
 fn msvc_activation_cached(report:&Reporter)->Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>{
     let inherited=msvc_inherited();
     let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
@@ -1530,12 +1558,10 @@ fn msvc_activation_cached(report:&Reporter)->Result<(PathBuf,Vec<(String,std::ff
     if let Some(previous)=previous{
         // Run vswhere every time so a different latest VS installation cannot be hidden.
         if let Ok(vc)=msvc_setup_script(){
-            if vc==previous.vc && previous.inherited==inherited {
-                if let Ok(signatures)=msvc_signatures(&vc,&previous.env){
-                    if signatures==previous.signatures{
+            if let Ok(signatures)=msvc_signatures(&vc,&previous.env){
+                if msvc_cache_matches(&previous,&vc,&inherited,&signatures){
                         report("info","MSVC: in-process activation cache hit; compiler and SDK validation follows".into(),0);
                         return Ok((vc,previous.env))
-                    }
                 }
             }
         }
