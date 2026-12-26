@@ -965,7 +965,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     let mut result=(||->Result<(),String>{
         if build.steps.iter().all(|s|s.component.is_empty()) && !build.outputs.is_empty() &&
             verified_receipt(&project,&profile_id,&profile_sha256,&build).is_err(){
-            let backup=if build.repository.is_some(){root.join("portable-next/target/dbm-backups").join(&run_id)}else{config_file("cache")?.join("backups").join(&run_id)};
+            let backup=if profile_id=="drmllmstudio-modular-745"{root.join("target/dbm-modular-745/backups").join(&run_id)}else if build.repository.is_some(){root.join("portable-next/target/dbm-backups").join(&run_id)}else{config_file("cache")?.join("backups").join(&run_id)};
             for output in &build.outputs {
                 if !output.path.ends_with("/*.exe"){build_graph::quarantine(&root,&output.path,&backup)?;}
             }

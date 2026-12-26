@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $schema = Get-Content (Join-Path $repoRoot 'profiles/drmllmstudio/profile.schema.json') -Raw | ConvertFrom-Json -AsHashtable
-$profilePaths = @('profiles/drmllmstudio/profile.json', 'profiles/drmbuildmanager/profile.json', 'profiles/drmllmstudio-historical/profile.json', 'profiles/drmllmstudio-history-v0-1-16/profile.json')
+$profilePaths = @('profiles/drmllmstudio/profile.json', 'profiles/drmbuildmanager/profile.json', 'profiles/drmllmstudio-historical/profile.json', 'profiles/drmllmstudio-history-v0-1-16/profile.json', 'profiles/drmllmstudio-modular-745/profile.json')
 
 function Assert-Keys($Value, [string[]]$Allowed, [string[]]$Required, [string]$Label) {
     $actual = @($Value.Keys)

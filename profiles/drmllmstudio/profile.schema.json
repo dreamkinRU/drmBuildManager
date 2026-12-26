@@ -155,7 +155,8 @@
               "worker",
               "nsis",
               "portable",
-              "vulkan-probe"
+              "vulkan-probe",
+              "asset"
             ]
           },
           "path": {

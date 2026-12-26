@@ -269,9 +269,14 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   proof.project={name:name(active.workspace),workspace:active.workspace,branch:active.branch,sha:active.sha,origin:active.origin,dirty:active.dirty};
   proof.profile={id:selectedProfile,sha:choice.sourceSha,steps:choice.steps,compatible:choice.compatible};
   proof.projectCount=$('projectCount').textContent;
-  $('runBuild').click();
-  await until(()=>building||['Готово','Ошибка','Ошибка запуска'].includes(lastResult),'GUI build start');
-  await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
+  const modularCase=choice.id==='drmllmstudio-modular-745';
+  const previousConfirm=window.confirm;
+  try{
+   if(modularCase)window.confirm=message=>String(message).startsWith('Профиль закреплён на '+choice.sourceSha.slice(0,12)+';')&&String(message).endsWith('Собрать именно эту историческую ревизию?');
+   $('runBuild').click();
+   await until(()=>building||['Готово','Ошибка','Ошибка запуска'].includes(lastResult),'GUI build start');
+   await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
+  }finally{window.confirm=previousConfirm;}
   const eventLog=$('details').textContent;
   proof.status=lastResult;proof.progress=$('overviewProgress').style.width;
   proof.liveLog=!!$('buildLiveLog').textContent.trim()&&$('buildLiveLog').textContent.includes('Результат:');
@@ -283,7 +288,7 @@ window.__DBM_CI_AUTORUN=async({workspace})=>{
   proof.profileShown=$('profileSummary').textContent;
   proof.projectShown=$('currentName').textContent;
   proof.appUpdateLabel=$('appUpdate').textContent;
-  proof.eventStepCount=(eventLog.match(/ · process (rustc|cargo|npm)/g)||[]).length;
+  proof.eventStepCount=(eventLog.match(modularCase?/ · process python\b/g:/ · process (rustc|cargo|npm)/g)||[]).length;
   proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&proof.liveLog&&proof.buildScreen&&proof.elapsedVisible&&proof.elapsedMs>=0&&proof.stepTimings.length===choice.steps+1&&
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
    eventLog.includes('Результат:')&&(proof.eventStepCount>=1||choice.id==='drmllmstudio')&&

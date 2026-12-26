@@ -18,8 +18,8 @@ fn paths(name: &str) -> &'static [&'static str] {
         "frontend" => &["apps/desktop/dist", "apps/desktop/src-tauri/icons/icon.ico"],
         "worker" => &[".dbm-vk/release/drm-stdio-local-worker.exe", "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"],
         "desktop" => &["apps/desktop/src-tauri/target/release/drmLLMstudio.exe", "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe"],
-        "runtime" => &["runtime-candidate/drm-stdio-local-worker.exe", "runtime-candidate/ggml-base.dll", "runtime-candidate/ggml-cpu.dll", "runtime-candidate/ggml-vulkan.dll", "runtime-candidate/ggml.dll", "runtime-candidate/llama-common.dll", "runtime-candidate/llama.dll"],
-        "shader" => &["runtime-candidate/drm-shaders.pack"],
+        "runtime" => &["target/dbm-modular-745/runtime-candidate/drm-stdio-local-worker.exe", "target/dbm-modular-745/runtime-candidate/ggml-base.dll", "target/dbm-modular-745/runtime-candidate/ggml-cpu.dll", "target/dbm-modular-745/runtime-candidate/ggml-vulkan.dll", "target/dbm-modular-745/runtime-candidate/ggml.dll", "target/dbm-modular-745/runtime-candidate/llama-common.dll", "target/dbm-modular-745/runtime-candidate/llama.dll"],
+        "shader" => &["target/dbm-modular-745/runtime-candidate/drm-shaders.pack"],
         _ => &[],
     }
 }
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn modular_inventory_is_disjoint_and_complete() {
         assert_eq!(paths("runtime").len(),7);
-        assert_eq!(paths("shader"), &["runtime-candidate/drm-shaders.pack"]);
+        assert_eq!(paths("shader"), &["target/dbm-modular-745/runtime-candidate/drm-shaders.pack"]);
         assert!(paths("runtime").iter().all(|p| !paths("shader").contains(p)));
         assert_eq!(paths("worker").len(),2);
     }
