@@ -18,6 +18,8 @@ CI_ONLY = {
     "tests/packaging/test_ci_native_impact.py",
     "tests/packaging/ci_reuse_pr.cjs",
     "tests/packaging/test_ci_reuse_pr.cjs",
+    # UI automation for release delivery, not a native/Builder input.
+    "tests/native/preview-uia.ps1",
 }
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
@@ -53,10 +55,22 @@ def classify(base, head):
         changed = git("diff", "--name-only", "--no-renames", base, head, "--").splitlines()
         if not changed:
             return False, "No changes"
-        unexpected = [p for p in changed if p not in VERSION_PATHS and p not in CI_ONLY
+        unexpected = [p for p in changed if p not in VERSION_PATHS and p not in CI_ONLY and p != ".github/workflows/studio-production.yml"
                       and p not in ("README.md", "ROADMAP.md") and not p.startswith("docs/")]
         if unexpected:
             return False, "Native/product inputs modified: " + ", ".join(unexpected)
+        # Production workflow edits are safe to inherit ONLY if the entire
+        # native build/acceptance job and its triggers remain byte-identical.
+        # The release-only publish job may change without recompiling Studio.
+        release_workflow = ".github/workflows/studio-production.yml"
+        if release_workflow in changed:
+            old_yml = git("show", f"{base}:{release_workflow}")
+            new_yml = git("show", f"{head}:{release_workflow}")
+            split = "\n  publish-preview:\n"
+            if old_yml.count(split) != 1 or new_yml.count(split) != 1:
+                return False, "Production workflow structure cannot be proven"
+            if old_yml.split(split)[0] != new_yml.split(split)[0]:
+                return False, "Production workflow native job or triggers changed"
         before, after = [], []
         for path in VERSION_PATHS:
             v1, d1 = version_and_data(base, path)

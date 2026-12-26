@@ -63,6 +63,26 @@ class ScopeTests(unittest.TestCase):
         (self.root / "tests/packaging/ci_reuse_pr.cjs").write_text("CI helper")
         self.assertTrue(self.decide())
 
+    def test_release_delivery_changes_reuse_if_portable_job_unchanged(self):
+        path = self.root / ".github/workflows/studio-production.yml"
+        path.write_text("name: production\non: pull_request\njobs:\n  portable:\n    steps: []\n  publish-preview:\n    steps: []\n")
+        self.base = self.commit()
+        path.write_text(path.read_text().replace("publish-preview:\n    steps: []", "publish-preview:\n    steps: [publish]"))
+        self.assertTrue(self.decide())
+
+    def test_native_production_workflow_change_requires_rebuild(self):
+        path = self.root / ".github/workflows/studio-production.yml"
+        path.write_text("name: production\non: pull_request\njobs:\n  portable:\n    steps: []\n  publish-preview:\n    steps: []\n")
+        self.base = self.commit()
+        path.write_text(path.read_text().replace("portable:\n    steps: []", "portable:\n    steps: [new build]"))
+        self.assertFalse(self.decide())
+
+    def test_preview_delivery_uia_is_not_native_compilation_input(self):
+        path = self.root / "tests/native/preview-uia.ps1"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("Find button for v0.1.21")
+        self.assertTrue(self.decide())
+
     def test_source_change_never_reuses(self):
         self.version("0.1.21")
         (self.root / "portable-next/ui").mkdir()
