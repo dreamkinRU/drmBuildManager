@@ -1085,7 +1085,7 @@ fn decode_output(bytes:&[u8])->String{
             0xC0..=0xDF=>char::from_u32(0x0410+(b-0xC0)as u32).unwrap_or('\u{FFFD}'),
             0xE0..=0xFF=>char::from_u32(0x0430+(b-0xE0)as u32).unwrap_or('\u{FFFD}'),
             0xA8=>'Ё',0xB8=>'ё',
-            _=>(b as char)
+            _=> b as char
         }).collect::<String>())
     }
 }
@@ -2097,7 +2097,7 @@ struct OutputInfo{bytes:Option<u64>,mode:Option<String>}
 #[tauri::command]
 async fn output_info(workspace:String,profile_id:String)->Result<OutputInfo,String>{
  tauri::async_runtime::spawn_blocking(move||{
- let (exe,build)=existing_output(workspace,profile_id)?;
+ let (exe,_build)=existing_output(workspace,profile_id)?;
  let bytes=std::fs::metadata(&exe).ok().filter(|m|m.is_file()).map(|m|m.len());
  let mode=Some(if load_settings()?.production_build{"Production".into()}else{"Fast".into()});
  Ok(OutputInfo{bytes,mode})
