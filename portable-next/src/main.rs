@@ -1503,6 +1503,14 @@ fn msvc_file_signature(path:&Path)->Result<(PathBuf,u64,String),String>{
     Ok((path.to_path_buf(),meta.len(),file_sha256(path)?))
 }
 #[cfg(windows)]
+fn msvc_optional_signature(path:&Path)->Result<(PathBuf,u64,String),String>{
+    match std::fs::metadata(path){
+        Ok(meta) if meta.is_file()=>Ok((path.to_path_buf(),meta.len(),file_sha256(path)?)),
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>Ok((path.to_path_buf(),0,String::new())),
+        other=>Err(format!("MSVC optional cache file {}: {:?}",path.display(),other))
+    }
+}
+#[cfg(windows)]
 fn msvc_signatures(vc:&Path,env:&[(String,std::ffi::OsString)])->Result<Vec<(PathBuf,u64,String)>,String>{
     let vswhere=PathBuf::from(std::env::var_os("ProgramFiles(x86)").ok_or("ProgramFiles(x86) не задан")?)
         .join("Microsoft Visual Studio/Installer/vswhere.exe");
@@ -1510,18 +1518,21 @@ fn msvc_signatures(vc:&Path,env:&[(String,std::ffi::OsString)])->Result<Vec<(Pat
     let link=cl.with_file_name("link.exe");
     let vc_dir=vc.parent().ok_or("vcvars64 parent missing")?;
     let vcinstall=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("VCINSTALLDIR")).map(|(_,v)|PathBuf::from(v));
-    let sdk=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("WindowsSdkDir")).map(|(_,v)|PathBuf::from(v));
-    let mut files=vec![vswhere,vc.to_path_buf(),vc_dir.join("vcvarsall.bat"),cl,link];
+    let sdk=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("WindowsSdkDir")).map(|(_,v)|PathBuf::from(v)).ok_or("WindowsSdkDir missing")?;
+    let sdk_version=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("WindowsSDKVersion"))
+        .map(|(_,v)|v.to_string_lossy().trim_matches(['\\','/']).to_owned()).filter(|v|!v.is_empty()).ok_or("WindowsSDKVersion missing")?;
+    let mut required=vec![vswhere,vc.to_path_buf(),vc_dir.join("vcvarsall.bat"),cl,link,sdk.join("Include").join(sdk_version).join("um/windows.h")];
+    let mut optional=Vec::new();
     if let Some(dir)=vcinstall{
-        files.push(dir.join("Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"));
-        files.push(dir.join("Auxiliary/Build/Microsoft.VCToolsVersion.v143.default.txt"));
-        files.push(dir.join("Auxiliary/Build/vcvarsall.bat"));
+        optional.push(dir.join("Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"));
+        optional.push(dir.join("Auxiliary/Build/Microsoft.VCToolsVersion.v143.default.txt"));
     }
-    if let Some(dir)=sdk{
-        files.push(dir.join("Include").join("um").join("windows.h"));
-    }
-    files.sort();files.dedup();
-    files.into_iter().map(|path|msvc_file_signature(&path)).collect()
+    required.sort();required.dedup();
+    optional.sort();optional.dedup();
+    let mut result=required.iter().map(|path|msvc_file_signature(path)).collect::<Result<Vec<_>,_>>()?;
+    result.extend(optional.iter().map(|path|msvc_optional_signature(path)).collect::<Result<Vec<_>,_>>()?);
+    result.sort_by(|a,b|a.0.cmp(&b.0));
+    Ok(result)
 }
 #[cfg(windows)]
 fn msvc_cache_matches(previous:&MsvcActivation,vc:&Path,inherited:&[(String,Option<std::ffi::OsString>)],signatures:&[(PathBuf,u64,String)])->bool{
@@ -1549,6 +1560,12 @@ fn msvc_activation_cache_invalidates_on_changes(){
     assert!(!msvc_cache_matches(&entry,&vc,&inherited,&changed));
     let mut missing=signatures.clone();missing[0].2.clear();
     assert!(!msvc_cache_matches(&entry,&vc,&inherited,&missing));
+    let absent=root.join("optional-missing.txt");
+    let missing_optional=msvc_optional_signature(&absent).unwrap();
+    assert_eq!(missing_optional.1,0);
+    assert!(missing_optional.2.is_empty());
+    std::fs::write(&absent,b"appeared").unwrap();
+    assert_ne!(missing_optional,msvc_optional_signature(&absent).unwrap());
     std::fs::remove_file(&vc).unwrap();
     assert!(msvc_file_signature(&vc).is_err(),"missing MSVC script must invalidate the cache");
     std::fs::remove_dir_all(&root).unwrap();
