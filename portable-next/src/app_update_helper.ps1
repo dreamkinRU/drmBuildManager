@@ -46,7 +46,9 @@ function Move-WithRetry([string]$Source, [string]$Target) {
     $lastError = $null
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         try {
-            if ([IO.File]::Exists($Target)) { [IO.File]::Replace($Source, $Target, [string]$null) } else { [IO.File]::Move($Source, $Target) }
+            if ([IO.File]::Exists($Target)) { [IO.File]::Replace($Source, $Target, ($Target + '.atomic-backup')) } else { [IO.File]::Move($Source, $Target) }
+            # The journal owns rollback copies; discard the extra File.Replace backup only after a successful swap.
+            if ([IO.File]::Exists($Target + '.atomic-backup')) { [IO.File]::Delete($Target + '.atomic-backup') }
             return
         } catch {
             $lastError = $_
