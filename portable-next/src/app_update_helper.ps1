@@ -269,7 +269,12 @@ try {
     $phase = 'rolled-back'
     Save-Journal
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-    Start-Process -FilePath (Join-Path $root 'drmbuildmanager.exe') -WorkingDirectory $root -ErrorAction SilentlyContinue
+    try {
+        Assert-NoOtherBuilder
+        Start-Process -FilePath (Join-Path $root 'drmbuildmanager.exe') -WorkingDirectory $root -ErrorAction Stop
+    } catch {
+        [Console]::Error.WriteLine("Relaunch after failed update skipped: $($_.Exception.Message)")
+    }
     exit 1
 }
 Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
