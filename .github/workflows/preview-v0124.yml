@@ -1,0 +1,54 @@
+name: Publish pinned Builder Preview v0.1.24
+on:
+  push:
+    branches: [release/stable-promotion]
+    paths:
+      - release/preview-request.json
+      - release/scripts/publish-preview-0124.ps1
+      - .github/workflows/preview-v0124.yml
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: preview-v0124-publication
+  cancel-in-progress: false
+jobs:
+  preview:
+    if: github.actor == 'dreamkinRU' && github.ref == 'refs/heads/release/stable-promotion'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51997225181
+          name: builder-preview-update-5e354e6ddc28a393d5bcede6844cb5042669fe28
+          path: candidate-channel
+      - name: Pinned CI, exact-source-tree, manifest and baseline preflight
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./release/scripts/publish-preview-0124.ps1
+      - name: Durable previous Preview backup before release mutation
+        uses: actions/upload-artifact@v6
+        with:
+          name: preview-v0124-backup-${{ github.run_id }}
+          path: |
+            preview-backup/
+            preview-evidence.json
+          if-no-files-found: error
+      - name: Publish accepted Preview and verify downloaded bytes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./release/scripts/publish-preview-0124.ps1 -Publish
+      - name: Save preview publication evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: preview-v0124-evidence-${{ github.run_id }}
+          path: |
+            preview-evidence.json
+            preview-published/update.json
+          if-no-files-found: warn

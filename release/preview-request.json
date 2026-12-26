@@ -1,0 +1,15 @@
+{
+  "version": "0.1.24",
+  "sourceSha": "5e354e6ddc28a393d5bcede6844cb5042669fe28",
+  "mainSha": "bece263686ca62e02d5850cab0f64010c0c8d534",
+  "sourceTree": "72e4bc2a17b8d5d7956a41cbc67fe19dd188f690",
+  "exeSha256": "082d3524c1b3609be307bc67b0a27fcbe8f66910cc2915de7f8d33f990bdb2f3",
+  "stableId": 489324751,
+  "previewId": 491240609,
+  "baselineVersion": "0.1.23",
+  "baselinePreviewManifestSha256": "5f9c7e570479137dc1f297b640bce2f5c89cc3154e2f42b790462fe2b34d046a",
+  "fastRun": 51997225196,
+  "nativeRun": 51997225181,
+  "mainFastRun": 52002129696,
+  "publish": true
+}
