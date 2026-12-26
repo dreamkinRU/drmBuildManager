@@ -1497,6 +1497,12 @@ fn msvc_inherited()->Vec<(String,Option<std::ffi::OsString>)>{
        .into_iter().map(|k|(k.to_owned(),std::env::var_os(k))).collect()
 }
 #[cfg(windows)]
+fn msvc_file_signature(path:&Path)->Result<(PathBuf,u64,String),String>{
+    let meta=std::fs::metadata(path).map_err(|e|format!("MSVC cache file unavailable {}: {e}",path.display()))?;
+    if !meta.is_file(){return Err(format!("MSVC cache file unavailable: {}",path.display()))}
+    Ok((path.to_path_buf(),meta.len(),file_sha256(path)?))
+}
+#[cfg(windows)]
 fn msvc_signatures(vc:&Path,env:&[(String,std::ffi::OsString)])->Result<Vec<(PathBuf,u64,String)>,String>{
     let vswhere=PathBuf::from(std::env::var_os("ProgramFiles(x86)").ok_or("ProgramFiles(x86) не задан")?)
         .join("Microsoft Visual Studio/Installer/vswhere.exe");
@@ -1515,12 +1521,7 @@ fn msvc_signatures(vc:&Path,env:&[(String,std::ffi::OsString)])->Result<Vec<(Pat
         files.push(dir.join("Include").join("um").join("windows.h"));
     }
     files.sort();files.dedup();
-    files.into_iter().map(|path|{
-        // A missing optional version file is represented explicitly and not silently ignored.
-        if !path.is_file(){return Ok((path,0,String::new()))}
-        let meta=std::fs::metadata(&path).map_err(|e|format!("MSVC metadata {}: {e}",path.display()))?;
-        Ok((path.clone(),meta.len(),file_sha256(&path)?))
-    }).collect()
+    files.into_iter().map(|path|msvc_file_signature(&path)).collect()
 }
 #[cfg(windows)]
 fn msvc_cache_matches(previous:&MsvcActivation,vc:&Path,inherited:&[(String,Option<std::ffi::OsString>)],signatures:&[(PathBuf,u64,String)])->bool{
@@ -1548,6 +1549,8 @@ fn msvc_activation_cache_invalidates_on_changes(){
     assert!(!msvc_cache_matches(&entry,&vc,&inherited,&changed));
     let mut missing=signatures.clone();missing[0].2.clear();
     assert!(!msvc_cache_matches(&entry,&vc,&inherited,&missing));
+    std::fs::remove_file(&vc).unwrap();
+    assert!(msvc_file_signature(&vc).is_err(),"missing MSVC script must invalidate the cache");
     std::fs::remove_dir_all(&root).unwrap();
 }
 #[cfg(windows)]
