@@ -46,14 +46,14 @@ function Move-WithRetry([string]$Source, [string]$Target) {
     $lastError = $null
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         try {
-            Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
+            if ([IO.File]::Exists($Target)) { [IO.File]::Replace($Source, $Target, $null) } else { [IO.File]::Move($Source, $Target) }
             return
         } catch {
             $lastError = $_
             Start-Sleep -Milliseconds 250
         }
     }
-    throw $lastError
+    throw "Atomic replacement failed: $Source -> $Target : $lastError"
 }
 function Get-UpdateSha256([string]$Path) {
     $algorithm = [System.Security.Cryptography.SHA256]::Create()
@@ -92,6 +92,13 @@ function Read-Journal {
     if ($state.schemaVersion -ne 1) { throw 'Unsupported update journal schema' }
     return $state
 }
+function Assert-NoOtherBuilder {
+    $expected = [IO.Path]::GetFullPath((Join-Path $root 'drmbuildmanager.exe'))
+    foreach ($proc in @(Get-Process -Name drmbuildmanager -ErrorAction SilentlyContinue)) {
+        if (!$proc.Path) { throw "Cannot verify Builder process $($proc.Id); close all Builder instances" }
+        if ([IO.Path]::GetFullPath($proc.Path) -eq $expected) { throw "Builder process $($proc.Id) still owns installed EXE; exit all instances" }
+    }
+}
 function Restore-Files {
     $restoreFailed = $false
     foreach ($relative in @($touched.Keys)) {
@@ -103,9 +110,11 @@ function Restore-Files {
                 $saved = $validBackup[$relative]
                 if (!$saved) { throw "Missing verified backup: $relative" }
                 if (!$backupHashes[$relative] -or (Get-UpdateSha256 $saved) -ne $backupHashes[$relative]) { throw "Backup SHA-256 mismatch: $relative" }
+                if ([IO.File]::Exists($target) -and (Get-UpdateSha256 $target) -eq $backupHashes[$relative]) { continue }
                 $pending = $target + '.restore'
                 Copy-WithRetry $saved $pending
                 Assert-SameContent $saved $pending
+                if ($relative -eq 'drmbuildmanager.exe') { Assert-NoOtherBuilder }
                 Move-WithRetry $pending $target
                 Assert-SameContent $saved $target
             } elseif (Test-Path -LiteralPath $target) {
@@ -163,13 +172,15 @@ try {
             }
             foreach ($relative in @($state.files | Where-Object { $_ })) {
                 Assert-RelativePath $relative
+                if ($relative -notin $allowed) { throw "Unexpected path in update journal: $relative" }
                 foreach ($suffix in '.new','.restore') {
                     $pending = (Join-Path $root $relative) + $suffix
                     if (Test-Path -LiteralPath $pending -PathType Leaf) { Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue }
                 }
             }
-            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop
             try {
+                Assert-NoOtherBuilder
                 Start-Process -FilePath (Join-Path $root 'drmbuildmanager.exe') -WorkingDirectory $root -ErrorAction Stop
             } catch {
                 [Console]::Error.WriteLine("Relaunch after recovery failed: $($_.Exception.Message)")
@@ -194,6 +205,7 @@ try {
         if ([DateTime]::UtcNow -gt $deadline) { throw 'Application did not exit before the update deadline' }
         Start-Sleep -Milliseconds 300
     }
+    Assert-NoOtherBuilder
     foreach ($relative in $files) {
         Assert-RelativePath $relative
         $source = Join-Path (Join-Path $stage 'new') $relative
@@ -227,6 +239,7 @@ try {
         $touched[$relative] = $true
         $phase = 'apply'
         Save-Journal
+        if ($relative -eq 'drmbuildmanager.exe') { Assert-NoOtherBuilder }
         Move-WithRetry $pending $target
         Assert-SameContent $source $target
     }
