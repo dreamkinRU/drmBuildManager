@@ -1773,7 +1773,9 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 if !current_group.is_empty() && !group_cached{graph.finish(&current_group,std::mem::take(&mut group_key))?;}
                 current_group=step.component.clone();
                 let cache_started=std::time::Instant::now();
-                (group_key,group_cached)=graph.start(&current_group,&build.steps)?;
+                let reason;
+                (group_key,group_cached,reason)=graph.start(&current_group,&build.steps)?;
+                report("info",format!("Cache decision: {}: {}",current_group,reason),i+1);
                 report("timing",format!("Performance: component {} cache decision {} ms; hit={}",current_group,cache_started.elapsed().as_millis(),group_cached),i+1);
             }
         }

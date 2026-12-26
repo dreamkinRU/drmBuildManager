@@ -175,7 +175,7 @@ impl Graph {
         }
         Ok(result)
     }
-    pub(crate) fn start(&mut self, name:&str, steps:&[BuildStep]) -> Result<(String,bool),String> {
+    pub(crate) fn start(&mut self, name:&str, steps:&[BuildStep]) -> Result<(String,bool,String),String> {
         let deps:Vec<String>=if name=="desktop" {
             (if self.modular { &["frontend","runtime","shader"][..] } else { &["frontend","worker"][..] }).iter().map(|n|self.records.get(*n).ok_or("Missing component dependency".to_string())
                 .and_then(|r|serde_json::to_vec(r).map(|v|digest(&v)).map_err(|e|e.to_string()))).collect::<Result<_,_>>()?
@@ -183,13 +183,24 @@ impl Graph {
             vec![digest(&serde_json::to_vec(self.records.get("runtime").ok_or("Missing runtime dependency")?).map_err(|e|e.to_string())?)]
         }else{Vec::new()};
         let key=key(name,&self.tree,steps,&self.env,&deps,self.modular)?;
-        let matched=self.records.get(name).is_some_and(|r|r.key==key && self.outputs(name).is_ok_and(|v|v==r.outputs));
+        let (matched,reason)=match self.records.get(name) {
+            None=>(false,"receipt missing".to_owned()),
+            Some(r) if r.key!=key=>(false,format!("input key changed: {} -> {}",r.key,key)),
+            Some(r)=>match self.outputs(name) {
+                Ok(v) if v==r.outputs=>(true,if self.production {"Production requires execution".into()}else{"verified inputs and outputs".into()}),
+                Ok(v)=>{
+                    let changed=r.outputs.keys().chain(v.keys()).filter(|p|r.outputs.get(*p)!=v.get(*p)).min();
+                    (false,format!("output digest changed: {}",changed.map(String::as_str).unwrap_or("unknown")))
+                }
+                Err(e)=>(false,format!("output verification failed: {e}")),
+            },
+        };
         if !matched {
             self.records.remove(name);
             self.save()?; // invalidate before touching any output
             for p in self.component_paths(name) { quarantine(&self.root,p,&self.backup)?; }
         }
-        Ok((key,matched && !self.production))
+        Ok((key,matched && !self.production,reason))
     }
     pub(crate) fn finish(&mut self,name:&str,key:String) -> Result<(),String> {
         let outputs=self.outputs(name)?;
@@ -238,14 +249,14 @@ mod tests {
             ],"outputs":[]
         })).unwrap();
         let mut graph=Graph::new(&temp,&profile,"tools".into(),false).unwrap().unwrap();
-        let (key,hit)=graph.start("frontend",&profile.steps).unwrap();assert!(!hit);
+        let (key,hit,reason)=graph.start("frontend",&profile.steps).unwrap();assert!(!hit);assert_eq!(reason,"receipt missing");
         for file in ["apps/desktop/dist/index.html","apps/desktop/src-tauri/icons/icon.ico"] {
             let path=temp.join(file);fs::create_dir_all(path.parent().unwrap()).unwrap();fs::write(path,b"fresh").unwrap();
         }
         graph.finish("frontend",key).unwrap();
-        let (_,hit)=graph.start("frontend",&profile.steps).unwrap();assert!(hit);
+        let (_,hit,reason)=graph.start("frontend",&profile.steps).unwrap();assert!(hit);assert_eq!(reason,"verified inputs and outputs");
         fs::write(temp.join("apps/desktop/dist/index.html"),b"tamper").unwrap();
-        let (_,hit)=graph.start("frontend",&profile.steps).unwrap();assert!(!hit);
+        let (_,hit,reason)=graph.start("frontend",&profile.steps).unwrap();assert!(!hit);assert!(reason.contains("output digest changed"));
         assert!(!temp.join("apps/desktop/dist/index.html").exists());
         assert!(graph.backup.join("apps/desktop/dist/index.html").exists());
         fs::remove_dir_all(&temp).unwrap();
