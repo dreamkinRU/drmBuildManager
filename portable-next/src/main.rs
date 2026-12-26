@@ -1493,17 +1493,13 @@ fn resolve_env_exe(env:&[(String,std::ffi::OsString)],name:&str)->Option<PathBuf
     std::env::split_paths(path).map(|dir|dir.join(name)).find(|p|p.is_file())
 }
 #[cfg(windows)]
-fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString)>,String>{
+fn portable_environment(report:&Reporter,activation:Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>)->Result<Vec<(String,std::ffi::OsString)>,String>{
     let deps=config_file("dependencies")?;
     let cache=config_file("cache")?;
     let temp=cache.join("temp");
     for p in [&deps,&cache,&temp]{std::fs::create_dir_all(p).map_err(|e|e.to_string())?;}
     let mut compiler_env=Vec::new();
-    report("info","MSVC: поиск vswhere и активация установленного окружения".into(),0);
-    match msvc_setup_script().and_then(|vc|{
-        let mut cmd=msvc_activation_command(&vc)?;
-        read_msvc_environment(&mut cmd).map(|env|(vc,env))
-    }){
+    match activation{
         Ok((vc,env))=>{compiler_env=env;report("info",format!("MSVC: {}",vc.display()),0);}
         Err(error)=>report("info",format!("MSVC: {error}; проверяем унаследованный PATH"),0),
     }
@@ -1686,6 +1682,7 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
 }
 fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_launch:bool,report:Reporter)->Result<(),String>{
     let profile_started=std::time::Instant::now();
+    let prepare_dependencies=||->Result<Option<PathBuf>,String>{
     #[cfg(windows)]
     if build.repository.is_some() && !build.steps.iter().any(|s|s.env.contains_key("LIBCLANG_PATH")){
         let node=build.prerequisites.get("nodeVersionFile").map(|file|std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())).transpose()?.unwrap_or_default();
@@ -1702,10 +1699,32 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         None=>None
     };
     report("timing",format!("Performance: clang/dependency preparation {} ms",clang_started.elapsed().as_millis()),0);
-    let environment_started=std::time::Instant::now();
+    Ok(clang)
+    };
     #[cfg(windows)]
-    let mut portable_env=portable_environment(&report)?;
-    report("timing",format!("Performance: portable environment {} ms",environment_started.elapsed().as_millis()),0);
+    let (clang,mut portable_env)=std::thread::scope(|scope|->Result<_,String>{
+        // MSVC discovery reads installed tools; provisioning writes portable tools.
+        // Join before constructing the final PATH.
+        report("info","MSVC: поиск vswhere и активация установленного окружения".into(),0);
+        let activation=scope.spawn(||{
+            let started=std::time::Instant::now();
+            let result=msvc_setup_script().and_then(|vc|{
+                let mut cmd=msvc_activation_command(&vc)?;
+                read_msvc_environment(&mut cmd).map(|env|(vc,env))
+            });
+            (result,started.elapsed())
+        });
+        let clang=prepare_dependencies();
+        let environment_started=std::time::Instant::now();
+        let (activation,elapsed)=activation.join().map_err(|_|"MSVC activation thread panicked".to_owned())?;
+        let clang=clang?;
+        report("timing",format!("Performance: MSVC activation (overlapping dependency preparation) {} ms",elapsed.as_millis()),0);
+        let env=portable_environment(&report,activation)?;
+        report("timing",format!("Performance: portable environment (remaining wait and assembly) {} ms",environment_started.elapsed().as_millis()),0);
+        Ok((clang,env))
+    })?;
+    #[cfg(not(windows))]
+    let clang=prepare_dependencies()?;
     let vulkan_started=std::time::Instant::now();
     #[cfg(windows)]
     if build.steps.iter().any(|s|s.args.iter().any(|a|a.split(',').any(|f|f=="vulkan"))){
