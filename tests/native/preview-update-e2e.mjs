@@ -7,7 +7,11 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
 const [baselineDir,acceptedDir,evidenceFile]=process.argv.slice(2,5).map(p=>path.resolve(p));
+const legacyRollback=process.argv[5]==='legacy-rollback';
+const bridgeMode=['bridge','bridge-rollback'].includes(process.argv[5]);
+const injectRollback=legacyRollback||process.argv[5]==='bridge-rollback';
 const helperOnly=process.argv[5]==='helper';
+const mode=legacyRollback?'legacy-inherited-rollback':bridgeMode?'external-legacy-bridge':helperOnly?'published-payload-real-helper':'actual-button';
 const readManifest=async dir=>JSON.parse(await fs.readFile(path.join(dir,"update.json"),"utf8"));
 const old=await readManifest(baselineDir), next=await readManifest(acceptedDir);
 const versionParts=v=>{assert.match(v,/^\d+\.\d+\.\d+$/);return v.split(".").map(Number);};
@@ -26,6 +30,8 @@ const exited=p=>p.exitCode!==null||p.signalCode!==null;
 // Match Explorer/Windows PowerShell 5.1 instead of inheriting pwsh 7 module paths through Node.
 const winPsModules=[path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','Modules'),path.join(process.env.ProgramFiles||'C:\\Program Files','WindowsPowerShell','Modules')].join(';');
 const appEnv={...process.env,PSModulePath:winPsModules,DBM_CONFIG_DIR:root,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--force-renderer-accessibility'};
+for(const key of Object.keys(appEnv))if(key.startsWith('DBM_UPDATE_'))delete appEnv[key];
+if(injectRollback)appEnv.DBM_UPDATE_MODE='rollback';
 const uiaScript=fileURLToPath(new URL('./preview-uia.ps1',import.meta.url));
 async function waitFor(fn,ms,label){
   const deadline=Date.now()+ms; let last;
@@ -77,7 +83,17 @@ try{
   // Verify that the exact helper host can discover its system SHA-256 cmdlet.
   execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command","Get-Command Get-FileHash -ErrorAction Stop | Out-Null"],{env:appEnv,stdio:"inherit"});
   child=await start(old.version);
-  if(helperOnly){
+  if(bridgeMode){
+    const script=fileURLToPath(new URL("../../tools/recovery/bridge-preview-020.ps1",import.meta.url));
+    const bridgeLog=await fs.open(path.join(root,"logs","app-update-bridge.log"),"w");
+    const helper=spawn("powershell.exe",["-NoProfile","-NonInteractive","-File",script,"-Root",root,"-Payload",acceptedDir,"-Baseline",baselineDir,"-OwnerPid",String(child.pid)],{cwd:root,stdio:["ignore",bridgeLog.fd,bridgeLog.fd],env:appEnv});
+    await bridgeLog.close();
+    helper.on("error",console.error);
+    await waitFor(async()=>{if(exited(helper))throw Error("Bridge exited before staging: "+helper.exitCode);const stages=(await fs.readdir(root)).filter(n=>n.startsWith(".app-update-"));for(const s of stages){try{const j=JSON.parse(await fs.readFile(path.join(root,s,"journal.json"),"utf8"));if(j.phase==="started")return true;}catch{}}return false;},30000,"external bridge staged and locked");
+    child.kill();
+    await waitFor(()=>exited(helper),120000,"external bridge exit");
+    assert.equal(helper.exitCode,0,"external bridge failed");
+  }else if(helperOnly){
     // Use real downloaded release bytes with the exact production helper, not a synthetic EXE.
     // The old instance is stopped explicitly; this test does not claim the old button installed it.
     const stage=path.join(root,".app-update-ci-"+Date.now());
@@ -107,6 +123,18 @@ try{
   await waitFor(()=>exited(child)||!livePids().includes(child.pid),180000,"old process exit");
   const newPid=await waitFor(()=>livePids().find(pid=>pid!==child.pid),90000,"restarted process");
   console.log("Restarted Builder PID "+newPid);
+  if(legacyRollback){
+    await waitFor(()=>ready(newPid,old.version),90000,"legacy rollback relaunched old GUI");
+    await waitFor(async()=>!(await fs.readdir(root)).some(n=>n.startsWith(".app-update-")),60000,"legacy stage cleanup");
+    for(const entry of old.files)await verify(path.join(root,entry.path),entry);
+    for(const [rel,value] of Object.entries(keep))assert.equal(await fs.readFile(path.join(root,rel),"utf8"),value,"Preserve "+rel);
+    const logs={};
+    for(const name of (await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-")))logs[name]=(await fs.stat(path.join(root,"logs",name))).size;
+    assert.ok(Object.keys(logs).length>0,"Expected real updater log");
+    assert.ok(Object.values(logs).every(n=>n===0),"Expected silent rollback logs");
+    const evidence={pass:true,reproduced:true,mode,from:old.version,detected:next.version,installed:old.version,oldSha:await sha(exe),sourceSha:next.sourceSha,realButton:true,emptyLogs:logs,stageCleaned:true};
+    await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2)); console.log(JSON.stringify(evidence));
+  }else{
   await waitFor(()=>ready(newPid,next.version),90000,"restarted Preview GUI");
   await waitFor(async()=>!(await fs.readdir(root)).some(n=>n.startsWith(".app-update-")),60000,"successful helper cleanup/health ack");
   for(const entry of next.files){
@@ -115,7 +143,7 @@ try{
   }
   for(const [rel,value] of Object.entries(keep))assert.equal(await fs.readFile(path.join(root,rel),"utf8"),value,"Preserve "+rel);
   if(!helperOnly){
-  console.log("Actual button upgrade verified: SHA256, new GUI, health ack, unchanged profiles and preserved user files");
+  console.log((bridgeMode?"External bridge":"Actual button")+" upgrade verified: SHA256, new GUI, health ack, unchanged profiles and preserved user files");
   click(newPid);
   await waitFor(()=>{const snapshot=uia("snapshot",newPid);if(!snapshot.names.some(n=>n.includes("App update: уже установлена актуальная версия "+next.version+" · Preview · "+next.sourceSha.slice(0,12))))throw Error(JSON.stringify(snapshot));return true;},120000,"no further update");
   console.log("Repeated Preview check: installed candidate is current");
@@ -130,12 +158,15 @@ try{
   const logs=(await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"));
   assert.ok(logs.length>0,"No updater helper log");
   }
-  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly,mode:helperOnly?'published-payload-real-helper':'actual-button',publicPreview:true,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
+  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly&&!bridgeMode,mode,publicPreview:true,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2)); console.log(JSON.stringify(evidence));
+  }
 }catch(error){
   const logs={};
   try{for(const name of (await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"))){logs[name]=(await fs.readFile(path.join(root,"logs",name),"utf8")).slice(-4000);}}catch{}
-  const evidence={pass:false,mode:helperOnly?"published-payload-real-helper":"actual-button",sourceSha:next.sourceSha,from:old.version,to:next.version,error:String(error),stack:error.stack,logs,oldExit:child?{code:child.exitCode,signal:child.signalCode}:null};
+  const transaction={};
+  try{for(const name of await fs.readdir(root)){if(name.startsWith(".app-update-")){try{transaction[name]=JSON.parse(await fs.readFile(path.join(root,name,"journal.json"),"utf8"));}catch{}}else if(/\.exe(?:\.new|\.restore|\.atomic-backup)?$/.test(name)){try{transaction[name]={sha256:await sha(path.join(root,name)),bytes:(await fs.stat(path.join(root,name))).size};}catch{}}}}catch{}
+  const evidence={pass:false,mode,transaction,sourceSha:next.sourceSha,from:old.version,to:next.version,error:String(error),stack:error.stack,logs,oldExit:child?{code:child.exitCode,signal:child.signalCode}:null};
   console.error(JSON.stringify(evidence));
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2));
   throw error;

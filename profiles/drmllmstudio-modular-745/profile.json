@@ -1,0 +1,103 @@
+{
+  "repository": "dreamkinRU/drmLLMstudio",
+  "sourceSha": "ebb1389c9bae9424e8907a6a2926a53ac4cc0766",
+  "steps": [
+    {
+      "operation": "process",
+      "cwd": ".",
+      "executable": "python",
+      "args": [
+        "-c",
+        "import sys; sys.path.insert(0,sys.argv[1]); from acquire_release import acquire; from pathlib import Path; acquire(Path(sys.argv[1])/'studio-preview-745.json',Path('target/dbm-modular-745/runtime-candidate-cache'),Path('target/dbm-modular-745/runtime-candidate'))",
+        "__DBM_MODULAR_TOOLS__"
+      ],
+      "verification": "NOT VERIFIED",
+      "source": "Закреплённый Studio preview-modular-v0.1.20-745; tools/modular/studio-preview-745.json",
+      "execution": "NOT RUN"
+    }
+  ],
+  "outputs": [
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/drm-shaders.pack",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/drm-stdio-local-worker.exe",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "desktop",
+      "path": "target/dbm-modular-745/runtime-candidate/drmLLMstudio.exe",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/drmSkinStudio.zip",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/drmSkinStudio.zip.sha256",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/ggml-base.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/ggml-cpu.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/ggml-vulkan.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/ggml.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/llama-common.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/llama.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/README.md",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-modular-745/runtime-candidate/SHA256SUMS.txt",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    }
+  ],
+  "prerequisites": {
+    "rust": "1.100.1"
+  },
+  "target": "x86_64-pc-windows-msvc"
+}

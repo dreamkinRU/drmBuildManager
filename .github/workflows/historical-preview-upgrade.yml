@@ -1,0 +1,78 @@
+name: Historical Builder Preview upgrade
+on:
+  pull_request:
+    types: [synchronize, opened, reopened]
+    paths:
+      - '.github/workflows/historical-preview-upgrade.yml'
+      - 'tools/recovery/bridge-preview-020.ps1'
+      - 'tests/native/preview-update-e2e.mjs'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: historical-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  historical:
+    if: github.event.pull_request.number == 44 && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51664185246
+          name: builder-preview-update-8e6ff48d8d40e3709f11034d03ced2406b50c1c3
+          path: historical-channel
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51911397754
+          name: builder-preview-update-bfff775b863b550410a906ba5c217923a171f02f
+          path: accepted-channel
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+      - name: Pin original 0.1.17 and exact public Preview 0.1.20
+        id: payload
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
+          if ($LASTEXITCODE) { throw 'Cannot download public Preview' }
+          foreach ($dir in @('historical-channel','accepted-channel','published-channel')) {
+            ./tests/packaging/verify-update-manifest.ps1 -Destination $dir
+          }
+          $old=Get-Content historical-channel/update.json -Raw | ConvertFrom-Json
+          $next=Get-Content published-channel/update.json -Raw | ConvertFrom-Json
+          if ($old.version -ne '0.1.17' -or $old.sourceSha -ne '8e6ff48d8d40e3709f11034d03ced2406b50c1c3') { throw 'Historical payload mismatch' }
+          if ($next.version -ne '0.1.20' -or $next.sourceSha -ne 'bfff775b863b550410a906ba5c217923a171f02f') { throw 'Published payload mismatch' }
+          if ((Get-FileHash published-channel/drmbuildmanager.exe).Hash -ne 'd634a043be1c8cd386e0001132f23337e213f14a4432094aa58b30cb74c15fd0') { throw 'Unexpected public EXE' }
+          foreach ($file in Get-ChildItem accepted-channel -File) {
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
+          }
+          @{oldArtifact=17801390910;newArtifact=17898117938;old=$old;next=$next} | ConvertTo-Json -Depth 8 | Set-Content historical-payload-evidence.json
+      - name: Reproduce silent rollback with inherited DBM_UPDATE_MODE in original 0.1.17
+        id: direct
+        continue-on-error: true
+        shell: pwsh
+        run: node tests/native/preview-update-e2e.mjs historical-channel published-channel historical-rollback-evidence.json legacy-rollback
+      - name: External bridge from contaminated original 0.1.17 to public 0.1.20 using Windows PowerShell 5.1
+        id: bridge
+        if: steps.payload.outcome == 'success'
+        shell: pwsh
+        run: node tests/native/preview-update-e2e.mjs historical-channel published-channel historical-bridge-evidence.json bridge-rollback
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: historical-017-to-020-evidence
+          path: historical-*-evidence.json
+          if-no-files-found: warn
+      - name: Require exact silent rollback reproduction
+        if: always() && steps.direct.outcome != 'success'
+        shell: pwsh
+        run: throw 'Expected silent rollback signature not reproduced; inspect separate bridge evidence.'

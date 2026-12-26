@@ -26,7 +26,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   portable:
-    if: (github.event_name == 'workflow_dispatch' && !inputs.release_only) || (github.event_name == 'pull_request' && github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || github.event.label.name == 'native-regression'))
+    if: (github.event_name == 'workflow_dispatch' && !inputs.release_only) || (github.event_name == 'pull_request' && github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || contains(github.event.pull_request.labels.*.name, 'modular-acceptance') || github.event.label.name == 'native-regression'))
     permissions:
       contents: write
       actions: read
@@ -107,6 +107,18 @@ jobs:
           ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha '${{ github.event.pull_request.head.sha || github.sha }}'
           ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
           Get-Content portable-dist/evidence.json
+      - name: Native GUI import and launch Studio Preview 745
+        shell: pwsh
+        run: ./tests/native/prepare-modular-studio.ps1 -Evidence modular-native -BuilderOutput portable-dist
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: studio-modular-745-native-evidence${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
+          path: |
+            modular-native/*.json
+            modular-native/*.png
+            modular-native/logs/
+          if-no-files-found: warn
       - name: Restore cache kit (git mirror, lean tools, compact tools)
         uses: ./.github/actions/dbm-cache
         with:
@@ -429,7 +441,7 @@ jobs:
               }
               // Require the actual native acceptance job, not a delivery-only success.
               const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...context.repo, run_id: run.id, filter: 'latest', per_page: 100})
-              if (!jobs.some(j => j.name.startsWith('portable (') && j.conclusion === 'success' && j.steps?.some(s => s.name === 'Verify five sequential production acceptance gates' && s.conclusion === 'success'))) continue
+              if (!jobs.some(j => j.name.startsWith('portable (') && j.conclusion === 'success' && j.steps?.some(s => s.name === 'Verify five sequential production acceptance gates' && s.conclusion === 'success') && j.steps?.some(s => s.name === 'Native GUI import and launch Studio Preview 745' && s.conclusion === 'success'))) continue
               const name = 'builder-preview-update-' + run.head_sha
               const {data} = await github.rest.actions.listWorkflowRunArtifacts({...context.repo, run_id: run.id, name})
               if (!data.artifacts.some(a => a.name === name && !a.expired)) continue

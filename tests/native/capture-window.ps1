@@ -43,6 +43,29 @@ try {
       $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue
       if (!$studio) { throw 'Studio process not running after GUI launch' }
       $studio | Stop-Process -Force
+    } elseif ($gui.profile.id -eq 'drmllmstudio-modular-745') {
+      $pin=Get-Content (Join-Path (Split-Path $resolved) 'profiles/drmllmstudio-modular-745/studio-preview-745.json') -Raw | ConvertFrom-Json
+      $root=$env:DBM_CI_GUI_WORKSPACE
+      if ($gui.project.sha -ne $pin.sourceSha -or (& git -C $root rev-parse HEAD).Trim() -ne $pin.sourceSha) { throw 'Modular pinned source mismatch' }
+      $package=Join-Path $root 'target/dbm-modular-745/runtime-candidate'
+      foreach ($property in $pin.assets.PSObject.Properties) {
+        $asset=Get-Item -LiteralPath (Join-Path $package $property.Name)
+        if ($asset.Length -ne $property.Value.size -or (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $property.Value.sha256) { throw "Modular pinned asset mismatch: $($property.Name)" }
+      }
+      $expected=(Resolve-Path (Join-Path $package 'drmLLMstudio.exe')).Path
+      $deadline=(Get-Date).AddSeconds(30)
+      $studio=$null
+      do {
+        $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $expected -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        if (!$studio) { Start-Sleep -Milliseconds 250 }
+      } until ($studio -or (Get-Date) -ge $deadline)
+      if (!$studio) { throw 'Pinned modular Studio process/window not observed' }
+      try {
+        Start-Sleep -Seconds 3
+        $studio.Refresh()
+        if ($studio.HasExited -or !$studio.MainWindowHandle) { throw 'Pinned modular Studio exited or window disappeared' }
+        @{status='PASS';tag=$pin.tag;sourceSha=$pin.sourceSha;path=$expected;pid=$studio.Id;windowTitle=$studio.MainWindowTitle;windowHandle=$studio.MainWindowHandle.ToInt64();assetCount=@($pin.assets.PSObject.Properties).Count;sha256=(Get-FileHash -LiteralPath $expected -Algorithm SHA256).Hash.ToLowerInvariant()} | ConvertTo-Json | Set-Content (Join-Path $Evidence 'modular-native-launch.json')
+      } finally { Stop-Process -Id $studio.Id -Force -ErrorAction SilentlyContinue }
     } else {
     $buildRoot=if($env:DBM_CI_DIRTY_CASE -eq 'true'){$gui.buildWorkspace}else{$env:DBM_CI_GUI_WORKSPACE}
     $marker=Join-Path $buildRoot 'gui-fixture-launched.txt'
@@ -69,6 +92,7 @@ try {
     }
     $artifacts=@($manifest.artifacts)
     if ($artifacts.Count -eq 0) { throw 'Per-run manifest has no artifacts' }
+    if ($gui.profile.id -eq 'drmllmstudio-modular-745' -and $artifacts.Count -ne @($pin.assets.PSObject.Properties).Count) { throw 'Modular receipt inventory mismatch' }
     foreach ($artifact in $artifacts) {
       if (!(Test-Path -LiteralPath $artifact.path -PathType Leaf)) { throw "Manifest artifact is missing: $($artifact.path)" }
       $file=Get-Item -LiteralPath $artifact.path

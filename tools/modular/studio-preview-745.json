@@ -1,0 +1,59 @@
+{
+  "repository": "dreamkinRU/drmLLMstudio",
+  "tag": "preview-modular-v0.1.20-745",
+  "sourceSha": "ebb1389c9bae9424e8907a6a2926a53ac4cc0766",
+  "assets": {
+    "drm-shaders.pack": {
+      "sha256": "ad546c907b040d29a87d4d3c6b0f59bee32dd4bac4d17f3fd1936f645a20d003",
+      "size": 15843557
+    },
+    "drm-stdio-local-worker.exe": {
+      "sha256": "5a83dcaedcebef8c0f70e6415f00feb8a80c4fb990acb34538ae90ee6995294f",
+      "size": 563712
+    },
+    "drmLLMstudio.exe": {
+      "sha256": "fd02a6c3a26d9d4b53149a4eddffb033b104474565bc82ca481b3f19205d6ae7",
+      "size": 12182528
+    },
+    "drmSkinStudio.zip": {
+      "sha256": "7aee00bb50248093bd6e89270bb0de7586438a6cc96b49d21925f5b955aa8ce4",
+      "size": 74555
+    },
+    "drmSkinStudio.zip.sha256": {
+      "sha256": "d718844b76d8c1e0353b172e0673161bfa2b3464c30184c36a4e75bb41c76b3a",
+      "size": 84
+    },
+    "ggml-base.dll": {
+      "sha256": "3818dd4a9b0229eef7e8dc92b9f6f707c5db1cb7bb0666f54a6d425410f84e27",
+      "size": 701952
+    },
+    "ggml-cpu.dll": {
+      "sha256": "a71694ee67c8c9021044de54e2b1fb2f69bb0f2baa8d4d986d3c0da46f867bb6",
+      "size": 1153024
+    },
+    "ggml-vulkan.dll": {
+      "sha256": "575950610a47fe19e47b14f7b8995b98e0b71d0d33e0f2c8a5c099463bd362f2",
+      "size": 1390080
+    },
+    "ggml.dll": {
+      "sha256": "53703853183e37e420344eb5cdbdabdca972d4784de5e73db57e9937fe5f3001",
+      "size": 61440
+    },
+    "llama-common.dll": {
+      "sha256": "128dd251b0e46e7c232afa1981399491cda4147d8499f135db083d846c254c6b",
+      "size": 8181760
+    },
+    "llama.dll": {
+      "sha256": "c910f8cfe43c9220e3f2e331afbfda45230910816b450ee33d10db296faf245d",
+      "size": 2691584
+    },
+    "README.md": {
+      "sha256": "b4524978f8d4f8f434e7662a02e02d8e1c2eb3b4ba8ee078dcb0d39a20cba29a",
+      "size": 13889
+    },
+    "SHA256SUMS.txt": {
+      "sha256": "58c991c3e91c73ab1dc3379a709fbf77df57b4973adecca98677f89aa68f6baf",
+      "size": 810
+    }
+  }
+}
