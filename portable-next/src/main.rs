@@ -733,12 +733,31 @@ mod native_tests {
             "steps":[{"operation":"process","cwd":".","executable":"rustc","args":["main.rs","-o","fixture.exe"]}],
             "outputs":[{"kind":"desktop","path":"fixture.exe"}]
         })).unwrap();
-        let log=Arc::new(Mutex::new(Vec::<String>::new()));
-        let sink=log.clone();
-        execute_profile(&root,&profile,Arc::new(Mutex::new(JobState::default())),false,Arc::new(move|_,message,_|sink.lock().unwrap().push(message))).unwrap();
-        assert!(Command::new(root.join("fixture.exe")).output().unwrap().status.success());
-        assert!(log.lock().unwrap().iter().any(|line|line.contains("fixture.exe")));
-        println!("{}",log.lock().unwrap().join("\n"));
+        #[cfg(windows)]
+        let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
+        #[cfg(windows)]
+        cache.lock().unwrap().take();
+        let run=||{
+            let log=Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink=log.clone();
+            execute_profile(&root,&profile,Arc::new(Mutex::new(JobState::default())),false,Arc::new(move|_,message,_|sink.lock().unwrap().push(message))).unwrap();
+            assert!(Command::new(root.join("fixture.exe")).output().unwrap().status.success());
+            let messages=log.lock().unwrap().join("\n");
+            println!("{messages}");
+            assert!(messages.contains("fixture.exe"));
+            messages
+        };
+        let first=run();
+        #[cfg(windows)]
+        {
+            assert!(first.contains("MSVC: in-process activation cache primed"),"{first}");
+            let second=run();
+            assert!(second.contains("MSVC: in-process activation cache hit"),"{second}");
+            assert!(!second.contains("activation cache primed"),"{second}");
+            cache.lock().unwrap().take();
+        }
+        #[cfg(not(windows))]
+        drop(first);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -970,6 +989,11 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         sink(kind,message,step);
     });
     reporter("info",format!("Профиль {} · Журнал сборки: {}",profile_id,log_path.display()),0);
+    // Identify candidates sharing the same package version without rehashing on warm builds.
+    static BUILDER_SHA:std::sync::OnceLock<String>=std::sync::OnceLock::new();
+    let sha=BUILDER_SHA.get_or_init(||std::env::current_exe().ok()
+        .and_then(|path|file_sha256(&path).ok()).unwrap_or_else(||"unavailable".into()));
+    reporter("info",format!("Builder v{} · PID {} · EXE SHA-256 {sha}",env!("CARGO_PKG_VERSION"),std::process::id()),0);
     // Previous local output without a matching verified receipt is never accepted
     // merely because the file exists. Keep it in a per-run backup, not delete it.
     let mut result=(||->Result<(),String>{
@@ -1534,9 +1558,9 @@ fn msvc_signatures(vc:&Path,env:&[(String,std::ffi::OsString)])->Result<Vec<(Pat
     result.sort_by(|a,b|a.0.cmp(&b.0));
     Ok(result)
 }
-#[cfg(windows)]
+#[cfg(all(test,windows))]
 fn msvc_cache_matches(previous:&MsvcActivation,vc:&Path,inherited:&[(String,Option<std::ffi::OsString>)],signatures:&[(PathBuf,u64,String)])->bool{
-    previous.vc==vc && previous.inherited==inherited && previous.signatures==signatures
+    msvc_cache_miss_reason(previous,vc,inherited,signatures).is_none()
 }
 #[cfg(all(test,windows))]
 #[test]
