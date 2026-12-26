@@ -18,8 +18,8 @@ fn paths(name: &str) -> &'static [&'static str] {
         "frontend" => &["apps/desktop/dist", "apps/desktop/src-tauri/icons/icon.ico"],
         "worker" => &[".dbm-vk/release/drm-stdio-local-worker.exe", "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"],
         "desktop" => &["apps/desktop/src-tauri/target/release/drmLLMstudio.exe", "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe"],
-        "runtime" => &["target/dbm-modular-745/runtime-candidate/drm-stdio-local-worker.exe", "target/dbm-modular-745/runtime-candidate/ggml-base.dll", "target/dbm-modular-745/runtime-candidate/ggml-cpu.dll", "target/dbm-modular-745/runtime-candidate/ggml-vulkan.dll", "target/dbm-modular-745/runtime-candidate/ggml.dll", "target/dbm-modular-745/runtime-candidate/llama-common.dll", "target/dbm-modular-745/runtime-candidate/llama.dll"],
-        "shader" => &["target/dbm-modular-745/runtime-candidate/drm-shaders.pack"],
+        "runtime" => &["target/dbm-modular-local/candidate/drm-stdio-local-worker.exe", "target/dbm-modular-local/candidate/ggml-base.dll", "target/dbm-modular-local/candidate/ggml-cpu.dll", "target/dbm-modular-local/candidate/ggml-vulkan.dll", "target/dbm-modular-local/candidate/ggml.dll", "target/dbm-modular-local/candidate/llama-common.dll", "target/dbm-modular-local/candidate/llama.dll"],
+        "shader" => &["target/dbm-modular-local/candidate/drm-shaders.pack"],
         _ => &[],
     }
 }
@@ -37,24 +37,36 @@ fn input_for(name: &str, path: &str) -> bool {
     }
 }
 
-fn input_tree(name: &str, tree: &str) -> String {
+fn modular_input_for(name:&str,path:&str)->bool {
+    let shader_only=matches!(path,"tools/engineering/shader_pack.py"|"tools/engineering/drm-shader-loader.h"|"tools/engineering/verify_shader_artifact.py");
+    let frontend_only=path.starts_with("packages/visual/") || path.starts_with("apps/desktop/src/") || path.starts_with("apps/desktop/public/") ||
+        matches!(path,"apps/desktop/index.html"|"apps/desktop/package.json"|"apps/desktop/package-lock.json"|"apps/desktop/build.mjs"|"apps/desktop/scripts/make_icon.py");
+    let runtime_only=path.starts_with("tools/llama-native/");
+    if shader_only && matches!(name,"frontend"|"runtime"){return false;}
+    if frontend_only && matches!(name,"runtime"|"shader"){return false;}
+    if runtime_only && name=="frontend"{return false;}
+    input_for(name,path)
+}
+fn input_tree(name: &str, tree: &str, modular:bool) -> String {
     tree.lines().filter(|line| {
         let path = line.split_once('\t').map(|(_, p)| p).unwrap_or(line);
         // Quoted/unknown names included, not guessed.
-        input_for(name, path)
+        if modular {modular_input_for(name,path)} else {input_for(name,path)}
     }).collect::<Vec<_>>().join("\n")
 }
 
-fn key(name: &str, tree: &str, steps: &[BuildStep], environment: &str, deps: &[String]) -> Result<String, String> {
+fn key(name: &str, tree: &str, steps: &[BuildStep], environment: &str, deps: &[String], modular:bool) -> Result<String, String> {
     let steps: Vec<_> = steps.iter().filter(|s| s.component == name).map(|s| {
         let env: BTreeMap<_,_> = s.env.iter().collect();
         serde_json::json!({"operation":s.operation,"cwd":s.cwd,"executable":s.executable,"args":s.args,
             "env":env,"to":s.to,"from":s.from,"productionOnly":s.production_only})
     }).collect();
-    let data = serde_json::to_vec(&serde_json::json!({
-        "schema": 1, "engine": env!("CARGO_PKG_VERSION"), "component": name, "inputs": input_tree(name, tree),
+    let mut payload=serde_json::json!({
+        "schema": 1, "engine": env!("CARGO_PKG_VERSION"), "component": name, "inputs": input_tree(name, tree, modular),
         "steps": steps, "tools": environment, "dependencies": deps
-    })).map_err(|e|e.to_string())?;
+    });
+    if modular {payload["frozenAdapter"]=serde_json::json!([digest(include_bytes!("../../tools/modular/materialize.py")),digest(include_bytes!("../../tools/modular/studio-preview-745.json"))]);}
+    let data=serde_json::to_vec(&payload).map_err(|e|e.to_string())?;
     Ok(digest(&data))
 }
 
@@ -113,14 +125,18 @@ impl Graph {
         }
         let names=order.iter().map(String::as_str).collect::<Vec<_>>();
         let modular=names==vec!["frontend","runtime","shader","desktop"];
+        if modular && profile.source_sha.as_deref()!=Some("ebb1389c9bae9424e8907a6a2926a53ac4cc0766"){return Err("Frozen modular runtime requires exact Studio source 745".into());}
         if !modular && names!=vec!["frontend","worker","desktop"] { return Err("Invalid component dependency order".into()); }
         let root=root.canonicalize().map_err(|e|e.to_string())?;
         let tree=git(&root,&["ls-tree","-r","--full-tree","HEAD"])?;
-        let file=safe_relative(&root,if modular {"apps/desktop/src-tauri/target/dbm-graph-modular-v1.json"} else {"apps/desktop/src-tauri/target/dbm-graph-v1.json"})?;
+        let file=safe_relative(&root,if modular {"apps/desktop/src-tauri/target/dbm-graph-modular-local-v1.json"} else {"apps/desktop/src-tauri/target/dbm-graph-v1.json"})?;
         let records=std::fs::read(&file).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
         let unique=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
         let backup=safe_relative(&root,&format!("apps/desktop/src-tauri/target/dbm-backups/{unique}"))?;
         Ok(Some(Self{root,tree,env,records,file,backup,production,modular}))
+    }
+    fn component_paths(&self,name:&str)->&'static [&'static str]{
+        if self.modular && name=="desktop" { &["target/dbm-modular-local/candidate/drmLLMstudio.exe"] } else { paths(name) }
     }
     fn modular_budget(&self) -> Result<(),String> {
         let mut bytes=0u64;
@@ -139,10 +155,17 @@ impl Graph {
     fn outputs(&self,name:&str) -> Result<BTreeMap<String,String>,String> {
         if self.modular && matches!(name,"shader"|"desktop") { self.modular_budget()?; }
         let mut result=BTreeMap::new();
-        for p in paths(name) {
+        for p in self.component_paths(name) {
             let path=safe_relative(&self.root,p)?;
             if matches!(name,"runtime"|"shader") && !std::fs::metadata(&path).is_ok_and(|m|m.is_file() && m.len()>0) { return Err(format!("Missing or empty modular artifact: {p}")); }
             hash_path(&self.root,&path,&mut result)?;
+            if self.modular && matches!(name,"runtime"|"shader") {
+                let pin:serde_json::Value=serde_json::from_slice(include_bytes!("../../tools/modular/studio-preview-745.json")).map_err(|e|e.to_string())?;
+                let asset=path.file_name().and_then(|n|n.to_str()).ok_or("Invalid frozen asset name")?;
+                if pin["assets"][asset]["sha256"].as_str()!=result.get(*p).map(String::as_str) || pin["assets"][asset]["size"].as_u64()!=Some(std::fs::metadata(&path).map_err(|e|e.to_string())?.len()) {
+                    return Err(format!("Frozen asset differs from 745: {asset}"));
+                }
+            }
         }
         // A directory containing only empty subdirs is not a frontend hit.
         if name=="frontend" && !result.contains_key("apps/desktop/dist/index.html") { return Err("Frontend index missing".into()); }
@@ -159,12 +182,12 @@ impl Graph {
         }else if name=="shader" && self.modular {
             vec![digest(&serde_json::to_vec(self.records.get("runtime").ok_or("Missing runtime dependency")?).map_err(|e|e.to_string())?)]
         }else{Vec::new()};
-        let key=key(name,&self.tree,steps,&self.env,&deps)?;
+        let key=key(name,&self.tree,steps,&self.env,&deps,self.modular)?;
         let matched=self.records.get(name).is_some_and(|r|r.key==key && self.outputs(name).is_ok_and(|v|v==r.outputs));
         if !matched {
             self.records.remove(name);
             self.save()?; // invalidate before touching any output
-            for p in paths(name) { quarantine(&self.root,p,&self.backup)?; }
+            for p in self.component_paths(name) { quarantine(&self.root,p,&self.backup)?; }
         }
         Ok((key,matched && !self.production))
     }
@@ -186,15 +209,15 @@ mod tests {
     fn frontend_edit_does_not_change_worker_inputs() {
         let old="100644 blob 111\tapps/desktop/src/App.tsx\n100644 blob 222\ttools/llama-native/src/lib.rs\n100644 blob 333\tcrates/drm-llm/src/lib.rs";
         let new=old.replace("blob 111","blob 999");
-        assert_eq!(input_tree("worker",old),input_tree("worker",&new));
+        assert_eq!(input_tree("worker",old,false),input_tree("worker",&new,false));
         for name in ["runtime","shader"] {
-            assert_eq!(input_tree(name,old),input_tree(name,&new));
-            assert_ne!(input_tree(name,old),input_tree(name,&old.replace("blob 222","blob 999")));
+            assert_eq!(input_tree(name,old,true),input_tree(name,&new,true));
+            assert_ne!(input_tree(name,old,true),input_tree(name,&old.replace("blob 222","blob 999"),true));
         }
-        assert_ne!(input_tree("desktop",old),input_tree("desktop",&new));
-        assert_ne!(input_tree("frontend",old),input_tree("frontend",&new));
-        assert_ne!(input_tree("worker",old),input_tree("worker",&old.replace("blob 333","blob 444")));
-        assert_eq!(input_tree("desktop",old),input_tree("desktop",&format!("{old}\n100644 blob 555\tdocs/readme.md")));
+        assert_ne!(input_tree("desktop",old,false),input_tree("desktop",&new,false));
+        assert_ne!(input_tree("frontend",old,false),input_tree("frontend",&new,false));
+        assert_ne!(input_tree("worker",old,false),input_tree("worker",&old.replace("blob 333","blob 444"),false));
+        assert_eq!(input_tree("desktop",old,false),input_tree("desktop",&format!("{old}\n100644 blob 555\tdocs/readme.md"),false));
     }
     #[test]
     #[cfg(windows)]
@@ -228,9 +251,21 @@ mod tests {
         fs::remove_dir_all(&temp).unwrap();
     }
     #[test]
+    fn modular_input_isolation() {
+        let old="100644 blob a\tpackages/visual/src/main.ts\n100644 blob b\ttools/engineering/shader_pack.py\n100644 blob c\ttools/llama-native/src/lib.rs";
+        let front=old.replace("blob a","blob d");
+        let shader=old.replace("blob b","blob d");
+        let runtime=old.replace("blob c","blob d");
+        for name in ["runtime","shader"] {assert_eq!(input_tree(name,old,true),input_tree(name,&front,true));}
+        for name in ["frontend","runtime"] {assert_eq!(input_tree(name,old,true),input_tree(name,&shader,true));}
+        assert_ne!(input_tree("shader",old,true),input_tree("shader",&shader,true));
+        assert_eq!(input_tree("frontend",old,true),input_tree("frontend",&runtime,true));
+        assert_ne!(input_tree("runtime",old,true),input_tree("runtime",&runtime,true));
+    }
+    #[test]
     fn modular_inventory_is_disjoint_and_complete() {
         assert_eq!(paths("runtime").len(),7);
-        assert_eq!(paths("shader"), &["target/dbm-modular-745/runtime-candidate/drm-shaders.pack"]);
+        assert_eq!(paths("shader"), &["target/dbm-modular-local/candidate/drm-shaders.pack"]);
         assert!(paths("runtime").iter().all(|p| !paths("shader").contains(p)));
         assert_eq!(paths("worker").len(),2);
     }

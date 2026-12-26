@@ -537,6 +537,16 @@ fn profile_folder()->Result<PathBuf,String>{
  if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
  if std::fs::read(&path).map_err(|e|e.to_string())? != bytes {return Err(format!("Модульный профиль повреждён: {name}"))}
  }
+ let local=folder.join("drmllmstudio-modular-local");
+ std::fs::create_dir_all(&local).map_err(|e|e.to_string())?;
+ for (name,bytes) in [
+ ("profile.json",include_bytes!("../../profiles/drmllmstudio-modular-local/profile.json").as_slice()),
+ ("materialize.py",include_bytes!("../../tools/modular/materialize.py").as_slice()),
+ ("studio-preview-745.json",include_bytes!("../../tools/modular/studio-preview-745.json").as_slice())] {
+ let path=local.join(name);
+ if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
+ if std::fs::read(&path).map_err(|e|e.to_string())? != bytes {return Err(format!("Локальный модульный профиль повреждён: {name}"))}
+ }
  Ok(folder)
 }
 fn profile_file(id:&str)->Result<PathBuf,String>{
@@ -1060,7 +1070,9 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     }
     if result.is_err() && build.steps.iter().any(|s|!s.component.is_empty()){
         // Only receipt metadata is invalidated, not the native target cache.
-        if let Ok(path)=safe_relative(&root,"apps/desktop/src-tauri/target/dbm-graph-v1.json"){let _=std::fs::remove_file(path);}
+        if !build.steps.iter().any(|s|s.component=="runtime") {
+            if let Ok(path)=safe_relative(&root,"apps/desktop/src-tauri/target/dbm-graph-v1.json"){let _=std::fs::remove_file(path);}
+        }
     }
     result
 }
@@ -1673,7 +1685,8 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     let profile_started=std::time::Instant::now();
     #[cfg(windows)]
     if build.repository.is_some() && !build.steps.iter().any(|s|s.env.contains_key("LIBCLANG_PATH")){
-        prepare_build_tools(&state,&report,false,"")?;
+        let node=build.prerequisites.get("nodeVersionFile").map(|file|std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())).transpose()?.unwrap_or_default();
+        prepare_build_tools(&state,&report,!node.trim().is_empty(),node.trim())?;
     }
     #[cfg(windows)]
     report("info","Toolchain: начинается подготовка компонентов до компиляции".into(),0);
@@ -1778,7 +1791,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 }
                 let mut cmd=Command::new(&executable);
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
-                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
+                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
                 cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]
                 {
@@ -2283,9 +2296,10 @@ fn main(){
                         let workspace=workspace.to_string_lossy().to_string();
                         std::thread::spawn(move||{
                             std::thread::sleep(Duration::from_secs(5));
-                            let script=format!("{}window.__DBM_CI_AUTORUN?.({{workspace:{}}});",
+                            let script=format!("{}window.__DBM_CI_AUTORUN?.({{workspace:{},requestedProfile:{}}});",
                                 if std::env::var("DBM_CI_VERSION_CASE").as_deref()==Ok("true"){"window.__DBM_CI_VERSION_CASE=true;"}else{""},
-                                serde_json::to_string(&workspace).unwrap_or_else(|_|"null".to_string()));
+                                serde_json::to_string(&workspace).unwrap_or_else(|_|"null".to_string()),
+                                serde_json::to_string(&std::env::var("DBM_CI_GUI_PROFILE").unwrap_or_default()).unwrap_or_else(|_|"null".to_string()));
                             if let Err(error)=window.eval(&script){
                                 if let Some(path)=std::env::var_os("DBM_CI_GUI_EVIDENCE"){
                                     let _=std::fs::write(path,format!("{{\"pass\":false,\"error\":{}}}",

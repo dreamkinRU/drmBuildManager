@@ -41,6 +41,8 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Test frozen local module cache and tamper recovery
+        run: python tests/packaging/test_local_modular.py
       - name: Test modular import contracts
         run: python tests/packaging/test_modular_import.py
       - name: Verify actual pinned Studio modular release

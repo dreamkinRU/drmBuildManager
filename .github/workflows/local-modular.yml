@@ -1,0 +1,107 @@
+name: Local modular graph acceptance
+on:
+  pull_request:
+    paths:
+      - 'profiles/drmllmstudio-modular-local/**'
+      - 'tools/modular/materialize.py'
+      - 'portable-next/src/build_graph.rs'
+      - '.github/workflows/local-modular.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Find successful Fast artifact for this revision
+        id: producer
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const repo = context.repo
+            const head = context.payload.pull_request?.head.sha || context.sha
+            const {stdout} = await exec.getExecOutput('git', ['rev-parse', 'HEAD:portable-next'])
+            const tree = stdout.trim()
+            if (!/^[a-f0-9]{40}$/.test(tree)) throw Error('Invalid Builder tree')
+            const name = 'builder-release-exe-' + tree
+            for (let attempt = 0; attempt < 61; attempt++) {
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({
+                ...repo, head_sha: head, per_page: 100
+              })
+              const runs = data.workflow_runs.filter(r =>
+                r.path.split('@')[0] === '.github/workflows/portable-next.yml' &&
+                r.head_sha === head && r.head_repository?.full_name === process.env.GITHUB_REPOSITORY &&
+                ['pull_request','push','workflow_dispatch'].includes(r.event))
+              for (const run of runs.filter(r => r.conclusion === 'success')) {
+                const {data} = await github.rest.actions.listWorkflowRunArtifacts({...repo, run_id: run.id, name})
+                if (!data.artifacts.some(a => a.name === name && !a.expired)) continue
+                core.setOutput('run', String(run.id))
+                core.setOutput('name', name)
+                core.info('Reusing ' + name + ' from ' + run.html_url)
+                return
+              }
+              if ((runs.length && !runs.some(r => r.status !== 'completed')) || attempt === 60) break
+              await new Promise(resolve => setTimeout(resolve, 20000))
+            }
+            throw Error('No matching successful Fast artifact. Run portable-next.yml for ' + head)
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.producer.outputs.run }}
+          name: ${{ steps.producer.outputs.name }}
+          path: builder-output
+      - name: Verify Fast checksum before execution
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
+          if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
+          "Reused Builder from Fast ${{ steps.producer.outputs.run }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Pinned Studio checkout and toolchain
+        shell: pwsh
+        run: |
+          $pin=Get-Content tools/modular/studio-preview-745.json -Raw | ConvertFrom-Json
+          $workspace=Join-Path $env:RUNNER_TEMP 'studio-modular-local'
+          git clone --filter=blob:none --no-checkout "https://github.com/$($pin.repository).git" $workspace
+          if ($LASTEXITCODE) { throw 'Clone failed' }
+          git -C $workspace checkout --detach $pin.sourceSha
+          if ($LASTEXITCODE) { throw 'Pinned checkout failed' }
+          "DBM_CI_GUI_WORKSPACE=$workspace" >> $env:GITHUB_ENV
+          "DBM_CI_GUI_PROFILE=drmllmstudio-modular-local" >> $env:GITHUB_ENV
+          "STUDIO_NODE=$((Get-Content (Join-Path $workspace '.github/ci/node-version') -Raw).Trim())" >> $env:GITHUB_ENV
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.STUDIO_NODE }}
+      - name: Bootstrap MSVC x64
+        shell: pwsh
+        run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
+      - name: Launch locally compiled Desktop and frozen components through Builder GUI
+        shell: pwsh
+        run: |
+          $root=(Resolve-Path builder-output).Path
+          $env:DBM_CI_GUI_EVIDENCE=Join-Path $root 'cold-gui.json'
+          ./tests/native/capture-window.ps1 -Exe (Join-Path $root 'drmbuildmanager.exe') -Evidence $root
+          $proof=Get-Content $env:DBM_CI_GUI_EVIDENCE -Raw | ConvertFrom-Json
+          if ($proof.profile.id -ne 'drmllmstudio-modular-local') { throw 'Wrong profile' }
+          Copy-Item (Join-Path $root 'local-modular-launch.json') (Join-Path $root 'cold-launch.json')
+          Copy-Item (Join-Path $root 'native-window.png') (Join-Path $root 'cold-window.png')
+          Remove-Item (Join-Path $root 'native-window.png'),(Join-Path $root 'native-window-evidence.json') -Force
+          $env:DBM_CI_GUI_EVIDENCE=Join-Path $root 'warm-gui.json'
+          $env:DBM_CI_SMART_SKIP='true'
+          ./tests/native/capture-window.ps1 -Exe (Join-Path $root 'drmbuildmanager.exe') -Evidence $root
+          $cold=Get-Content (Join-Path $root 'cold-launch.json') -Raw | ConvertFrom-Json
+          $warm=Get-Content (Join-Path $root 'local-modular-launch.json') -Raw | ConvertFrom-Json
+          if ($cold.sha256 -ne $warm.sha256) { throw 'Warm executable SHA mismatch' }
+          if (git -C $env:DBM_CI_GUI_WORKSPACE status --porcelain --untracked-files=no) { throw 'Tracked Studio sources changed' }
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: local-modular-native-evidence
+          path: |
+            builder-output/*.json
+            builder-output/*.png
+            builder-output/logs/
+          if-no-files-found: warn
