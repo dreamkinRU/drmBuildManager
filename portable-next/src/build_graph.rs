@@ -89,6 +89,28 @@ fn hash_path(root: &Path, path: &Path, records: &mut BTreeMap<String,String>) ->
     Ok(())
 }
 
+// Only the two independent historical EXEs use this path. Join both reads
+// before returning an error so quarantine cannot race a reader.
+fn hash_exe_pair(root: &Path, first: &str, second: &str) -> Result<BTreeMap<String,String>,String> {
+    let read = |relative: &str| -> Result<_,String> {
+        let path = safe_relative(root, relative)?;
+        let mut files = BTreeMap::new();
+        hash_path(root, &path, &mut files)?;
+        Ok(files)
+    };
+    std::thread::scope(|scope| {
+        let background = std::thread::Builder::new().spawn_scoped(scope, || read(second));
+        let left = read(first);
+        let right = match background {
+            Ok(handle) => handle.join().map_err(|_| "Output verification thread panicked")?,
+            Err(_) => read(second),
+        };
+        let mut files = left?;
+        files.extend(right?);
+        Ok(files)
+    })
+}
+
 pub(crate) fn quarantine(root: &Path, relative: &str, backup: &Path) -> Result<(),String> {
     let path = safe_relative(root, relative)?;
     if !path.exists() { return Ok(()); }
@@ -155,7 +177,14 @@ impl Graph {
     fn outputs(&self,name:&str) -> Result<BTreeMap<String,String>,String> {
         if self.modular && matches!(name,"shader"|"desktop") { self.modular_budget()?; }
         let mut result=BTreeMap::new();
-        for p in self.component_paths(name) {
+        let mut pending = self.component_paths(name);
+        if !self.modular && matches!(name, "worker" | "desktop") {
+            if let [first, second] = pending {
+                result = hash_exe_pair(&self.root, first, second)?;
+                pending = &[];
+            }
+        }
+        for p in pending {
             let path=safe_relative(&self.root,p)?;
             if matches!(name,"runtime"|"shader") && !std::fs::metadata(&path).is_ok_and(|m|m.is_file() && m.len()>0) { return Err(format!("Missing or empty modular artifact: {p}")); }
             hash_path(&self.root,&path,&mut result)?;
@@ -175,7 +204,7 @@ impl Graph {
         }
         Ok(result)
     }
-    pub(crate) fn start(&mut self, name:&str, steps:&[BuildStep]) -> Result<(String,bool),String> {
+    pub(crate) fn start(&mut self, name:&str, steps:&[BuildStep]) -> Result<(String,bool,String),String> {
         let deps:Vec<String>=if name=="desktop" {
             (if self.modular { &["frontend","runtime","shader"][..] } else { &["frontend","worker"][..] }).iter().map(|n|self.records.get(*n).ok_or("Missing component dependency".to_string())
                 .and_then(|r|serde_json::to_vec(r).map(|v|digest(&v)).map_err(|e|e.to_string()))).collect::<Result<_,_>>()?
@@ -183,13 +212,24 @@ impl Graph {
             vec![digest(&serde_json::to_vec(self.records.get("runtime").ok_or("Missing runtime dependency")?).map_err(|e|e.to_string())?)]
         }else{Vec::new()};
         let key=key(name,&self.tree,steps,&self.env,&deps,self.modular)?;
-        let matched=self.records.get(name).is_some_and(|r|r.key==key && self.outputs(name).is_ok_and(|v|v==r.outputs));
+        let (matched,reason)=match self.records.get(name) {
+            None=>(false,"receipt missing".to_owned()),
+            Some(r) if r.key!=key=>(false,format!("input key changed: {} -> {}",r.key,key)),
+            Some(r)=>match self.outputs(name) {
+                Ok(v) if v==r.outputs=>(true,if self.production {"Production requires execution".into()}else{"verified inputs and outputs".into()}),
+                Ok(v)=>{
+                    let changed=r.outputs.keys().chain(v.keys()).filter(|p|r.outputs.get(*p)!=v.get(*p)).min();
+                    (false,format!("output digest changed: {}",changed.map(String::as_str).unwrap_or("unknown")))
+                }
+                Err(e)=>(false,format!("output verification failed: {e}")),
+            },
+        };
         if !matched {
             self.records.remove(name);
             self.save()?; // invalidate before touching any output
             for p in self.component_paths(name) { quarantine(&self.root,p,&self.backup)?; }
         }
-        Ok((key,matched && !self.production))
+        Ok((key,matched && !self.production,reason))
     }
     pub(crate) fn finish(&mut self,name:&str,key:String) -> Result<(),String> {
         let outputs=self.outputs(name)?;
@@ -238,17 +278,76 @@ mod tests {
             ],"outputs":[]
         })).unwrap();
         let mut graph=Graph::new(&temp,&profile,"tools".into(),false).unwrap().unwrap();
-        let (key,hit)=graph.start("frontend",&profile.steps).unwrap();assert!(!hit);
+        let (key,hit,reason)=graph.start("frontend",&profile.steps).unwrap();assert!(!hit);assert_eq!(reason,"receipt missing");
         for file in ["apps/desktop/dist/index.html","apps/desktop/src-tauri/icons/icon.ico"] {
             let path=temp.join(file);fs::create_dir_all(path.parent().unwrap()).unwrap();fs::write(path,b"fresh").unwrap();
         }
         graph.finish("frontend",key).unwrap();
-        let (_,hit)=graph.start("frontend",&profile.steps).unwrap();assert!(hit);
+        let (_,hit,reason)=graph.start("frontend",&profile.steps).unwrap();assert!(hit);assert_eq!(reason,"verified inputs and outputs");
+        for component in ["worker", "desktop"] {
+            let (key,hit,_) = graph.start(component,&profile.steps).unwrap();
+            assert!(!hit);
+            let mut serial = BTreeMap::new();
+            for file in paths(component) {
+                let path = graph.root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path,b"fresh").unwrap();
+                hash_path(&graph.root,&path,&mut serial).unwrap();
+            }
+            graph.finish(component,key).unwrap();
+            assert_eq!(graph.outputs(component).unwrap(),serial);
+            assert!(graph.start(component,&profile.steps).unwrap().1);
+        }
+        for (component,index) in [("desktop",0),("worker",1)] {
+            let changed = paths(component)[index];
+            fs::write(temp.join(changed),b"stale").unwrap();
+            let (_,hit,reason) = graph.start(component,&profile.steps).unwrap();
+            assert!(!hit);
+            assert_eq!(reason,format!("output digest changed: {changed}"));
+            for file in paths(component) {
+                assert!(!temp.join(file).exists());
+                assert!(graph.backup.join(file).is_file());
+            }
+        }
         fs::write(temp.join("apps/desktop/dist/index.html"),b"tamper").unwrap();
-        let (_,hit)=graph.start("frontend",&profile.steps).unwrap();assert!(!hit);
+        let (_,hit,reason)=graph.start("frontend",&profile.steps).unwrap();assert!(!hit);assert!(reason.contains("output digest changed"));
         assert!(!temp.join("apps/desktop/dist/index.html").exists());
         assert!(graph.backup.join("apps/desktop/dist/index.html").exists());
         fs::remove_dir_all(&temp).unwrap();
+    }
+    #[test]
+    fn paired_output_hashes_match_serial_reads() {
+        use std::{fs, time::Instant};
+        let temp = std::env::temp_dir().join(format!("dbm-pair-{}",std::process::id()));
+        fs::create_dir_all(&temp).unwrap();
+        let root = temp.canonicalize().unwrap();
+        let names = ["left.exe","right.exe"];
+        // Synthetic files sized like the historical worker pair. Timings are
+        // informational because runner CPU and storage contention vary.
+        for (index,name) in names.iter().enumerate() {
+            let path = root.join(name);
+            fs::write(&path,[index as u8 + 1]).unwrap();
+            fs::OpenOptions::new().write(true).open(path).unwrap().set_len(49_892_352).unwrap();
+        }
+        let serial = || {
+            let mut hashes = BTreeMap::new();
+            for name in names { hash_path(&root,&root.join(name),&mut hashes).unwrap(); }
+            hashes
+        };
+        let expected = serial();
+        assert_ne!(expected[names[0]], expected[names[1]]);
+        for paired in [true,false,false,true] {
+            let start = Instant::now();
+            let hashes = if paired { hash_exe_pair(&root,names[0],names[1]).unwrap() } else { serial() };
+            println!("Worker SHA-256 pair parallel={paired} elapsed={} ms",start.elapsed().as_millis());
+            assert_eq!(hashes,expected);
+        }
+        for name in names {
+            fs::remove_file(root.join(name)).unwrap();
+            assert!(hash_exe_pair(&root,names[0],names[1]).is_err());
+            fs::write(root.join(name),b"restored").unwrap();
+        }
+        fs::remove_dir_all(temp).unwrap();
     }
     #[test]
     fn modular_input_isolation() {

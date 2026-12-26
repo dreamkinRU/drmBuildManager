@@ -380,7 +380,10 @@ fn process_alive(pid:u32)->bool{
 #[cfg(not(windows))]
 fn process_alive(_pid:u32)->bool{false}
 #[cfg(windows)]
-struct UpdateLock(std::fs::File);
+struct UpdateLock {
+    // Keep the file handle alive for the lifetime of the exclusive lock.
+    _file: std::fs::File,
+}
 #[cfg(windows)]
 fn try_acquire_update_lock(root:&Path)->Result<UpdateLock,String>{
     use std::os::windows::fs::OpenOptionsExt;
@@ -390,7 +393,7 @@ fn try_acquire_update_lock(root:&Path)->Result<UpdateLock,String>{
         .create(true)
         .share_mode(0)
         .open(root.join(".app-update.lock"))
-        .map(UpdateLock)
+        .map(|file| UpdateLock { _file: file })
         .map_err(|_|"Другое обновление приложения уже выполняется".to_string())
 }
 #[cfg(not(windows))]

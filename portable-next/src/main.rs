@@ -733,12 +733,31 @@ mod native_tests {
             "steps":[{"operation":"process","cwd":".","executable":"rustc","args":["main.rs","-o","fixture.exe"]}],
             "outputs":[{"kind":"desktop","path":"fixture.exe"}]
         })).unwrap();
-        let log=Arc::new(Mutex::new(Vec::<String>::new()));
-        let sink=log.clone();
-        execute_profile(&root,&profile,Arc::new(Mutex::new(JobState::default())),false,Arc::new(move|_,message,_|sink.lock().unwrap().push(message))).unwrap();
-        assert!(Command::new(root.join("fixture.exe")).output().unwrap().status.success());
-        assert!(log.lock().unwrap().iter().any(|line|line.contains("fixture.exe")));
-        println!("{}",log.lock().unwrap().join("\n"));
+        #[cfg(windows)]
+        let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
+        #[cfg(windows)]
+        cache.lock().unwrap().take();
+        let run=||{
+            let log=Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink=log.clone();
+            execute_profile(&root,&profile,Arc::new(Mutex::new(JobState::default())),false,Arc::new(move|_,message,_|sink.lock().unwrap().push(message))).unwrap();
+            assert!(Command::new(root.join("fixture.exe")).output().unwrap().status.success());
+            let messages=log.lock().unwrap().join("\n");
+            println!("{messages}");
+            assert!(messages.contains("fixture.exe"));
+            messages
+        };
+        let first=run();
+        #[cfg(windows)]
+        {
+            assert!(first.contains("MSVC: in-process activation cache primed"),"{first}");
+            let second=run();
+            assert!(second.contains("MSVC: in-process activation cache hit"),"{second}");
+            assert!(!second.contains("activation cache primed"),"{second}");
+            cache.lock().unwrap().take();
+        }
+        #[cfg(not(windows))]
+        drop(first);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -970,6 +989,11 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         sink(kind,message,step);
     });
     reporter("info",format!("Профиль {} · Журнал сборки: {}",profile_id,log_path.display()),0);
+    // Identify candidates sharing the same package version without rehashing on warm builds.
+    static BUILDER_SHA:std::sync::OnceLock<String>=std::sync::OnceLock::new();
+    let sha=BUILDER_SHA.get_or_init(||std::env::current_exe().ok()
+        .and_then(|path|file_sha256(&path).ok()).unwrap_or_else(||"unavailable".into()));
+    reporter("info",format!("Builder v{} · PID {} · EXE SHA-256 {sha}",env!("CARGO_PKG_VERSION"),std::process::id()),0);
     // Previous local output without a matching verified receipt is never accepted
     // merely because the file exists. Keep it in a per-run backup, not delete it.
     let mut result=(||->Result<(),String>{
@@ -1085,7 +1109,7 @@ fn decode_output(bytes:&[u8])->String{
             0xC0..=0xDF=>char::from_u32(0x0410+(b-0xC0)as u32).unwrap_or('\u{FFFD}'),
             0xE0..=0xFF=>char::from_u32(0x0430+(b-0xE0)as u32).unwrap_or('\u{FFFD}'),
             0xA8=>'Ё',0xB8=>'ё',
-            _=>(b as char)
+            _=> b as char
         }).collect::<String>())
     }
 }
@@ -1396,9 +1420,50 @@ fn clang_resolver_skips_missing_directory(){
     std::fs::remove_dir_all(root).unwrap();
 }
 #[cfg(windows)]
+fn portable_build_tools_ready(native:bool,node_version:&str)->bool{
+    let Ok(deps)=config_file("dependencies") else{return false};
+    portable_tools_ready_at(&deps,native,node_version)
+}
+#[cfg(windows)]
+fn portable_tools_ready_at(deps:&Path,native:bool,node_version:&str)->bool{
+    let rust=deps.join("rust");
+    if !rust.join("bin/cargo.exe").is_file() || !rust.join("bin/rustc.exe").is_file() || !rust.join("lib/rustlib/x86_64-pc-windows-msvc/lib").is_dir(){return false}
+    if native && (!deps.join("cmake/bin/cmake.exe").is_file() || !deps.join("ninja/ninja.exe").is_file()){return false}
+    if !node_version.is_empty(){
+        let node=deps.join("node/node.exe");
+        if !node.is_file() || !deps.join("node/npm.cmd").is_file(){return false}
+        let Ok(out)=Command::new(node).arg("--version").output() else{return false};
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim()!=format!("v{}",node_version.trim_start_matches('v')){return false}
+    }
+    true
+}
+#[cfg(all(test,windows))]
+#[test]
+fn provisioning_fast_path_fails_closed_when_missing_or_mismatched(){
+    let root=std::env::temp_dir().join(format!("dbm-provision-test-{}",std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    // Require a truly complete portable toolchain, never accept a bare binary.
+    assert!(!portable_tools_ready_at(&root,true,"22.23.5"));
+    for file in ["rust/bin/cargo.exe","rust/bin/rustc.exe","cmake/bin/cmake.exe","ninja/ninja.exe"]{
+        let path=root.join(file);std::fs::create_dir_all(path.parent().unwrap()).unwrap();std::fs::write(path,b"fixture").unwrap();
+    }
+    std::fs::create_dir_all(root.join("rust/lib/rustlib/x86_64-pc-windows-msvc/lib")).unwrap();
+    assert!(portable_tools_ready_at(&root,true,""));
+    assert!(!portable_tools_ready_at(&root,true,"22.23.5"));
+    std::fs::remove_file(root.join("ninja/ninja.exe")).unwrap();
+    assert!(!portable_tools_ready_at(&root,true,""));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+#[cfg(windows)]
 fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter,native:bool,node_version:&str)->Result<(),String>{
     let deps=config_file("dependencies")?;
     std::fs::create_dir_all(&deps).map_err(|e|e.to_string())?;
+    // Only skip provisioning if the entire pinned portable bundle is present.
+    // The full version/SHA/environment verification still runs in verify_toolchain.
+    if portable_build_tools_ready(native,node_version){
+        report("info","Toolchain: portable bundle present; provisioning subprocess skipped (full verification follows)".into(),0);
+        return Ok(())
+    }
     let script=include_str!("prepare-build-tools.ps1");
     let mut cmd=Command::new("powershell.exe");
     cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("DBM_DEPENDENCIES",&deps).env("DBM_NATIVE_TOOLS",if native{"true"}else{"false"}).env("DBM_NODE_VERSION",node_version).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1413,6 +1478,9 @@ fn discover_vulkan_sdk()->Option<PathBuf>{
     let mut candidates=Vec::new();
     if let Some(p)=std::env::var_os("VULKAN_SDK"){candidates.push(PathBuf::from(p));}
     if let Ok(p)=config_file("dependencies"){candidates.push(p.join("vulkan"));candidates.push(p.join("vulkan").join("1.4.363.1"));}
+    // Prefer explicit and portable SDKs without probing unrelated drives.
+    if let Some(sdk)=candidates.into_iter().find(|p|valid_vulkan_sdk(p)){return Some(sdk)}
+    let mut candidates=Vec::new();
     for drive in 'C'..='Z'{
         let root=PathBuf::from(format!("{drive}:\\VulkanSDK"));
         if let Ok(entries)=std::fs::read_dir(root){
@@ -1431,6 +1499,164 @@ fn prepare_vulkan_sdk(state:&Arc<Mutex<JobState>>,report:&Reporter)->Result<Path
     }
     let _=(state,report);
     Err("Vulkan SDK не найден: необходимы Include/vulkan/vulkan.h, Lib/vulkan-1.lib и Bin/glslc.exe. Автоматическая компактная загрузка пока недоступна.".into())
+}
+#[cfg(windows)]
+#[derive(Clone)]
+struct MsvcActivation {
+    vc:PathBuf,
+    env:Vec<(String,std::ffi::OsString)>,
+    // Exact inherited state which can influence vcvars64.bat.
+    inherited:Vec<(String,Option<std::ffi::OsString>)>,
+    signatures:Vec<(PathBuf,u64,String)>,
+}
+#[cfg(windows)]
+static MSVC_ACTIVATION:std::sync::OnceLock<Mutex<Option<MsvcActivation>>>=std::sync::OnceLock::new();
+#[cfg(windows)]
+fn msvc_inherited()->Vec<(String,Option<std::ffi::OsString>)>{
+    ["PATH","INCLUDE","LIB","LIBPATH","ProgramFiles(x86)","ProgramFiles","SystemRoot","VSINSTALLDIR",
+     "VCINSTALLDIR","VCToolsInstallDir","VCToolsVersion","WindowsSdkDir","WindowsSDKVersion",
+     "UniversalCRTSdkDir","UCRTVersion","VSCMD_ARG_HOST_ARCH","VSCMD_ARG_TGT_ARCH","__VSCMD_PREINIT_PATH",
+     "VisualStudioVersion","VSCMD_VER","VSCMD_SKIP_SENDTELEMETRY","VSCMD_DEBUG","VSCMD_START_DIR",
+     "PROCESSOR_ARCHITECTURE","PROCESSOR_IDENTIFIER","PreferredToolArchitecture","Platform","CommandPromptType"]
+       .into_iter().map(|k|(k.to_owned(),std::env::var_os(k))).collect()
+}
+#[cfg(windows)]
+fn msvc_file_signature(path:&Path)->Result<(PathBuf,u64,String),String>{
+    let meta=std::fs::metadata(path).map_err(|e|format!("MSVC cache file unavailable {}: {e}",path.display()))?;
+    if !meta.is_file(){return Err(format!("MSVC cache file unavailable: {}",path.display()))}
+    Ok((path.to_path_buf(),meta.len(),file_sha256(path)?))
+}
+#[cfg(windows)]
+fn msvc_optional_signature(path:&Path)->Result<(PathBuf,u64,String),String>{
+    match std::fs::metadata(path){
+        Ok(meta) if meta.is_file()=>Ok((path.to_path_buf(),meta.len(),file_sha256(path)?)),
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>Ok((path.to_path_buf(),0,String::new())),
+        other=>Err(format!("MSVC optional cache file {}: {:?}",path.display(),other))
+    }
+}
+#[cfg(windows)]
+fn msvc_signatures(vc:&Path,env:&[(String,std::ffi::OsString)])->Result<Vec<(PathBuf,u64,String)>,String>{
+    let vswhere=PathBuf::from(std::env::var_os("ProgramFiles(x86)").ok_or("ProgramFiles(x86) не задан")?)
+        .join("Microsoft Visual Studio/Installer/vswhere.exe");
+    let cl=resolve_env_exe(env,"cl.exe").ok_or("MSVC x64 compiler not found")?;
+    let link=cl.with_file_name("link.exe");
+    let vc_dir=vc.parent().ok_or("vcvars64 parent missing")?;
+    let vcinstall=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("VCINSTALLDIR")).map(|(_,v)|PathBuf::from(v));
+    let sdk=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("WindowsSdkDir")).map(|(_,v)|PathBuf::from(v)).ok_or("WindowsSdkDir missing")?;
+    let sdk_version=env.iter().find(|(k,_)|k.eq_ignore_ascii_case("WindowsSDKVersion"))
+        .map(|(_,v)|v.to_string_lossy().trim_matches(['\\','/']).to_owned()).filter(|v|!v.is_empty()).ok_or("WindowsSDKVersion missing")?;
+    let mut required=vec![vswhere,vc.to_path_buf(),vc_dir.join("vcvarsall.bat"),cl,link,sdk.join("Include").join(sdk_version).join("um/windows.h")];
+    let mut optional=Vec::new();
+    if let Some(dir)=vcinstall{
+        optional.push(dir.join("Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"));
+        optional.push(dir.join("Auxiliary/Build/Microsoft.VCToolsVersion.v143.default.txt"));
+    }
+    required.sort();required.dedup();
+    optional.sort();optional.dedup();
+    let mut result=required.iter().map(|path|msvc_file_signature(path)).collect::<Result<Vec<_>,_>>()?;
+    result.extend(optional.iter().map(|path|msvc_optional_signature(path)).collect::<Result<Vec<_>,_>>()?);
+    result.sort_by(|a,b|a.0.cmp(&b.0));
+    Ok(result)
+}
+#[cfg(all(test,windows))]
+fn msvc_cache_matches(previous:&MsvcActivation,vc:&Path,inherited:&[(String,Option<std::ffi::OsString>)],signatures:&[(PathBuf,u64,String)])->bool{
+    msvc_cache_miss_reason(previous,vc,inherited,signatures).is_none()
+}
+#[cfg(all(test,windows))]
+#[test]
+fn msvc_cache_reason_explains_misses_without_exposing_environment(){
+    let vc=PathBuf::from("C:/Program Files/Microsoft Visual Studio/VC/Auxiliary/Build/vcvars64.bat");
+    let inherited=vec![("PATH".into(),Some(std::ffi::OsString::from("private-environment")))];
+    let signatures=vec![(vc.clone(),3,"hash".into())];
+    let entry=MsvcActivation{vc:vc.clone(),env:Vec::new(),inherited:inherited.clone(),signatures:signatures.clone()};
+    assert_eq!(msvc_cache_miss_reason(&entry,&vc,&inherited,&signatures),None);
+    assert_eq!(msvc_cache_miss_reason(&entry,&vc.with_file_name("other.bat"),&inherited,&signatures),Some("Visual Studio installation selection changed"));
+    let changed=vec![("PATH".into(),Some(std::ffi::OsString::from("another-private-environment")))];
+    assert_eq!(msvc_cache_miss_reason(&entry,&vc,&changed,&signatures),Some("inherited process environment changed"));
+    let changed_signatures=vec![(vc.clone(),3,"newhash".into())];
+    assert_eq!(msvc_cache_miss_reason(&entry,&vc,&inherited,&changed_signatures),Some("MSVC/SDK file signatures changed"));
+}
+#[cfg(all(test,windows))]
+#[test]
+fn msvc_activation_cache_invalidates_on_changes(){
+    let root=std::env::temp_dir().join(format!("dbm-msvc-cache-test-{}",std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let vc=root.join("vcvars64.bat");
+    let other=root.join("other-vcvars64.bat");
+    std::fs::write(&vc,b"set A=1").unwrap();
+    let digest=file_sha256(&vc).unwrap();
+    let inherited=vec![("PATH".to_owned(),Some(std::ffi::OsString::from("fixture")))];
+    let signatures=vec![(vc.clone(),7,digest.clone())];
+    let entry=MsvcActivation{vc:vc.clone(),env:Vec::new(),inherited:inherited.clone(),signatures:signatures.clone()};
+    assert!(msvc_cache_matches(&entry,&vc,&inherited,&signatures));
+    assert!(!msvc_cache_matches(&entry,&other,&inherited,&signatures));
+    let changed_env=vec![("PATH".to_owned(),Some(std::ffi::OsString::from("changed")))];
+    assert!(!msvc_cache_matches(&entry,&vc,&changed_env,&signatures));
+    std::fs::write(&vc,b"set A=2").unwrap();
+    let changed=vec![(vc.clone(),7,file_sha256(&vc).unwrap())];
+    assert_ne!(digest,changed[0].2);
+    assert!(!msvc_cache_matches(&entry,&vc,&inherited,&changed));
+    let mut missing=signatures.clone();missing[0].2.clear();
+    assert!(!msvc_cache_matches(&entry,&vc,&inherited,&missing));
+    let absent=root.join("optional-missing.txt");
+    let missing_optional=msvc_optional_signature(&absent).unwrap();
+    assert_eq!(missing_optional.1,0);
+    assert!(missing_optional.2.is_empty());
+    std::fs::write(&absent,b"appeared").unwrap();
+    assert_ne!(missing_optional,msvc_optional_signature(&absent).unwrap());
+    std::fs::remove_file(&vc).unwrap();
+    assert!(msvc_file_signature(&vc).is_err(),"missing MSVC script must invalidate the cache");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+#[cfg(windows)]
+fn msvc_cache_miss_reason(previous:&MsvcActivation,vc:&Path,inherited:&[(String,Option<std::ffi::OsString>)],signatures:&[(PathBuf,u64,String)])->Option<&'static str>{
+    if previous.vc!=vc{return Some("Visual Studio installation selection changed")}
+    if previous.inherited!=inherited{return Some("inherited process environment changed")}
+    if previous.signatures!=signatures{return Some("MSVC/SDK file signatures changed")}
+    None
+}
+#[cfg(windows)]
+fn msvc_activation_cached(report:&Reporter)->Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>{
+    let inherited=msvc_inherited();
+    let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
+    let previous=cache.lock().map_err(|_|"MSVC activation cache poisoned")?.clone();
+    if let Some(previous)=previous{
+        // Re-run discovery before cache reuse so an updated VS installation is noticed.
+        match msvc_setup_script(){
+            Ok(vc)=>match msvc_signatures(&vc,&previous.env){
+                Ok(signatures)=>{
+                    if let Some(reason)=msvc_cache_miss_reason(&previous,&vc,&inherited,&signatures){
+                        report("info",format!("MSVC: in-process activation cache invalidated: {reason}"),0);
+                    }else{
+                        report("info","MSVC: in-process activation cache hit; compiler and SDK validation follows".into(),0);
+                        return Ok((vc,previous.env))
+                    }
+                }
+                Err(error)=>report("info",format!("MSVC: in-process activation cache unavailable: {error}; activating fresh environment"),0),
+            },
+            Err(error)=>report("info",format!("MSVC: in-process activation cache unavailable: {error}; retrying discovery"),0),
+        }
+        *cache.lock().map_err(|_|"MSVC activation cache poisoned")?=None;
+    }else{
+        report("info","MSVC: in-process activation cache empty; activating fresh environment".into(),0);
+    }
+    let vc=msvc_setup_script()?;
+    let mut cmd=msvc_activation_command(&vc)?;
+    let env=read_msvc_environment(&mut cmd)?;
+    // File signatures are solely a cache optimization, never a prerequisite
+    // for using a successfully activated environment.
+    match msvc_signatures(&vc,&env){
+        Ok(signatures)=>{
+            *cache.lock().map_err(|_|"MSVC activation cache poisoned")?=Some(MsvcActivation{
+                vc:vc.clone(),env:env.clone(),inherited,signatures
+            });
+            report("info","MSVC: in-process activation cache primed; compiler and SDK validation follows".into(),0);
+        }
+        Err(error)=>{
+            report("info",format!("MSVC: in-process activation cache not primed: {error}; fresh environment retained for full toolchain validation"),0);
+        }
+    }
+    Ok((vc,env))
 }
 #[cfg(windows)]
 fn msvc_setup_script()->Result<PathBuf,String>{
@@ -1490,17 +1716,13 @@ fn resolve_env_exe(env:&[(String,std::ffi::OsString)],name:&str)->Option<PathBuf
     std::env::split_paths(path).map(|dir|dir.join(name)).find(|p|p.is_file())
 }
 #[cfg(windows)]
-fn portable_environment(report:&Reporter)->Result<Vec<(String,std::ffi::OsString)>,String>{
+fn portable_environment(report:&Reporter,activation:Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>)->Result<Vec<(String,std::ffi::OsString)>,String>{
     let deps=config_file("dependencies")?;
     let cache=config_file("cache")?;
     let temp=cache.join("temp");
     for p in [&deps,&cache,&temp]{std::fs::create_dir_all(p).map_err(|e|e.to_string())?;}
     let mut compiler_env=Vec::new();
-    report("info","MSVC: поиск vswhere и активация установленного окружения".into(),0);
-    match msvc_setup_script().and_then(|vc|{
-        let mut cmd=msvc_activation_command(&vc)?;
-        read_msvc_environment(&mut cmd).map(|env|(vc,env))
-    }){
+    match activation{
         Ok((vc,env))=>{compiler_env=env;report("info",format!("MSVC: {}",vc.display()),0);}
         Err(error)=>report("info",format!("MSVC: {error}; проверяем унаследованный PATH"),0),
     }
@@ -1652,8 +1874,18 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
             return Err(format!("Нужен Node.js {}, обнаружен {actual}. Установите указанную версию Node.js.",expected.trim()))
         }
         versions.insert("node".into(),actual);
-        for (tool,args) in [("npm.cmd",vec!["--version"]),("python",vec!["--version"]),("cmake",vec!["--version"]),("ninja",vec!["--version"])]{
-            versions.insert(tool.into(),probe(tool,&args)?);
+        // Independent read-only probes: retain the original result order and digest.
+        let results=std::thread::scope(|scope|{
+            let handles=["npm.cmd","python","cmake","ninja"].into_iter()
+                .map(|tool|(tool,scope.spawn(move ||probe(tool,&["--version"]))))
+                .collect::<Vec<_>>();
+            handles.into_iter().map(|(tool,handle)|{
+                let result=handle.join().unwrap_or_else(|_|Err(format!("Проверка {tool}: поток завершился аварийно")));
+                (tool,result)
+            }).collect::<Vec<_>>()
+        });
+        for (tool,result) in results{
+            versions.insert(tool.into(),result?);
         }
     }
     if let Some(expected)=build.prerequisites.get("vulkanSdk"){
@@ -1683,11 +1915,14 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
 }
 fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_launch:bool,report:Reporter)->Result<(),String>{
     let profile_started=std::time::Instant::now();
+    let prepare_dependencies=||->Result<Option<PathBuf>,String>{
     #[cfg(windows)]
     if build.repository.is_some() && !build.steps.iter().any(|s|s.env.contains_key("LIBCLANG_PATH")){
         let node=build.prerequisites.get("nodeVersionFile").map(|file|std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())).transpose()?.unwrap_or_default();
         prepare_build_tools(&state,&report,!node.trim().is_empty(),node.trim())?;
     }
+    report("timing",format!("Performance: dependency preparation (without clang) {} ms",profile_started.elapsed().as_millis()),0);
+    let clang_started=std::time::Instant::now();
     #[cfg(windows)]
     report("info","Toolchain: начинается подготовка компонентов до компиляции".into(),0);
     let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
@@ -1696,8 +1931,31 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
             prepare_build_tools(&state,&report,true,version.trim())?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
         None=>None
     };
+    report("timing",format!("Performance: clang/dependency preparation {} ms",clang_started.elapsed().as_millis()),0);
+    Ok(clang)
+    };
     #[cfg(windows)]
-    let mut portable_env=portable_environment(&report)?;
+    let (clang,mut portable_env)=std::thread::scope(|scope|->Result<_,String>{
+        // MSVC discovery reads installed tools; provisioning writes portable tools.
+        // Join before constructing the final PATH.
+        report("info","MSVC: поиск vswhere и активация установленного окружения".into(),0);
+        let activation=scope.spawn(||{
+            let started=std::time::Instant::now();
+            let result=msvc_activation_cached(&report);
+            (result,started.elapsed())
+        });
+        let clang=prepare_dependencies();
+        let environment_started=std::time::Instant::now();
+        let (activation,elapsed)=activation.join().map_err(|_|"MSVC activation thread panicked".to_owned())?;
+        let clang=clang?;
+        report("timing",format!("Performance: MSVC activation (overlapping dependency preparation) {} ms",elapsed.as_millis()),0);
+        let env=portable_environment(&report,activation)?;
+        report("timing",format!("Performance: portable environment (remaining wait and assembly) {} ms",environment_started.elapsed().as_millis()),0);
+        Ok((clang,env))
+    })?;
+    #[cfg(not(windows))]
+    let clang=prepare_dependencies()?;
+    let vulkan_started=std::time::Instant::now();
     #[cfg(windows)]
     if build.steps.iter().any(|s|s.args.iter().any(|a|a.split(',').any(|f|f=="vulkan"))){
         let sdk=prepare_vulkan_sdk(&state,&report)?;
@@ -1710,6 +1968,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         portable_env.push(("CMAKE_PREFIX_PATH".into(),std::env::join_paths(prefix).map_err(|e|e.to_string())?));
         portable_env.push(("VULKAN_SDK".into(),sdk.into_os_string()));
     }
+    report("timing",format!("Performance: Vulkan discovery {} ms",vulkan_started.elapsed().as_millis()),0);
     report("timing",format!("Performance: toolchain preparation {} ms",profile_started.elapsed().as_millis()),0);
     let verification_started=std::time::Instant::now();
     let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some()&&std::env::var("DBM_CI_SMART_SKIP").as_deref()!=Ok("true"));
@@ -1734,7 +1993,9 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 if !current_group.is_empty() && !group_cached{graph.finish(&current_group,std::mem::take(&mut group_key))?;}
                 current_group=step.component.clone();
                 let cache_started=std::time::Instant::now();
-                (group_key,group_cached)=graph.start(&current_group,&build.steps)?;
+                let reason;
+                (group_key,group_cached,reason)=graph.start(&current_group,&build.steps)?;
+                report("info",format!("Cache decision: {}: {}",current_group,reason),i+1);
                 report("timing",format!("Performance: component {} cache decision {} ms; hit={}",current_group,cache_started.elapsed().as_millis(),group_cached),i+1);
             }
         }
@@ -2087,7 +2348,7 @@ struct OutputInfo{bytes:Option<u64>,mode:Option<String>}
 #[tauri::command]
 async fn output_info(workspace:String,profile_id:String)->Result<OutputInfo,String>{
  tauri::async_runtime::spawn_blocking(move||{
- let (exe,build)=existing_output(workspace,profile_id)?;
+ let (exe,_build)=existing_output(workspace,profile_id)?;
  let bytes=std::fs::metadata(&exe).ok().filter(|m|m.is_file()).map(|m|m.len());
  let mode=Some(if load_settings()?.production_build{"Production".into()}else{"Fast".into()});
  Ok(OutputInfo{bytes,mode})
