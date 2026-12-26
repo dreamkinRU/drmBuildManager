@@ -7,17 +7,45 @@ if ($repo -ne 'dreamkinRU/drmBuildManager' -or $env:GITHUB_ACTOR -ne 'dreamkinRU
 $q=Get-Content -LiteralPath $RequestPath -Raw | ConvertFrom-Json
 if ($Publish -and $q.publish -ne $true) { throw 'Explicit publish approval required' }
 function Api($path) { gh api "repos/$repo/$path" | ConvertFrom-Json }
-function Snapshot($tag) { $r=Api "releases/tags/$tag"; return ($r | ConvertTo-Json -Depth 30 -Compress) }
+function Snapshot($tag) {
+ $r=Api "releases/tags/$tag"
+ $assets=@(foreach($a in ($r.assets | Sort-Object name)) {
+  [ordered]@{id=$a.id;name=$a.name;size=$a.size;digest=$a.digest;created_at=$a.created_at;updated_at=$a.updated_at}
+ })
+ $identity=[ordered]@{
+  id=$r.id;tag_name=$r.tag_name;name=$r.name;body=$r.body;draft=$r.draft;prerelease=$r.prerelease
+  target_commitish=$r.target_commitish;created_at=$r.created_at;published_at=$r.published_at;updated_at=$r.updated_at;assets=$assets
+ }
+ return ($identity | ConvertTo-Json -Depth 30 -Compress)
+}
 function Download($tag,$dir) { New-Item -ItemType Directory -Force $dir | Out-Null; gh release download $tag --repo $repo --dir $dir --pattern '*' ; ./tests/packaging/verify-update-manifest.ps1 -Destination $dir }
 function Hash($p) { (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Upload($dir) { foreach($name in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) { gh release upload latest --repo $repo (Join-Path $dir $name) --clobber } }
 function Compare($a,$b) { foreach($f in Get-ChildItem $a -File) { if ((Hash $f.FullName) -ne (Hash (Join-Path $b $f.Name))) { throw "Byte mismatch: $($f.Name)" } } }
-foreach($id in $q.runs) {
- $run=Api "actions/runs/$id"
- if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo) { throw "CI mismatch $id" }
- if($run.head_sha -ne $q.sourceSha) {
-  $comparison=Api "compare/$($q.sourceSha)...$($run.head_sha)"
-  if($comparison.status -ne 'ahead' -or $comparison.merge_base_commit.sha -ne $q.sourceSha -or @($comparison.files).Count -ne 1 -or $comparison.files[0].filename -ne '.github/workflows/studio-production.yml' -or $comparison.total_commits -ne 1) { throw "CI product inputs mismatch $id" }
+if ($q.version -eq '0.1.24') {
+ $head='5e354e6ddc28a393d5bcede6844cb5042669fe28'
+ $merged='bece263686ca62e02d5850cab0f64010c0c8d534'
+ $tree='72e4bc2a17b8d5d7956a41cbc67fe19dd188f690'
+ $expectedRuns=@(
+  @{id=51997225196;sha=$head;event='pull_request';path='.github/workflows/portable-next.yml'},
+  @{id=51997225181;sha=$head;event='pull_request';path='.github/workflows/local-modular.yml'},
+  @{id=52002129696;sha=$merged;event='push';path='.github/workflows/portable-next.yml'}
+ )
+ if ($q.sourceSha -ne $head -or $q.mainSha -ne $merged -or $q.exeSha256 -ne '082d3524c1b3609be307bc67b0a27fcbe8f66910cc2915de7f8d33f990bdb2f3' -or @($q.runs).Count -ne 3) { throw 'v0.1.24 release request is not the owner-accepted candidate' }
+ if (@(Compare-Object @($q.runs | Sort-Object) @($expectedRuns | ForEach-Object { $_.id } | Sort-Object)).Count -ne 0) { throw 'Unexpected v0.1.24 release CI runs' }
+ if ((Api "git/commits/$head").tree.sha -ne $tree -or (Api "git/commits/$merged").tree.sha -ne $tree -or (Api 'git/ref/heads/main').object.sha -ne $merged) { throw 'PR and merged main source trees differ or main moved' }
+ foreach($check in $expectedRuns) {
+  $run=Api "actions/runs/$($check.id)"
+  if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $check.sha -or $run.event -ne $check.event -or ($run.path -split '@')[0] -ne $check.path) { throw "Exact v0.1.24 CI run mismatch $($check.id)" }
+ }
+} else {
+ foreach($id in $q.runs) {
+  $run=Api "actions/runs/$id"
+  if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo) { throw "CI mismatch $id" }
+  if($run.head_sha -ne $q.sourceSha) {
+   $comparison=Api "compare/$($q.sourceSha)...$($run.head_sha)"
+   if($comparison.status -ne 'ahead' -or $comparison.merge_base_commit.sha -ne $q.sourceSha -or @($comparison.files).Count -ne 1 -or $comparison.files[0].filename -ne '.github/workflows/studio-production.yml' -or $comparison.total_commits -ne 1) { throw "CI product inputs mismatch $id" }
+  }
  }
 }
 if ($q.version -notmatch '^\d+\.\d+\.\d+$' -or $q.sourceSha -notmatch '^[a-f0-9]{40}$' -or $q.mainSha -notmatch '^[a-f0-9]{40}$' -or $q.exeSha256 -notmatch '^[a-f0-9]{64}$' -or @($q.runs | Select-Object -Unique).Count -lt 3) { throw 'Invalid release request' }
