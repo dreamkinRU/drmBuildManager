@@ -7,9 +7,11 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
 const [baselineDir,acceptedDir,evidenceFile]=process.argv.slice(2,5).map(p=>path.resolve(p));
-const bridgeMode=process.argv[5]==='bridge';
+const legacyRollback=process.argv[5]==='legacy-rollback';
+const bridgeMode=['bridge','bridge-rollback'].includes(process.argv[5]);
+const injectRollback=legacyRollback||process.argv[5]==='bridge-rollback';
 const helperOnly=process.argv[5]==='helper';
-const mode=bridgeMode?'external-legacy-bridge':helperOnly?'published-payload-real-helper':'actual-button';
+const mode=legacyRollback?'legacy-inherited-rollback':bridgeMode?'external-legacy-bridge':helperOnly?'published-payload-real-helper':'actual-button';
 const readManifest=async dir=>JSON.parse(await fs.readFile(path.join(dir,"update.json"),"utf8"));
 const old=await readManifest(baselineDir), next=await readManifest(acceptedDir);
 const versionParts=v=>{assert.match(v,/^\d+\.\d+\.\d+$/);return v.split(".").map(Number);};
@@ -28,6 +30,8 @@ const exited=p=>p.exitCode!==null||p.signalCode!==null;
 // Match Explorer/Windows PowerShell 5.1 instead of inheriting pwsh 7 module paths through Node.
 const winPsModules=[path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','Modules'),path.join(process.env.ProgramFiles||'C:\\Program Files','WindowsPowerShell','Modules')].join(';');
 const appEnv={...process.env,PSModulePath:winPsModules,DBM_CONFIG_DIR:root,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--force-renderer-accessibility'};
+for(const key of Object.keys(appEnv))if(key.startsWith('DBM_UPDATE_'))delete appEnv[key];
+if(injectRollback)appEnv.DBM_UPDATE_MODE='rollback';
 const uiaScript=fileURLToPath(new URL('./preview-uia.ps1',import.meta.url));
 async function waitFor(fn,ms,label){
   const deadline=Date.now()+ms; let last;
@@ -119,6 +123,18 @@ try{
   await waitFor(()=>exited(child)||!livePids().includes(child.pid),180000,"old process exit");
   const newPid=await waitFor(()=>livePids().find(pid=>pid!==child.pid),90000,"restarted process");
   console.log("Restarted Builder PID "+newPid);
+  if(legacyRollback){
+    await waitFor(()=>ready(newPid,old.version),90000,"legacy rollback relaunched old GUI");
+    await waitFor(async()=>!(await fs.readdir(root)).some(n=>n.startsWith(".app-update-")),60000,"legacy stage cleanup");
+    for(const entry of old.files)await verify(path.join(root,entry.path),entry);
+    for(const [rel,value] of Object.entries(keep))assert.equal(await fs.readFile(path.join(root,rel),"utf8"),value,"Preserve "+rel);
+    const logs={};
+    for(const name of (await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-")))logs[name]=(await fs.stat(path.join(root,"logs",name))).size;
+    assert.ok(Object.keys(logs).length>0,"Expected real updater log");
+    assert.ok(Object.values(logs).every(n=>n===0),"Expected silent rollback logs");
+    const evidence={pass:true,reproduced:true,mode,from:old.version,detected:next.version,installed:old.version,oldSha:await sha(exe),sourceSha:next.sourceSha,realButton:true,emptyLogs:logs,stageCleaned:true};
+    await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2)); console.log(JSON.stringify(evidence));
+  }else{
   await waitFor(()=>ready(newPid,next.version),90000,"restarted Preview GUI");
   await waitFor(async()=>!(await fs.readdir(root)).some(n=>n.startsWith(".app-update-")),60000,"successful helper cleanup/health ack");
   for(const entry of next.files){
@@ -144,6 +160,7 @@ try{
   }
   const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly&&!bridgeMode,mode,publicPreview:true,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2)); console.log(JSON.stringify(evidence));
+  }
 }catch(error){
   const logs={};
   try{for(const name of (await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"))){logs[name]=(await fs.readFile(path.join(root,"logs",name),"utf8")).slice(-4000);}}catch{}

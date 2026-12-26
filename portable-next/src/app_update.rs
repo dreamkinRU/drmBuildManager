@@ -73,11 +73,13 @@ fn powershell(script:&str)->Command{
     }
     command
 }
-fn update_helper_command(stage:&Path)->Result<Command,String>{
+fn update_helper_command(stage:&Path, mode:&str)->Result<Command,String>{
     let script=stage.join("update-helper.ps1");
     std::fs::write(&script,INSTALL_SCRIPT).map_err(|e|format!("Запись helper обновления: {e}"))?;
     let mut command=powershell("& $env:DBM_UPDATE_SCRIPT");
-    command.env("DBM_UPDATE_SCRIPT",&script);
+    command.env("DBM_UPDATE_SCRIPT",&script)
+        .env("DBM_UPDATE_MODE",mode)
+        .env_remove("DBM_UPDATE_HEALTH_FILE");
     Ok(command)
 }
 fn asset_url(preview:bool,asset:&str)->Result<String,String>{
@@ -311,7 +313,7 @@ fn spawn_helper(root:&Path,stage:&Path,manifest:&UpdateManifest)->Result<std::pr
     if files.is_empty(){return Err("Нет изменённых файлов для установки".into())}
     let hashes:std::collections::BTreeMap<_,_>=manifest.files.iter().filter(|f|files.contains(&f.path.as_str())).map(|f|(f.path.clone(),f.sha256.clone())).collect();
     let files=files.join(";");
-    update_helper_command(stage)?
+    update_helper_command(stage,"install")?
         .env("DBM_UPDATE_ROOT",root)
         .env("DBM_UPDATE_STAGE",stage)
         .env("DBM_UPDATE_PID",std::process::id().to_string())
@@ -471,8 +473,7 @@ fn spawn_rollback_helper(root:&Path,stage:&Path)->Result<(),String>{
     let log=logs.join(format!("app-update-recovery-{}.log",nonce()));
     let output=std::fs::File::create(&log).map_err(|e|format!("Создание журнала восстановления: {e}"))?;
     let errors=output.try_clone().map_err(|e|e.to_string())?;
-    let mut child=update_helper_command(stage)?
-        .env("DBM_UPDATE_MODE","rollback")
+    let mut child=update_helper_command(stage,"rollback")?
         .env("DBM_UPDATE_ROOT",root)
         .env("DBM_UPDATE_STAGE",stage)
         .current_dir(root)
@@ -660,6 +661,18 @@ mod tests{
                 {"asset":"profile-drmllmstudio.json","path":"profiles/drmllmstudio/profile.json","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","bytes":789}
             ]
         })).unwrap()
+    }
+    #[test]
+    fn helper_mode_is_explicit_and_never_inherits_recovery_health(){
+        let stage=std::env::temp_dir().join(format!("dbm-mode-{}-{}",std::process::id(),nonce()));
+        std::fs::create_dir(&stage).unwrap();
+        for mode in ["install","rollback"] {
+            let command=update_helper_command(&stage,mode).unwrap();
+            let env=command.get_envs().collect::<std::collections::BTreeMap<_,_>>();
+            assert_eq!(env.get(std::ffi::OsStr::new("DBM_UPDATE_MODE")),Some(&Some(std::ffi::OsStr::new(mode))));
+            assert_eq!(env.get(std::ffi::OsStr::new("DBM_UPDATE_HEALTH_FILE")),Some(&None));
+        }
+        std::fs::remove_dir_all(stage).unwrap();
     }
     #[test]
     fn accepts_exact_update_manifest(){

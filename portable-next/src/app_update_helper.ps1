@@ -133,7 +133,12 @@ function Restore-Files {
 $backup = Join-Path $stage 'backup'
 $child = $null
 $marker = Join-Path $stage 'ready.txt'
-$oldHealth = $env:DBM_UPDATE_HEALTH_FILE
+# Transaction control data must never leak to a relaunched Builder.
+# Capture inputs above, then clear the process environment before Start-Process.
+foreach ($name in @('DBM_UPDATE_MODE','DBM_UPDATE_ROOT','DBM_UPDATE_STAGE','DBM_UPDATE_PID','DBM_UPDATE_FILES','DBM_UPDATE_HASHES','DBM_UPDATE_SCRIPT','DBM_UPDATE_HEALTH_FILE')) {
+    [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+}
+$oldHealth = $null
 # OS releases this exclusive handle even if the helper is killed.
 # Keep the lock file: deleting it would introduce a race between contenders.
 $lock = $null

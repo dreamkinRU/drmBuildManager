@@ -56,23 +56,23 @@ jobs:
             if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
           }
           @{oldArtifact=17801390910;newArtifact=17898117938;old=$old;next=$next} | ConvertTo-Json -Depth 8 | Set-Content historical-payload-evidence.json
-      - name: Actual original 0.1.17 button to public 0.1.20
+      - name: Reproduce silent rollback with inherited DBM_UPDATE_MODE in original 0.1.17
         id: direct
         continue-on-error: true
         shell: pwsh
-        run: node tests/native/preview-update-e2e.mjs historical-channel published-channel historical-button-evidence.json
-      - name: External bridge from original 0.1.17 to public 0.1.20 using Windows PowerShell 5.1
+        run: node tests/native/preview-update-e2e.mjs historical-channel published-channel historical-rollback-evidence.json legacy-rollback
+      - name: External bridge from contaminated original 0.1.17 to public 0.1.20 using Windows PowerShell 5.1
         id: bridge
         if: steps.payload.outcome == 'success'
         shell: pwsh
-        run: node tests/native/preview-update-e2e.mjs historical-channel published-channel historical-bridge-evidence.json bridge
+        run: node tests/native/preview-update-e2e.mjs historical-channel published-channel historical-bridge-evidence.json bridge-rollback
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: historical-017-to-020-evidence
           path: historical-*-evidence.json
           if-no-files-found: warn
-      - name: Keep direct button failure visible
+      - name: Require exact silent rollback reproduction
         if: always() && steps.direct.outcome != 'success'
         shell: pwsh
-        run: throw 'Original button route not accepted; review the direct and separate external bridge evidence.'
+        run: throw 'Expected silent rollback signature not reproduced; inspect separate bridge evidence.'
