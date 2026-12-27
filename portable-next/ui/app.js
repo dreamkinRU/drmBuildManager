@@ -160,12 +160,13 @@ async function refreshEnvironmentDoctor(){
   root.replaceChildren();
   for(const check of checks){
    const item=document.createElement('div'),heading=document.createElement('strong'),description=document.createElement('small');
-   const ok=check.status==='OK',optional=check.tool==='nsis';
-   heading.textContent=(ok?'✓ ':optional?'— ':'! ')+check.tool+' · '+(ok?'OK':optional?'не требуется для Portable':'требует проверки');
+   const ok=check.status==='OK',optional=check.tool==='nsis'&&check.status==='MISSING';
+   const state=ok?'OK':optional?'не требуется для Portable':check.status==='TIMEOUT'?'превышено время ожидания':check.status==='ERROR'?'ошибка проверки':'не найден';
+   heading.textContent=(ok?'✓ ':optional?'— ':'! ')+check.tool+' · '+state;
    description.textContent=[check.version,check.detail,check.path,doctorRecoveryHint(check)].filter(Boolean).join(' · ')||'Инструмент найден';
    item.append(heading,description);root.append(item);
   }
-  const attention=checks.filter(check=>check.status!=='OK'&&check.tool!=='nsis');
+  const attention=checks.filter(check=>check.status!=='OK'&&!(check.tool==='nsis'&&check.status==='MISSING'));
   summary.textContent=attention.length?checks.length+' инструментов проверено; '+attention.length+' требуют внимания. Это диагностика без установки и изменения кэшей.':checks.length+' инструментов проверено: все OK. Это проверка среды, не гарантия успешной сборки.';
  }catch(error){summary.textContent='Ошибка диагностики: '+String(error);}
  finally{button.disabled=false;}
