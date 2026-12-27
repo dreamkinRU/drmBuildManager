@@ -22,94 +22,43 @@ function Download($tag,$dir) { New-Item -ItemType Directory -Force $dir | Out-Nu
 function Hash($p) { (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Upload($dir) { foreach($name in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) { gh release upload latest --repo $repo (Join-Path $dir $name) --clobber } }
 function Compare($a,$b) { foreach($f in Get-ChildItem $a -File) { if ((Hash $f.FullName) -ne (Hash (Join-Path $b $f.Name))) { throw "Byte mismatch: $($f.Name)" } } }
-if ($q.version -eq '0.1.24') {
- $head='5e354e6ddc28a393d5bcede6844cb5042669fe28'
- $merged='bece263686ca62e02d5850cab0f64010c0c8d534'
- $tree='72e4bc2a17b8d5d7956a41cbc67fe19dd188f690'
- $expectedRuns=@(
-  @{id=51997225196;sha=$head;event='pull_request';path='.github/workflows/portable-next.yml'},
-  @{id=51997225181;sha=$head;event='pull_request';path='.github/workflows/local-modular.yml'},
-  @{id=52002129696;sha=$merged;event='push';path='.github/workflows/portable-next.yml'}
- )
- if ($q.sourceSha -ne $head -or $q.mainSha -ne $merged -or $q.exeSha256 -ne '082d3524c1b3609be307bc67b0a27fcbe8f66910cc2915de7f8d33f990bdb2f3' -or @($q.runs).Count -ne 3) { throw 'v0.1.24 release request is not the owner-accepted candidate' }
- if (@(Compare-Object @($q.runs | Sort-Object) @($expectedRuns | ForEach-Object { $_.id } | Sort-Object)).Count -ne 0) { throw 'Unexpected v0.1.24 release CI runs' }
- if ((Api "git/commits/$head").tree.sha -ne $tree -or (Api "git/commits/$merged").tree.sha -ne $tree -or (Api 'git/ref/heads/main').object.sha -ne $merged) { throw 'PR and merged main source trees differ or main moved' }
- foreach($check in $expectedRuns) {
-  $run=Api "actions/runs/$($check.id)"
-  if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $check.sha -or $run.event -ne $check.event -or ($run.path -split '@')[0] -ne $check.path) { throw "Exact v0.1.24 CI run mismatch $($check.id)" }
- }
-} elseif ($q.version -eq '0.1.25') {
- # Exactly three distinct, independently PASSing evidence runs:
- # 1. exact rebuilt PR candidate regression
- # 2. merge-to-main full product regression with an identical Git tree
- # 3. successful public Preview release and real v0.1.24 → v0.1.25 Windows button upgrade
- # No Studio Production SKIPPED runs are accepted as PASS.
- $head='6da26868bb3b3d4d59d3e0d4540058090accab53'
- $merged='e23daf200bd0be07669b7f23689d58daf5e27e3f'
- $tree='7ba4a55b89be8c84db3eca2a2d5860af9b929736'
- $acceptedExe='fb52c35306175814333ac0081245fcc31a6d2a9c0be85d6a5499b3cf0d5b66bd'
- $expectedRuns=@(
-  @{id=52106702361;sha=$head;event='pull_request';path='.github/workflows/portable-next.yml'},
-  @{id=52108157365;sha=$merged;event='push';path='.github/workflows/portable-next.yml'},
-  @{id=52109170277;sha='ebce48ad3fdaf1d03ba74db710b23e35867697e1';event='push';path='.github/workflows/preview-0125-preflight.yml'}
- )
- if ($q.sourceSha -ne $head -or $q.mainSha -ne $merged -or $q.exeSha256 -ne $acceptedExe -or @($q.runs).Count -ne 3) { throw 'v0.1.25 release request is not the Windows-accepted candidate' }
- if (@(Compare-Object @($q.runs | Sort-Object) @($expectedRuns | ForEach-Object { $_.id } | Sort-Object)).Count -ne 0) { throw 'Unexpected v0.1.25 release CI runs' }
- if ((Api "git/commits/$head").tree.sha -ne $tree -or (Api "git/commits/$merged").tree.sha -ne $tree -or (Api 'git/ref/heads/main').object.sha -ne $merged) { throw 'v0.1.25 accepted and main source trees differ, or main moved' }
- foreach($check in $expectedRuns) {
-  $run=Api "actions/runs/$($check.id)"
-  if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $check.sha -or $run.event -ne $check.event -or ($run.path -split '@')[0] -ne $check.path) { throw "Exact v0.1.25 CI run mismatch $($check.id)" }
- }
- $proofDir=Join-Path $env:RUNNER_TEMP ("preview-evidence-"+[guid]::NewGuid().ToString('N'))
- gh run download 52109170277 --repo $repo --name preview-0125-update-evidence-52109170277 --dir $proofDir
- $receipt=Get-Content (Join-Path $proofDir 'preview-update-evidence.json') -Raw | ConvertFrom-Json
- if ($receipt.pass -ne $true -or $receipt.sourceSha -ne $head -or $receipt.from -ne '0.1.24' -or $receipt.to -ne '0.1.25' -or $receipt.realButton -ne $true -or $receipt.publicPreview -ne $true -or $receipt.allSha256 -ne $true -or $receipt.restartHealthAck -ne $true -or $receipt.unchangedMtime -ne $true -or $receipt.settingsPreserved -ne $true -or $receipt.projectsPreserved -ne $true -or $receipt.logsPreserved -ne $true -or $receipt.stableFallback -ne $true -or $receipt.noFurtherUpdate -ne $true -or $receipt.platform -ne 'win32') { throw 'Real Windows Preview update evidence incomplete' }
- if (@($receipt.changed).Count -ne 1 -or $receipt.changed[0] -ne 'drmbuildmanager.exe') { throw 'Unexpected Preview changed files' }
- if ($q.previewManifestSha256 -ne '27f0fefab7bc632c8a951d227751723ffb9c356884d9a433b0a032f02ebad16c' -or $q.previewId -ne 491240609) { throw 'Preview manifest or release identity not pinned' }
- Write-Output 'Real public Preview button upgrade evidence PASS'
- } elseif ($q.version -eq '0.1.27') {
- $accepted='e2b09bab9088652eb4bd564cb64941ec91a543ca'
- $gate='6176ee4d927ba088e00c47461b6d058bb89546ca'
- $delivery='6bd40689e8d5e020ae06627c4b0cf9848436b70d'
- $main='a6d79c859abc5c348ba59a7c5415da51f691d444'
- if ($q.sourceSha -ne $accepted -or $q.mainSha -ne $main -or $q.exeSha256 -ne '107742bddaeec57ea0a44e30c915d3ffa2404c77207d8a44a4d9f82b19a50cc2' -or $q.previewId -ne 491240609 -or $q.previewManifestSha256 -ne '042c494d711420ac0677af86944b96264ebefa6679406ba02e33a2f00b667e88') { throw 'Accepted v0.1.27 identity mismatch' }
- $expectedRuns=@(
-  @{id=52128448539;sha=$accepted;event='pull_request';path='.github/workflows/portable-next.yml'},
-  @{id=52132939586;sha=$gate;event='pull_request';path='.github/workflows/portable-next.yml'},
-  @{id=52133262413;sha=$delivery;event='workflow_dispatch';path='.github/workflows/studio-production.yml'}
- )
- if (@($q.runs).Count -ne 3 -or @(Compare-Object @($q.runs | Sort-Object) @($expectedRuns | ForEach-Object {$_.id} | Sort-Object)).Count -ne 0) { throw 'CI identity mismatch' }
- foreach($check in $expectedRuns) {
-  $run=Api "actions/runs/$($check.id)"
-  if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $check.sha -or $run.event -ne $check.event -or ($run.path -split '@')[0] -ne $check.path) { throw 'CI provenance mismatch' }
- }
- if ((Api 'git/ref/heads/main').object.sha -ne $main) { throw 'Main moved' }
- # Compare endpoint trees, not the merge-base diff of a squash-merged PR.
- $left=Api "git/trees/${accepted}?recursive=1"
- $right=Api "git/trees/${delivery}?recursive=1"
- if ($left.truncated -ne $false -or $right.truncated -ne $false -or !$left.tree -or !$right.tree) { throw 'Incomplete source tree' }
- $leftEntries=@($left.tree | Where-Object {$_.type -ne 'tree' -and $_.path -cne '.github/workflows/studio-production.yml'} | ForEach-Object {"$($_.path) $($_.mode) $($_.type) $($_.sha)"})
- $rightEntries=@($right.tree | Where-Object {$_.type -ne 'tree' -and $_.path -cne '.github/workflows/studio-production.yml'} | ForEach-Object {"$($_.path) $($_.mode) $($_.type) $($_.sha)"})
- if (@(Compare-Object -ReferenceObject $leftEntries -DifferenceObject $rightEntries -CaseSensitive).Count -ne 0) { throw 'Product inputs changed' }
- Write-Output 'Exact endpoint product trees PASS'
- $doc=Api "compare/$delivery...$main"
- if ($doc.status -ne 'ahead' -or $doc.total_commits -ne 1 -or @($doc.files).Count -ne 1 -or $doc.files[0].filename -ne 'ROADMAP.md') { throw 'Acceptance commit mismatch' }
- $jobs=Api 'actions/runs/52133262413/jobs'
- $required=@('Stage verified Builder-only payload without compilation','Publish accepted prerelease only','Real published payload replacement and restart using production helper','Actual Stable to Preview network update in WebView2','Record zero rebuild delivery evidence')
- $job=@($jobs.jobs | Where-Object {$_.name -eq 'publish-preview' -and $_.conclusion -eq 'success'})
- if ($job.Count -ne 1) { throw 'Delivery job missing' }
- foreach($step in $required) { if (@($job[0].steps | Where-Object {$_.name -eq $step -and $_.conclusion -eq 'success'}).Count -ne 1) { throw "Delivery evidence missing: $step" } }
-} else {
- foreach($id in $q.runs) {
-  $run=Api "actions/runs/$id"
-  if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo) { throw "CI mismatch $id" }
-  if($run.head_sha -ne $q.sourceSha) {
-   $comparison=Api "compare/$($q.sourceSha)...$($run.head_sha)"
-   if($comparison.status -ne 'ahead' -or $comparison.merge_base_commit.sha -ne $q.sourceSha -or @($comparison.files).Count -ne 1 -or $comparison.files[0].filename -ne '.github/workflows/studio-production.yml' -or $comparison.total_commits -ne 1) { throw "CI product inputs mismatch $id" }
-  }
- }
+# Future promotions require explicit, distinct evidence roles; historical requests are not reusable.
+if ($q.version -notmatch '^\d+\.\d+\.\d+$' -or $q.sourceSha -notmatch '^[a-f0-9]{40}$' -or $q.mainSha -notmatch '^[a-f0-9]{40}$' -or $q.exeSha256 -notmatch '^[a-f0-9]{64}$' -or $q.previewManifestSha256 -notmatch '^[a-f0-9]{64}$' -or $q.baselineManifestSha256 -notmatch '^[a-f0-9]{64}$' -or !$q.previewId -or !$q.stableId) { throw 'Invalid release request' }
+$ids=@($q.evidence.candidateFast,$q.evidence.mainFast,$q.evidence.delivery)
+if (@($ids | Where-Object { $_ -is [long] -or $_ -is [int] }).Count -ne 3 -or @($ids | Select-Object -Unique).Count -ne 3 -or @($q.runs).Count -ne 3 -or @(Compare-Object @($ids | Sort-Object) @($q.runs | Sort-Object)).Count -ne 0) { throw 'Three distinct evidence roles required' }
+if ((Api 'git/ref/heads/main').object.sha -ne $q.mainSha) { throw 'Main moved' }
+if ((Api "git/commits/$($q.sourceSha)").tree.sha -ne (Api "git/commits/$($q.mainSha)").tree.sha) { throw 'Candidate and main trees differ' }
+function RequireRun($id,$sha,$event,$path) {
+ $run=Api "actions/runs/$id"
+ if ($run.status -ne 'completed' -or $run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $sha -or $run.event -ne $event -or ($run.path -split '@')[0] -ne $path) { throw "CI provenance mismatch $id" }
 }
-if ($q.version -notmatch '^\d+\.\d+\.\d+$' -or $q.sourceSha -notmatch '^[a-f0-9]{40}$' -or $q.mainSha -notmatch '^[a-f0-9]{40}$' -or $q.exeSha256 -notmatch '^[a-f0-9]{64}$' -or @($q.runs | Select-Object -Unique).Count -lt 3) { throw 'Invalid release request' }
+function RequireSteps($id,$jobName,$required) {
+ $jobs=Api "actions/runs/$id/jobs"
+ $job=@($jobs.jobs | Where-Object {$_.name -eq $jobName -and $_.conclusion -eq 'success'})
+ if ($job.Count -ne 1) { throw "Required job missing: $jobName" }
+ foreach($step in $required) { if (@($job[0].steps | Where-Object {$_.name -eq $step -and $_.conclusion -eq 'success'}).Count -ne 1) { throw "Required step missing: $step" } }
+}
+RequireRun $ids[0] $q.sourceSha 'pull_request' '.github/workflows/portable-next.yml'
+RequireRun $ids[1] $q.mainSha 'push' '.github/workflows/portable-next.yml'
+$fastSteps=@('Test deterministic One Click Update and fixture isolation','Test native build engine and process supervisor','Test direct app update channel and helper contracts')
+RequireSteps $ids[0] 'fast' $fastSteps
+RequireSteps $ids[1] 'fast' $fastSteps
+$deliverySha=$q.evidence.deliverySha
+if ($deliverySha -notmatch '^[a-f0-9]{40}$') { throw 'Invalid delivery SHA' }
+RequireRun $ids[2] $deliverySha 'workflow_dispatch' '.github/workflows/studio-production.yml'
+$left=Api "git/trees/$($q.sourceSha)?recursive=1"
+$right=Api "git/trees/${deliverySha}?recursive=1"
+if ($left.truncated -ne $false -or $right.truncated -ne $false -or !$left.tree -or !$right.tree) { throw 'Incomplete source tree' }
+$leftEntries=@($left.tree | Where-Object {$_.type -ne 'tree' -and $_.path -cne '.github/workflows/studio-production.yml'} | ForEach-Object {"$($_.path) $($_.mode) $($_.type) $($_.sha)"})
+$rightEntries=@($right.tree | Where-Object {$_.type -ne 'tree' -and $_.path -cne '.github/workflows/studio-production.yml'} | ForEach-Object {"$($_.path) $($_.mode) $($_.type) $($_.sha)"})
+if (@(Compare-Object $leftEntries $rightEntries -CaseSensitive).Count -ne 0) { throw 'Delivery product inputs differ' }
+RequireSteps $ids[2] 'publish-preview' @('Stage verified Builder-only payload without compilation','Publish accepted prerelease only','Real published payload replacement and restart using production helper','Actual Stable to Preview network update in WebView2','Record zero rebuild delivery evidence')
+$proofDir=Join-Path $env:RUNNER_TEMP ("preview-evidence-"+[guid]::NewGuid().ToString('N'))
+gh run download $ids[2] --repo $repo --name preview-network-update-evidence --dir $proofDir
+$receipt=Get-Content (Join-Path $proofDir 'preview-update-evidence.json') -Raw | ConvertFrom-Json
+$zero=Get-Content (Join-Path $proofDir 'zero-rebuild-evidence.json') -Raw | ConvertFrom-Json
+if ($receipt.pass -ne $true -or $receipt.stableDiscovery -ne $true -or $receipt.explicitPreviewConsent -ne $true -or $receipt.explicitPreviewCancellation -ne $true -or $receipt.realButton -ne $true -or $receipt.allSha256 -ne $true -or $receipt.from -ne $q.baselineVersion -or $receipt.to -ne $q.version -or $receipt.sourceSha -ne $q.sourceSha) { throw 'Preview receipt mismatch' }
+if ($zero.builderCompilations -ne 0 -or $zero.studioCompilations -ne 0 -or $zero.producerSha -ne $q.sourceSha -or $zero.deliverySha -ne $deliverySha -or $zero.exeSha256 -ne $q.exeSha256) { throw 'Zero rebuild receipt mismatch' }
 $stable=Snapshot latest
 $preview=Snapshot preview
 $old=$stable | ConvertFrom-Json
@@ -118,7 +67,7 @@ Download latest baseline-channel
 Download preview candidate-channel
 $m=Get-Content candidate-channel/update.json -Raw | ConvertFrom-Json
 $b=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
-if ($q.version -in @('0.1.25','0.1.27')) {
+& {
  $previewMeta=$preview | ConvertFrom-Json
  if ($previewMeta.id -ne $q.previewId -or !$previewMeta.prerelease -or $previewMeta.draft -or $previewMeta.name -ne "drmBuildManager Preview v$($q.version)" -or (Hash candidate-channel/update.json) -ne $q.previewManifestSha256) { throw 'Public Preview identity or manifest drift' }
 }
