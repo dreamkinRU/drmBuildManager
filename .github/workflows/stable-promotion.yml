@@ -1,5 +1,8 @@
 name: Stable Promotion
 on:
+  pull_request:
+    branches: [release/stable-promotion]
+    paths: ['release/stable-request.json', '.github/workflows/stable-promotion.yml', 'tools/release/**']
   push:
     branches: [release/stable-promotion]
     paths: ['release/stable-request.json', '.github/workflows/stable-promotion.yml', 'tools/release/**']
@@ -10,7 +13,26 @@ concurrency:
   group: stable-promotion
   cancel-in-progress: false
 jobs:
+  contract:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse promotion PowerShell and validate idle request
+        shell: pwsh
+        run: |
+          $tokens=$null; $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'tools/release/promote-stable.ps1'),[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count -ne 0) { $errors | Out-String | Write-Output; throw 'Promotion syntax error' }
+          $q=Get-Content release/stable-request.json -Raw | ConvertFrom-Json
+          if ($q.publish -ne $false) { throw 'Draft request must not publish' }
+          if ($null -ne $q.evidence.candidateFast -or $null -ne $q.evidence.mainFast -or $null -ne $q.evidence.delivery -or $null -ne $q.evidence.deliverySha) {
+            throw 'Historical request must not be reused'
+          }
+          if ($q.evidence.changedFiles.Count -lt 1 -or $q.evidence.changedFiles -notcontains 'drmbuildmanager.exe') { throw 'Invalid changed-file contract' }
+          Write-Host 'PowerShell and inert promotion contract PASS'
   preflight:
+    if: github.event_name == 'push'
     outputs:
       publish: ${{ steps.request.outputs.publish }}
       active: ${{ steps.request.outputs.active }}
