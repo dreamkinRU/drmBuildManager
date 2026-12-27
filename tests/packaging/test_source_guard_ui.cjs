@@ -1,0 +1,118 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(path.join(__dirname, '../../portable-next/ui/app.js'), 'utf8');
+const sha = 'a'.repeat(40);
+const project = {workspace:'G:\\Mega\\git\\drmLLMstudio', origin:'https://github.com/dreamkinRU/drmLLMstudio.git', sha, branch:'HEAD', dirty:false};
+const profile = {id:'drmllmstudio', name:'drmllmstudio', sourceSha:sha, compatible:true, steps:12};
+
+function harness({current=project, confirm=false, startError, inspectError, updateError}={}) {
+  const calls = [], confirmations = [], nodes = new Map(), events = new Map();
+  class Element {
+    constructor(){this.textContent='';this.value='';this.dataset={};this.style={};this.options=[];this.children=[];this.classList={toggle(){}};}
+    replaceChildren(...children){this.options=children;this.children=children;}
+    append(...children){this.children.push(...children);}
+    add(child){this.options.push(child);}
+    scrollIntoView(){}
+    querySelectorAll(){return [];}
+  }
+  const get = id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
+  const document = {getElementById:get, createElement:()=>new Element(), querySelectorAll:()=>[], addEventListener(){}, documentElement:{dataset:{}}};
+  const context = vm.createContext({document, console, setInterval(){}, Option:class{constructor(text,value){this.textContent=text;this.value=value;}},
+    window:{confirm(message){confirmations.push(message);return confirm;},__TAURI__:{
+      core:{async invoke(name,args){calls.push({name,args});
+        switch(name){
+          case 'inspect_project': if(inspectError)throw Error(inspectError);return {...current};
+          case 'resolve_project_revision': return sha;
+          case 'start_build': if(startError)throw Error(startError);return;
+          case 'update_project': if(updateError)throw Error(updateError);return {...current,workspace:'G:\\worktrees\\studio',dirty:false};
+          case 'list_projects': return [];
+          case 'load_settings': return {theme:'dark',outputDirectory:'',nativeJobs:0};
+          case 'runtime_info': return 'test';
+          case 'build_state': return false;
+          case 'app_version': return 'test';
+          case 'update_boot_ready': return;
+          case 'list_build_profiles': return [{...profile,compatible:current.sha===sha}];
+          case 'output_info': return {bytes:10,mode:'Fast'};
+          default: throw Error('Unexpected invoke: '+name);
+        }
+      }},
+      event:{async listen(name,callback){events.set(name,callback);}}
+    }}
+  });
+  assert.equal(source.split('\ninit();\n').length,2);
+  vm.runInContext(source.replace('\ninit();\n','\n'),context);
+  context.seed = {project,profile};
+  const run = script=>vm.runInContext(script,context);
+  function seed(){run("active={...seed.project};profiles=[active];availableProfiles=[{...seed.profile}];selectedProfile=seed.profile.id;profileError='';render();");}
+  return {run,seed,calls,confirmations,get,events,setCurrent(value){current=value;},setInspectError(value){inspectError=value;}};
+}
+test('Clean checkout becomes dirty: show current status, ask permission, no build on cancellation',async()=>{
+  const h=harness({current:{...project,dirty:true}});h.seed();
+  await h.run('buildWithUpdate(false)');
+  assert.equal(h.run('active.dirty'),true);
+  assert.match(h.get('overviewDirty').textContent,/Есть изменения/);
+  assert.match(h.confirmations[0],/Создать отдельную чистую копию/);
+  assert.equal(h.calls.filter(c=>c.name==='start_build'||c.name==='update_project').length,0);
+  assert.match(h.get('overviewBuildOnly').textContent,/отдельной копии/);
+});
+test('Confirmed dirty copy uses expected dirty state and preserves profile',async()=>{
+  const h=harness({current:{...project,dirty:true},confirm:true});h.seed();
+  await h.run('buildWithUpdate(false)');
+  const update=h.calls.find(c=>c.name==='update_project');
+  assert.equal(update.args.expectedSha,sha);
+  assert.equal(update.args.expectedDirty,true);
+  assert.equal(update.args.workspace,project.workspace);
+  assert.equal(h.calls.find(c=>c.name==='start_build').args.workspace,'G:\\worktrees\\studio');
+  assert.equal(h.calls.find(c=>c.name==='start_build').args.profileId,profile.id);
+});
+test('Already clean again: do not ask for a worktree',async()=>{
+  const h=harness();h.seed();h.run('active.dirty=true;');
+  await h.run('buildWithUpdate(false)');
+  assert.equal(h.run('active.dirty'),false);
+  assert.equal(h.confirmations.length,0);
+  assert.equal(h.calls.filter(c=>c.name==='start_build').length,1);
+});
+test('Git inspection failure does not display clean or start a build',async()=>{
+  const h=harness({inspectError:'Git unavailable'});h.seed();
+  await h.run('buildWithUpdate(false)');
+  assert.match(h.get('overviewDirty').textContent,/не проверено/);
+  assert.equal(h.calls.some(c=>c.name==='start_build'),false);
+  assert.equal(h.run('busy'),false);
+});
+test('HEAD changed: refresh profile and stop instead of silently building another revision',async()=>{
+  const h=harness({current:{...project,sha:'b'.repeat(40)}});h.seed();
+  await h.run('buildWithUpdate(false)');
+  assert.equal(h.run('active.sha'),'b'.repeat(40));
+  assert.equal(h.calls.some(c=>c.name==='start_build'||c.name==='update_project'),false);
+  assert.match(h.get('hint').textContent,/повторите действие/);
+});
+test('Native asynchronous refusal refreshes the UI and keeps the failed build visible',async()=>{
+  const h=harness();await h.run('init()');h.seed();
+  await h.run('buildWithUpdate(false)');
+  h.setCurrent({...project,dirty:true});
+  await h.events.get('builder-event')({payload:{kind:'error',message:'Есть локальные изменения: требуется отдельный чистый worktree',step:0}});
+  assert.equal(h.run('active.dirty'),true);
+  assert.equal(h.run('building'),false);
+  assert.equal(h.run('busy'),false);
+  assert.match(h.get('overviewDirty').textContent,/Есть изменения/);
+  assert.match(h.get('buildCurrentOperation').textContent,/требуется отдельный чистый worktree/);
+  assert.match(h.get('overviewBuildOnly').textContent,/отдельной копии/);
+  assert.equal(h.calls.filter(c=>c.name==='start_build').length,1);
+});
+test('Dirty checkout retains the selected compatible profile',async()=>{
+  const h=harness({current:{...project,dirty:true}});h.seed();
+  h.run("availableProfiles.push({...seed.profile,id:'drmllmstudio-modular-local'});selectedProfile='drmllmstudio-modular-local';");
+  await h.run('buildWithUpdate(false)');
+  assert.equal(h.run('updateCandidate().id'),'drmllmstudio-modular-local');
+});
+test('Synchronous start rejection refreshes the Git snapshot',async()=>{
+  const h=harness({startError:'Start refused'});h.seed();
+  await h.run('buildWithUpdate(false)');
+  assert.equal(h.calls.filter(c=>c.name==='inspect_project').length,2);
+  assert.equal(h.run('busy'),false);
+  assert.equal(h.run('building'),false);
+});

@@ -121,7 +121,11 @@ jobs:
           path: ${{ runner.temp }}/ninja-deep-path.json
           if-no-files-found: warn
       - name: Validate frontend syntax
-        run: node --check portable-next/ui/app.js
+        run: |
+          node --check portable-next/ui/app.js
+          if ($LASTEXITCODE -ne 0) { throw 'Frontend syntax check failed' }
+          node --test tests/packaging/test_source_guard_ui.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Source Guard UI regression failed' }
       - name: Identify tracked Builder inputs
         id: source
         shell: pwsh
