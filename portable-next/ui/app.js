@@ -122,6 +122,28 @@ async function refreshPersistedBuildHistory(){
 }
 $('persistedBuildRefresh').onclick=refreshPersistedBuildHistory;
 
+
+const doctorRecoveryGuidance=Object.freeze({
+ git:'Установите Git for Windows или проверьте PATH. Ничего не удаляйте из рабочих копий.',
+ rustc:'Проверьте Rust toolchain в профиле. Для сборки используйте штатную подготовку Portable Toolchain.',
+ cargo:'Проверьте Cargo/Rust и версию, закреплённую профилем. Повторно устанавливать инструменты без проверки кэша не нужно.',
+ node:'Проверьте установленный Node.js и версию в файле профиля Studio.',
+ npm:'Проверьте комплектность установки Node.js и доступность npm.cmd в PATH.',
+ python:'Проверьте установленный Python и путь к python.exe.',
+ cmake:'Проверьте CMake в PATH или кэше Portable Toolchain.',
+ ninja:'Проверьте ninja.exe в PATH или подготовленном Portable Toolchain.',
+ nsis:'Не требуется для Portable-only; устанавливать NSIS не нужно.',
+ msvc:'Проверьте C++ Build Tools, MSVC x64 и наличие vswhere. Не заменяйте компоненты вслепую.',
+ 'windows-sdk':'Проверьте Windows 10 SDK, Include и Lib для выбранной архитектуры.',
+ webview2:'Проверьте наличие установленного WebView2 Runtime. Это компонент для интерфейса Builder.',
+ libclang:'Проверьте libclang.dll и путь LIBCLANG_PATH для нативного профиля.',
+ 'vulkan-sdk':'Проверьте Vulkan SDK: headers, vulkan-1.lib и glslc.exe. Не путайте SDK с установленным GPU-драйвером.'
+});
+function doctorRecoveryHint(check){
+ if(check.status==='OK')return '';
+ return doctorRecoveryGuidance[check.tool]||'Проверьте путь инструмента и закреплённые версии в профиле.';
+}
+
 async function refreshEnvironmentDoctor(){
  const button=$('doctorRefresh'),summary=$('doctorSummary'),root=$('doctorChecks');
  if(button.disabled)return;
@@ -134,7 +156,7 @@ async function refreshEnvironmentDoctor(){
    const item=document.createElement('div'),heading=document.createElement('strong'),description=document.createElement('small');
    const ok=check.status==='OK',optional=check.tool==='nsis';
    heading.textContent=(ok?'✓ ':optional?'— ':'! ')+check.tool+' · '+(ok?'OK':optional?'не требуется для Portable':'требует проверки');
-   description.textContent=[check.version,check.detail,check.path].filter(Boolean).join(' · ')||'Инструмент найден';
+   description.textContent=[check.version,check.detail,check.path,doctorRecoveryHint(check)].filter(Boolean).join(' · ')||'Инструмент найден';
    item.append(heading,description);root.append(item);
   }
   const attention=checks.filter(check=>check.status!=='OK'&&check.tool!=='nsis');
