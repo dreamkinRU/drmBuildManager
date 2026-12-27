@@ -16,15 +16,24 @@ async function updateApp(){
  if(appUpdating||building||busy)return;
  appUpdating=true;$('appUpdateStatus').textContent='Проверка…';renderAppUpdate();
  try{
-  const check=await invoke('check_app_update',{preview:!!settings.previewUpdates});
-  const channel=check.preview?'Preview':'Stable';
+  let check=await invoke('check_app_update',{preview:!!settings.previewUpdates});
+  let channel=check.preview?'Preview':'Stable';
   if(check.newerInstalled){$('appUpdateStatus').textContent='Установлена более новая версия';log('App update: установленная v'+check.currentVersion+' новее '+channel+' v'+check.version+'; понижение запрещено');return;}
+  if(check.previewCheckError){
+   log('App update: Stable v'+check.version+'; не удалось проверить Preview: '+check.previewCheckError);
+   if(!check.available){$('appUpdateStatus').textContent='Stable актуален · Preview не проверен';return;}
+  }
   if(!check.available){$('appUpdateStatus').textContent='Актуальная версия · '+channel;log('App update: уже установлена актуальная версия '+check.version+' · '+channel+' · '+check.sourceSha.slice(0,12));return;}
-  const switching=check.preview&&!settings.previewUpdates;
-  const message=(switching?'Stable старее установленной версии. Перейти на предварительный канал Preview?\n':'Канал '+channel+'. ' )+'Скачать и установить drmBuildManager '+check.version+' ('+check.sourceSha.slice(0,12)+')? Приложение перезапустится. Настройки, проекты и журналы сохранятся. ZIP не требуется.';
-  if(!window.confirm(message)){$('appUpdateStatus').textContent='Отменено';return;}
+  let switching=check.preview&&!settings.previewUpdates;
+  const message=(switching?'Stable v'+(check.stableVersion||check.currentVersion)+'. Доступен предварительный канал Preview v'+check.version+'. Перейти на Preview?\n':'Канал '+channel+'. ' )+'Скачать и установить drmBuildManager '+check.version+' ('+check.sourceSha.slice(0,12)+')? Приложение перезапустится. Настройки, проекты и журналы сохранятся. ZIP не требуется.';
+  if(!window.confirm(message)){
+   if(!switching||!check.stableRepair||!window.confirm('Остаться на Stable и восстановить файлы версии '+check.stableRepair.version+'? Приложение перезапустится.')){
+    $('appUpdateStatus').textContent='Отменено';log('App update: переход или обновление отменены; канал не изменён');return;
+   }
+   check={...check.stableRepair,preview:false};channel='Stable';switching=false;
+  }
   if(switching){
-   // Explicit acceptance also records the Preview preference for subsequent checks.
+   // Persist only after the user explicitly accepts the channel switch.
    settings=await invoke('save_settings',{settings:{...settings,previewUpdates:true}});
    $('previewUpdates').checked=true;
   }

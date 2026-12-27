@@ -53,7 +53,14 @@ struct UpdateJournal{
 }
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
-pub(crate) struct AppUpdateCheck { available:bool, current_version:String, version:String, source_sha:String, manifest_id:String, preview:bool, newer_installed:bool }
+pub(crate) struct AppUpdateCheck {
+    available:bool, current_version:String, version:String, source_sha:String, manifest_id:String,
+    preview:bool, newer_installed:bool, stable_version:Option<String>, preview_check_error:Option<String>,
+    stable_repair:Option<UpdateOffer>
+}
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct UpdateOffer { version:String, source_sha:String, manifest_id:String }
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
 pub(crate) struct AppUpdateInstall { started:bool, version:String, source_sha:String }
@@ -210,18 +217,35 @@ fn check_version(manifest:&UpdateManifest)->Result<(),String>{
     if older_than(manifest,env!("CARGO_PKG_VERSION"))?{return Err("Канал содержит более старую версию; автоматическое понижение запрещено".into())}
     Ok(())
 }
-// Stable users stay on Stable unless its version trails the installed build.
-// A newer/equal Preview is then offered, never installed without explicit consent.
-fn resolve_check_manifest(preview:bool,current:&str,mut fetch:impl FnMut(bool)->Result<UpdateManifest,String>)->Result<(UpdateManifest,bool),String>{
+// Prefer a newer Stable. If Stable is current, discover a strictly newer Preview
+// without changing the saved channel. A same-version Stable repair remains available.
+struct CheckSelection {
+    manifest:UpdateManifest, preview:bool, stable_version:Option<String>,
+    preview_check_error:Option<String>, stable_alternative:Option<UpdateManifest>,
+}
+fn resolve_check_manifest(preview:bool,current:&str,mut fetch:impl FnMut(bool)->Result<UpdateManifest,String>)->Result<CheckSelection,String>{
     let manifest=fetch(preview)?;
-    if !preview && older_than(&manifest,current)? {
-        let stable_version=manifest.version.clone();
-        let candidate=fetch(true).map_err(|error|format!("Установлена v{current}, Stable v{stable_version} старее. Не удалось проверить Preview: {error}"))?;
-        // Never allow an older Preview to supersede the installed build either.
-        older_than(&candidate,current)?;
-        return Ok((candidate,true))
+    let installed=version_tuple(current)?;
+    let offered=version_tuple(&manifest.version)?;
+    if preview {
+        return Ok(CheckSelection{manifest,preview:true,stable_version:None,preview_check_error:None,stable_alternative:None})
     }
-    Ok((manifest,preview))
+    let stable_version=Some(manifest.version.clone());
+    if offered>installed {
+        return Ok(CheckSelection{manifest,preview:false,stable_version,preview_check_error:None,stable_alternative:None})
+    }
+    if offered<installed {
+        let candidate=fetch(true).map_err(|error|format!("Установлена v{current}, Stable v{} старее. Не удалось проверить Preview: {error}",manifest.version))?;
+        version_tuple(&candidate.version)?;
+        return Ok(CheckSelection{manifest:candidate,preview:true,stable_version,preview_check_error:None,stable_alternative:None})
+    }
+    match fetch(true).and_then(|candidate|{let v=version_tuple(&candidate.version)?;Ok((candidate,v))}){
+        Ok((candidate,v)) if v>installed=>{
+            Ok(CheckSelection{manifest:candidate,preview:true,stable_version,preview_check_error:None,stable_alternative:Some(manifest)})
+        },
+        Ok(_)=>Ok(CheckSelection{manifest,preview:false,stable_version,preview_check_error:None,stable_alternative:None}),
+        Err(error)=>Ok(CheckSelection{manifest,preview:false,stable_version,preview_check_error:Some(error),stable_alternative:None}),
+    }
 }
 fn manifest_id(manifest:&UpdateManifest)->Result<String,String>{
     serde_json::to_vec(manifest).map(|v|crate::build_graph::digest(&v)).map_err(|e|e.to_string())
@@ -570,11 +594,20 @@ pub(crate) fn boot_guard()->BootGuard{
 pub(crate) async fn check_app_update(preview:bool)->Result<AppUpdateCheck,String>{
     tauri::async_runtime::spawn_blocking(move||{
         let current=env!("CARGO_PKG_VERSION");
-        let (manifest,preview)=resolve_check_manifest(preview,current,fetch_manifest)?;
+        let selection=resolve_check_manifest(preview,current,fetch_manifest)?;
+        let root=app_root()?;
+        let manifest=selection.manifest;
         let newer_installed=older_than(&manifest,current)?;
-        let available=!newer_installed && update_available(&app_root()?,&manifest)?;
+        let available=!newer_installed && update_available(&root,&manifest)?;
+        let stable_repair=match selection.stable_alternative{
+            Some(stable) if update_available(&root,&stable)?=>{
+                let id=manifest_id(&stable)?;
+                Some(UpdateOffer{version:stable.version,source_sha:stable.source_sha,manifest_id:id})
+            },
+            _=>None,
+        };
         let manifest_id=manifest_id(&manifest)?;
-        Ok(AppUpdateCheck{available,current_version:current.into(),version:manifest.version,source_sha:manifest.source_sha,manifest_id,preview,newer_installed})
+        Ok(AppUpdateCheck{available,current_version:current.into(),version:manifest.version,source_sha:manifest.source_sha,manifest_id,preview:selection.preview,newer_installed,stable_version:selection.stable_version,preview_check_error:selection.preview_check_error,stable_repair})
     }).await.map_err(|e|e.to_string())?
 }
 
@@ -740,31 +773,68 @@ mod tests{
         m
     }
     #[test]
+    fn stable_current_discovers_newer_preview_without_changing_preference(){
+        let mut visits=Vec::new();
+        let choice=resolve_check_manifest(false,"0.1.25",|preview|{
+            visits.push(preview);
+            Ok(at_version(if preview{"0.1.26"}else{"0.1.25"}))
+        }).unwrap();
+        assert_eq!(visits,vec![false,true]);
+        assert!(choice.preview);
+        assert_eq!(choice.manifest.version,"0.1.26");
+        assert_eq!(choice.stable_version.as_deref(),Some("0.1.25"));
+        assert_eq!(choice.stable_alternative.unwrap().version,"0.1.25");
+    }
+    #[test]
+    fn newer_stable_takes_priority_without_fetching_preview(){
+        let choice=resolve_check_manifest(false,"0.1.25",|preview|{
+            assert!(!preview);
+            Ok(at_version("0.1.26"))
+        }).unwrap();
+        assert!(!choice.preview);
+        assert_eq!(choice.manifest.version,"0.1.26");
+    }
+    #[test]
+    fn stable_current_never_offers_equal_or_older_preview(){
+        for value in ["0.1.25","0.1.24"]{
+            let choice=resolve_check_manifest(false,"0.1.25",|preview|Ok(at_version(if preview{value}else{"0.1.25"}))).unwrap();
+            assert!(!choice.preview);
+            assert_eq!(choice.manifest.version,"0.1.25");
+            assert!(choice.stable_alternative.is_none());
+            assert!(choice.preview_check_error.is_none());
+        }
+    }
+    #[test]
+    fn optional_preview_failure_is_not_reported_as_successful_channel_check(){
+        let choice=resolve_check_manifest(false,"0.1.25",|preview|if preview{Err("offline".into())}else{Ok(at_version("0.1.25"))}).unwrap();
+        assert!(!choice.preview);
+        assert_eq!(choice.preview_check_error.as_deref(),Some("offline"));
+        assert_eq!(choice.manifest.version,"0.1.25");
+    }
+    #[test]
     fn stable_behind_installed_offers_preview_only_when_needed(){
         let mut visits=Vec::new();
-        let (m,p)=resolve_check_manifest(false,"0.1.3",|preview|{
+        let choice=resolve_check_manifest(false,"0.1.3",|preview|{
             visits.push(preview);
             Ok(at_version(if preview{"0.1.4"}else{"0.1.2"}))
         }).unwrap();
         assert_eq!(visits,vec![false,true]);
-        assert!(p && !older_than(&m,"0.1.3").unwrap());
-        let (m,p)=resolve_check_manifest(false,"0.1.4",|preview|{
-            assert!(!preview);
-            Ok(at_version("0.1.4"))
-        }).unwrap();
-        assert!(!p && !older_than(&m,"0.1.4").unwrap());
+        assert!(choice.preview && !older_than(&choice.manifest,"0.1.3").unwrap());
+        assert!(choice.stable_alternative.is_none());
+        let equal=resolve_check_manifest(false,"0.1.4",|preview|Ok(at_version(if preview{"0.1.4"}else{"0.1.3"}))).unwrap();
+        assert!(equal.preview && !older_than(&equal.manifest,"0.1.4").unwrap());
     }
     #[test]
     fn preview_choice_and_downgrade_protection_are_preserved(){
-        let (m,p)=resolve_check_manifest(true,"0.1.4",|preview|{
+        let choice=resolve_check_manifest(true,"0.1.4",|preview|{
             assert!(preview);
             Ok(at_version("0.1.3"))
         }).unwrap();
-        assert!(p && older_than(&m,"0.1.4").unwrap());
-        assert!(check_version(&m).is_err());
-        let (m,p)=resolve_check_manifest(false,"0.1.4",|preview|Ok(at_version(if preview{"0.1.3"}else{"0.1.2"}))).unwrap();
-        assert!(p && older_than(&m,"0.1.4").unwrap());
-        let error=resolve_check_manifest(false,"0.1.3",|preview|if preview{Err("offline".into())}else{Ok(at_version("0.1.2"))}).unwrap_err();
+        assert!(choice.preview && older_than(&choice.manifest,"0.1.4").unwrap());
+        assert!(check_version(&choice.manifest).is_err());
+        let choice=resolve_check_manifest(false,"0.1.4",|preview|Ok(at_version(if preview{"0.1.3"}else{"0.1.2"}))).unwrap();
+        assert!(choice.preview && older_than(&choice.manifest,"0.1.4").unwrap());
+        let error=resolve_check_manifest(false,"0.1.3",|preview|if preview{Err("offline".into())}else{Ok(at_version("0.1.2"))}).err().unwrap();
         assert!(error.contains("Stable v0.1.2") && error.contains("offline"));
     }
     #[test]

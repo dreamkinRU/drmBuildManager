@@ -11,7 +11,8 @@ const legacyRollback=process.argv[5]==='legacy-rollback';
 const bridgeMode=['bridge','bridge-rollback'].includes(process.argv[5]);
 const injectRollback=legacyRollback||process.argv[5]==='bridge-rollback';
 const helperOnly=process.argv[5]==='helper';
-const mode=legacyRollback?'legacy-inherited-rollback':bridgeMode?'external-legacy-bridge':helperOnly?'published-payload-real-helper':'actual-button';
+const stableDiscovery=process.argv[5]==='stable-discovery';
+const mode=legacyRollback?'legacy-inherited-rollback':bridgeMode?'external-legacy-bridge':helperOnly?'published-payload-real-helper':stableDiscovery?'stable-current-discovers-preview':'actual-button';
 const readManifest=async dir=>JSON.parse(await fs.readFile(path.join(dir,"update.json"),"utf8"));
 const old=await readManifest(baselineDir), next=await readManifest(acceptedDir);
 const versionParts=v=>{assert.match(v,/^\d+\.\d+\.\d+$/);return v.split(".").map(Number);};
@@ -76,7 +77,7 @@ try{
   for(const entry of next.files)await verify(path.join(acceptedDir,entry.asset),entry);
   const changed=next.files.filter(f=>before[f.path].sha!==f.sha256.toLowerCase()).map(f=>f.path);
   assert.ok(changed.includes("drmbuildmanager.exe"),"New version must change EXE");
-  const settings={theme:"light",outputDirectory:root,closeOnSuccess:true,nativeJobs:2,productionBuild:false,previewUpdates:true};
+  const settings={theme:"light",outputDirectory:root,closeOnSuccess:true,nativeJobs:2,productionBuild:false,previewUpdates:!stableDiscovery};
   const keep={"settings.json":JSON.stringify(settings,null,2),"projects.json":"[]","logs/previous.log":"preserve existing log"};
   await fs.mkdir(path.join(root,"logs"));
   for(const [rel,value] of Object.entries(keep))await fs.writeFile(path.join(root,rel),value);
@@ -113,7 +114,7 @@ try{
   }else{
     click(child.pid);
     const consent=await waitFor(()=>{
-      if(exited(child)||!livePids().includes(child.pid))return "old process exited";
+      if(exited(child)||!livePids().includes(child.pid)){if(stableDiscovery)throw Error("Process exited before explicit Preview confirmation");return "old process exited";}
       const r=uia("confirm",child.pid);
       if(!r.confirmed)throw Error("Dialog/accessibility: "+JSON.stringify(r));
       return "explicit dialog confirmation";
@@ -141,9 +142,14 @@ try{
     const file=path.join(root,entry.path); await verify(file,entry);
     if(!changed.includes(entry.path))assert.equal((await fs.stat(file)).mtimeMs,before[entry.path].mtime,"Unchanged profile was rewritten");
   }
-  for(const [rel,value] of Object.entries(keep))assert.equal(await fs.readFile(path.join(root,rel),"utf8"),value,"Preserve "+rel);
+  for(const [rel,value] of Object.entries(keep)){
+    const actual=await fs.readFile(path.join(root,rel),"utf8");
+    if(stableDiscovery&&rel==="settings.json")assert.deepEqual(JSON.parse(actual),{...settings,previewUpdates:true},"Only explicitly accepted channel preference may change");
+    else assert.equal(actual,value,"Preserve "+rel);
+  }
   if(!helperOnly){
   console.log((bridgeMode?"External bridge":"Actual button")+" upgrade verified: SHA256, new GUI, health ack, unchanged profiles and preserved user files");
+  if(stableDiscovery)console.log("Stable preference false -> explicit Preview consent -> persisted Preview preference true: PASS");
   click(newPid);
   await waitFor(()=>{const snapshot=uia("snapshot",newPid);if(!snapshot.names.some(n=>n.includes("App update: уже установлена актуальная версия "+next.version+" · Preview · "+next.sourceSha.slice(0,12))))throw Error(JSON.stringify(snapshot));return true;},120000,"no further update");
   console.log("Repeated Preview check: installed candidate is current");
@@ -158,7 +164,7 @@ try{
   const logs=(await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"));
   assert.ok(logs.length>0,"No updater helper log");
   }
-  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly&&!bridgeMode,mode,publicPreview:true,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
+  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly&&!bridgeMode,mode,publicPreview:true,stableDiscovery,explicitPreviewConsent:stableDiscovery?true:null,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2)); console.log(JSON.stringify(evidence));
   }
 }catch(error){
