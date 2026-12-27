@@ -98,6 +98,28 @@ async function refreshReleaseChannels(){
 }
 $('releaseChannelRefresh').onclick=refreshReleaseChannels;
 
+async function refreshPersistedBuildHistory(){
+ const list=$('persistedBuildHistory'),summary=$('persistedBuildSummary'),button=$('persistedBuildRefresh');
+ if(!list||!summary||!button||button.disabled)return;
+ button.disabled=true;summary.textContent='Читаем сохранённые манифесты…';
+ try{
+  const rows=await invoke('recent_builds',{workspace:active?.workspace||null,limit:5});
+  if(!Array.isArray(rows))throw Error('Некорректный ответ истории');
+  list.replaceChildren();
+  for(const entry of rows){
+   const el=document.createElement('p');
+   const run=String(entry.runId||'—'),sha=String(entry.sourceSha||'').slice(0,12);
+   el.textContent=String(entry.status)+' · '+String(entry.profileId||'')+' · '+sha+
+     ' · cache '+Number(entry.cacheHits||0)+' / '+Number(entry.totalSteps||0)+
+     ' · skipped '+Number(entry.skippedSteps||0)+' · run '+run;
+   list.append(el);
+  }
+  summary.textContent=rows.length?rows.length+' записей из проверяемых локальных манифестов. Длительности отдельно не заявляются.':'Подходящих сохранённых сборок нет.';
+ }catch(error){summary.textContent='История недоступна: '+String(error);}
+ finally{button.disabled=false;}
+}
+$('persistedBuildRefresh').onclick=refreshPersistedBuildHistory;
+
 async function refreshEnvironmentDoctor(){
  const button=$('doctorRefresh'),summary=$('doctorSummary'),root=$('doctorChecks');
  if(button.disabled)return;
@@ -288,7 +310,7 @@ async function init(){
     if(e.kind==='timing'&&!e.message.startsWith('Performance:'))stepTimings.push({step:e.step,message:e.message});
      if(e.kind==='heartbeat'){$('buildCurrentOperation').textContent=e.message;}
     if(e.kind==='info'&&e.step===0&&building){$('buildCurrentOperation').textContent=e.message;}
-   if(e.kind==='done'||e.kind==='error'){building=false;buildFinishedAt=Date.now();stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();if(e.kind==='error')await reconcileBuildError();else refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;if(e.kind==='done')$('overviewProgress').style.width='100%';navigate('build');recordBuildOutcome(lastResult);render();}
+   if(e.kind==='done'||e.kind==='error'){building=false;buildFinishedAt=Date.now();stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();if(e.kind==='error')await reconcileBuildError();else refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;if(e.kind==='done')$('overviewProgress').style.width='100%';navigate('build');recordBuildOutcome(lastResult);render();void refreshPersistedBuildHistory();}
   });
   render();navigate('overview');if(profiles.length&&!building){lock(false);await loadProject(profiles[0].workspace);navigate('overview');}
   if(loaded[0].status==='fulfilled'&&loaded[1].status==='fulfilled'&&loaded[4].status==='fulfilled')await invoke('update_boot_ready');
