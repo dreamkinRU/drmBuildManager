@@ -13,6 +13,7 @@ jobs:
   preflight:
     outputs:
       publish: ${{ steps.request.outputs.publish }}
+      active: ${{ steps.request.outputs.active }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,12 +21,24 @@ jobs:
         shell: pwsh
         run: |
           $q=Get-Content release/stable-request.json -Raw | ConvertFrom-Json
+          $active=($null -ne $q.evidence -and $null -ne $q.evidence.candidateFast -and $null -ne $q.evidence.mainFast -and $null -ne $q.evidence.delivery -and $null -ne $q.evidence.deliverySha)
+          if ($q.publish -eq $true -and !$active) { throw 'Publishing requested without complete release evidence' }
           "publish=$($q.publish -eq $true)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+          "active=$active".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+          if (!$active) { Write-Output 'Promotion IDLE: no new approved candidate; no release read/write' }
+      - name: Parse promotion script before any remote release access
+        shell: pwsh
+        run: |
+          $tokens=$null; $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'tools/release/promote-stable.ps1'),[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count -ne 0) { $errors | Out-String | Write-Output; throw 'Promotion script syntax invalid' }
       - shell: pwsh
+        if: steps.request.outputs.active == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./tools/release/promote-stable.ps1
       - uses: actions/upload-artifact@v4
+        if: steps.request.outputs.active == 'true'
         with:
           name: stable-backup-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -34,6 +47,7 @@ jobs:
           if-no-files-found: error
   verify-backup:
     needs: preflight
+    if: needs.preflight.outputs.active == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
