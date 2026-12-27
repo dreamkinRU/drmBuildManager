@@ -193,11 +193,82 @@ struct BuildEvent { kind:String, message:String, step:usize }
 struct JobState { running:bool, cancel:bool, updating:bool }
 struct AppState(Arc<Mutex<JobState>>);
 
+// Read-only Git checks and fetches must not block a build behind a hidden credential prompt.
+const GIT_FETCH_TIMEOUT:Duration=Duration::from_secs(90);
+fn bounded_git_command(cmd:&mut Command,operation:&str,timeout:Duration,cancel:impl Fn()->bool,progress:impl Fn(u64))->Result<String,String>{
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child,job)=process_tree::Job::spawn(cmd).map_err(|e|format!("Git {operation}: {e}"))?;
+    let mut stdout=child.stdout.take().ok_or("Git stdout unavailable")?;
+    let mut stderr=child.stderr.take().ok_or("Git stderr unavailable")?;
+    // Drain both streams concurrently, including large NUL-delimited status lists.
+    let out=std::thread::spawn(move||{let mut b=Vec::new();stdout.read_to_end(&mut b).map(|_|b)});
+    let err=std::thread::spawn(move||{let mut b=Vec::new();stderr.read_to_end(&mut b).map(|_|b)});
+    let started=std::time::Instant::now();
+    let mut next_heartbeat=12;
+    let result=loop{
+        if cancel(){break Err(format!("Git {operation}: остановлено пользователем"))}
+        match child.try_wait(){
+            Ok(Some(status))=>break Ok(status),
+            Err(e)=>break Err(format!("Git {operation}: {e}")),
+            Ok(None)=>{}
+        }
+        let elapsed=started.elapsed();
+        if elapsed>=timeout{break Err(format!("Git {operation}: превышено {} с. Проверьте сеть, доступ к репозиторию или состояние рабочей копии.",timeout.as_secs()))}
+        if elapsed.as_secs()>=next_heartbeat{progress(elapsed.as_secs());next_heartbeat+=12;}
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // Closing a kill-on-close Job terminates remaining owned helpers as well.
+    // Avoid leaving a credential helper or child holding a pipe open on timeout.
+    drop(job);
+    let _=child.wait();
+    let stdout=out.join().map_err(|_|"Git stdout reader panicked")?.map_err(|e|e.to_string())?;
+    let stderr=err.join().map_err(|_|"Git stderr reader panicked")?.map_err(|e|e.to_string())?;
+    let status=result?;
+    if !status.success(){return Err(format!("Git {operation}: {}",String::from_utf8_lossy(&stderr).trim()))}
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+}
+fn network_git(path:&Path,args:&[&str],cancel:impl Fn()->bool,progress:impl Fn(u64))->Result<String,String>{
+    let mut cmd=Command::new("git");
+    cmd.current_dir(external_path(path)).env("GIT_TERMINAL_PROMPT","0").env("GCM_INTERACTIVE","never")
+        .args(["-c","maintenance.auto=false","-c","gc.auto=0"]).args(args);
+    bounded_git_command(&mut cmd,args.first().copied().unwrap_or("network"),GIT_FETCH_TIMEOUT,cancel,progress)
+}
 fn git(path:&Path,args:&[&str])->Result<String,String> {
     use std::os::windows::process::CommandExt;
-    let out=Command::new("git").creation_flags(0x08000000).current_dir(external_path(path)).args(args).output().map_err(|e|e.to_string())?;
+    let operation=args.first().copied().unwrap_or("command");
+    if operation=="fetch"{return network_git(path,args,||false,|_|{})}
+    let mut cmd=Command::new("git");
+    cmd.current_dir(external_path(path)).args(args);
+    if matches!(operation,"rev-parse"|"remote"|"status"|"ls-files"|"for-each-ref"|"cat-file"|"diff"){
+        cmd.env("GIT_OPTIONAL_LOCKS","0");
+        return bounded_git_command(&mut cmd,operation,Duration::from_secs(60),||false,|_|{});
+    }
+    // Do not forcibly interrupt working-tree mutations halfway through a transaction.
+    let out=cmd.creation_flags(0x08000000).output().map_err(|e|e.to_string())?;
     if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())}
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+#[test]
+fn git_preflight_reports_timeout_and_cancellation(){
+    let mut cmd=Command::new("cmd.exe");
+    cmd.args(["/d","/c","ping -n 60 127.0.0.1 >nul"]);
+    let start=std::time::Instant::now();
+    let err=bounded_git_command(&mut cmd,"fixture",Duration::from_millis(250),||false,|_|{}).unwrap_err();
+    assert!(err.contains("превышено"),"{err}");
+    assert!(start.elapsed()<Duration::from_secs(10));
+    let mut cmd=Command::new("cmd.exe");
+    cmd.args(["/d","/c","ping -n 60 127.0.0.1 >nul"]);
+    let err=bounded_git_command(&mut cmd,"fixture",Duration::from_secs(60),||true,|_|{}).unwrap_err();
+    assert!(err.contains("остановлено"),"{err}");
+}
+#[test]
+fn git_preflight_captures_output_and_failure(){
+    let mut cmd=Command::new("cmd.exe");
+    cmd.args(["/d","/c","echo verified"]);
+    assert_eq!(bounded_git_command(&mut cmd,"fixture",Duration::from_secs(10),||false,|_|{}).unwrap(),"verified");
+    let mut cmd=Command::new("cmd.exe");
+    cmd.args(["/d","/c","echo fixture-error 1>&2 & exit /b 7"]);
+    assert!(bounded_git_command(&mut cmd,"fixture",Duration::from_secs(10),||false,|_|{}).unwrap_err().contains("fixture-error"));
 }
 fn inspect(workspace:String)->Result<Project,String> {
     let path=PathBuf::from(&workspace).canonicalize().map_err(|e|format!("Путь проекта {workspace}: {e}"))?;
@@ -288,6 +359,29 @@ fn revision_is_sha(target:&str)->Result<bool,String>{
 fn resolve_revision(root:&Path,target:&str,is_sha:bool)->Result<String,String>{
     if is_sha&&git(root,&["cat-file","-e",&format!("{target}^{{commit}}")]).is_err(){git(root,&["fetch","origin",target])?;}
     git(root,&["rev-parse","--verify","--end-of-options",&format!("{target}^{{commit}}")])
+}
+// For the historical-build confirmation, query the live main SHA without downloading objects.
+#[tauri::command]
+async fn check_build_remote_main(workspace:String)->Result<String,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let project=inspect(workspace)?;
+        let result=network_git(Path::new(&project.workspace),&["ls-remote","--exit-code","origin","refs/heads/main"],||false,|_|{})?;
+        parse_remote_main(&result)
+    }).await.map_err(|e|e.to_string())?
+}
+fn parse_remote_main(result:&str)->Result<String,String>{
+    let mut matches=result.lines().filter_map(|line|line.split_once('\t')).filter(|(_,name)|*name=="refs/heads/main");
+    let (sha,_)=matches.next().ok_or("Удалённый main не найден")?;
+    if matches.next().is_some()||sha.len()!=40||!sha.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Некорректный SHA удалённого main".into())}
+    Ok(sha.to_owned())
+}
+#[test]
+fn remote_main_requires_exact_ref_and_full_sha(){
+    let sha="a".repeat(40);
+    assert_eq!(parse_remote_main(&format!("{sha}\trefs/heads/main")).unwrap(),sha);
+    assert!(parse_remote_main("abc\trefs/heads/main").is_err());
+    assert!(parse_remote_main(&format!("{sha}\trefs/heads/other")).is_err());
+    assert!(parse_remote_main(&format!("{sha}\trefs/heads/main\n{sha}\trefs/heads/main")).is_err());
 }
 #[tauri::command]
 async fn resolve_project_revision(workspace:String,target:String)->Result<String,String>{
@@ -2366,13 +2460,23 @@ async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,worksp
     tauri::async_runtime::spawn(async move{
         let clone=current.clone();let handle=app.clone();
         let result=tauri::async_runtime::spawn_blocking(move||{
+            emit(&handle,"info","Подготовка: проверка рабочей копии и Source Guard".into(),0);
             let project=inspect(workspace.clone())?;
+            let cancelled=||clone.lock().map(|job|job.cancel).unwrap_or(true);
+            if cancelled(){return Err("Подготовка остановлена пользователем".into())}
             if project.origin.to_ascii_lowercase().contains("dreamkinru/drmllmstudio") {
                 let root=Path::new(&project.workspace);
                 let profile=read_profile(&profile_id)?;
-                let remote=git(root,&["fetch","--tags","origin"]).and_then(|_|{let reference=profile.release_tag.as_ref().map(|tag|format!("refs/tags/{tag}^{{commit}}")).unwrap_or_else(||"refs/remotes/origin/main".into());git(root,&["rev-parse","--verify","--end-of-options",&reference])}).ok();
-                revision_guard(&project.sha,expected_sha.as_deref(),remote.as_deref(),historical.unwrap_or(false))?;
+                emit(&handle,"info","Подготовка: git fetch --tags origin (проверка происхождения SHA, максимум 90 с)".into(),0);
+                let remote=network_git(root,&["fetch","--tags","origin"],||cancelled(),|seconds|
+                    emit(&handle,"heartbeat",format!("Подготовка: Git fetch выполняется {seconds} сек (Stop доступен)"),0))
+                    .and_then(|_|{let reference=profile.release_tag.as_ref().map(|tag|format!("refs/tags/{tag}^{{commit}}")).unwrap_or_else(||"refs/remotes/origin/main".into());git(root,&["rev-parse","--verify","--end-of-options",&reference])});
+                if cancelled(){return Err("Подготовка остановлена пользователем".into())}
+                if let Err(ref error)=remote{emit(&handle,"info",format!("Проверка удалённой ревизии: {error}"),0);}
+                revision_guard(&project.sha,expected_sha.as_deref(),remote.as_ref().ok().map(String::as_str),historical.unwrap_or(false))?;
+                emit(&handle,"info","Подготовка: проверка ревизии завершена".into(),0);
             }
+            if cancelled(){return Err("Подготовка остановлена пользователем".into())}
             run_profile(handle,workspace,profile_id,clone,launch)
         }).await;
         let message=match result{
@@ -2882,7 +2986,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,check_build_remote_main,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]

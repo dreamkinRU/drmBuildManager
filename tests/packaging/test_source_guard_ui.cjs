@@ -10,7 +10,7 @@ const sha = 'a'.repeat(40);
 const project = {workspace:'G:\\Mega\\git\\drmLLMstudio', origin:'https://github.com/dreamkinRU/drmLLMstudio.git', sha, branch:'HEAD', dirty:false};
 const profile = {id:'drmllmstudio', name:'drmllmstudio', sourceSha:sha, compatible:true, steps:12};
 
-function harness({current=project, confirm=false, startError, inspectError, updateError}={}) {
+function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait}={}) {
   const calls = [], confirmations = [], nodes = new Map(), events = new Map();
   class Element {
     constructor(){this.textContent='';this.value='';this.dataset={};this.style={};this.options=[];this.children=[];this.classList={toggle(){}};}
@@ -22,12 +22,13 @@ function harness({current=project, confirm=false, startError, inspectError, upda
   }
   const get = id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
   const document = {getElementById:get, createElement:()=>new Element(), querySelectorAll:()=>[], addEventListener(){}, documentElement:{dataset:{}}};
-  const context = vm.createContext({document, console, setInterval(){}, Option:class{constructor(text,value){this.textContent=text;this.value=value;}},
+  const context = vm.createContext({document, console, setInterval(){}, clearInterval(){}, Option:class{constructor(text,value){this.textContent=text;this.value=value;}},
     window:{confirm(message){confirmations.push(message);return confirm;},__TAURI__:{
       core:{async invoke(name,args){calls.push({name,args});
         switch(name){
           case 'inspect_project': if(inspectError)throw Error(inspectError);return {...current};
           case 'resolve_project_revision': return sha;
+          case 'check_build_remote_main': if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return sha;
           case 'start_build': if(startError)throw Error(startError);return;
           case 'update_project': if(updateError)throw Error(updateError);return {...current,workspace:'G:\\worktrees\\studio',dirty:false};
           case 'list_projects': return [];
@@ -130,4 +131,21 @@ test('Active app update blocks build, source sync and revision changes',async()=
  assert.equal(h.get('sourceSync').disabled,true);
  assert.equal(h.get('updateProject').disabled,true);
  assert.equal(h.get('overviewBuildOnly').disabled,true);
+});
+
+test('Pending Git fetch is visible before a compiler request and cancellation is explicit',async()=>{
+  let finish;
+  const resolveWait=new Promise(resolve=>{finish=resolve;});
+  const h=harness({resolveWait,resolveError:'Git ls-remote: превышено 90 с'});h.seed();
+  const task=h.run('buildWithUpdate(false)');
+  for(let i=0;i<20&&!h.calls.some(c=>c.name==='check_build_remote_main');i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.match(h.get('buildCurrentOperation').textContent,/Git ls-remote origin/);
+  assert.match(h.get('details').textContent,/проверка актуального main/);
+  assert.equal(h.run('busy'),true);
+  assert.equal(h.calls.some(c=>c.name==='start_build'),false);
+  finish();await task;
+  assert.match(h.get('details').textContent,/превышено 90 с/);
+  assert.match(h.get('buildCurrentOperation').textContent,/не подтверждена/);
+  assert.equal(h.run('busy'),false);
+  assert.equal(h.calls.some(c=>c.name==='start_build'),false);
 });
