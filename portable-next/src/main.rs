@@ -2572,6 +2572,20 @@ fn manifest_history_summary(record:&serde_json::Value,workspace:Option<&str>)->O
         "totalSteps":steps.len()
     }))
 }
+fn cache_decision_summary(log:&[u8])->Vec<serde_json::Value>{
+    // Inspect only the bounded local log belonging to the selected run.
+    String::from_utf8_lossy(log).lines()
+        .filter_map(|line|{
+            let (_,value)=line.split_once("Cache decision: ")?;
+            let (component,reason)=value.split_once(": ")?;
+            if component.is_empty() || reason.is_empty(){return None}
+            let component=component.chars().take(80).collect::<String>();
+            let reason=reason.chars().take(180).collect::<String>();
+            Some(serde_json::json!({"component":component,"reason":reason}))
+        })
+        .take(20).collect()
+}
+
 fn read_recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec<serde_json::Value>,String>{
     let dir=config_file("logs")?;
     if !dir.is_dir(){return Ok(Vec::new())}
@@ -2586,7 +2600,21 @@ fn read_recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec<
         if result.len()>=limit.unwrap_or(5).clamp(1,10){break}
         if std::fs::metadata(&file).map(|value|value.len()>1024*1024).unwrap_or(true){continue}
         let Some(record)=std::fs::read(&file).ok().and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok()) else {continue};
-        if let Some(summary)=manifest_history_summary(&record,workspace.as_deref()){result.push(summary);}
+        if let Some(mut summary)=manifest_history_summary(&record,workspace.as_deref()){
+            // Derive the paired log name from the selected local manifest, never
+            // trust an arbitrary absolute path embedded in the JSON record.
+            if let Some(name)=file.file_name().and_then(|value|value.to_str()){
+                if let Some(prefix)=name.strip_suffix(".manifest.json"){
+                    let log=file.with_file_name(format!("{prefix}.log"));
+                    if std::fs::metadata(&log).map(|meta|meta.is_file()&&meta.len()<=8*1024*1024).unwrap_or(false){
+                        if let Ok(bytes)=std::fs::read(&log){
+                            summary["cacheDecisions"]=serde_json::json!(cache_decision_summary(&bytes));
+                        }
+                    }
+                }
+            }
+            result.push(summary);
+        }
     }
     Ok(result)
 }
@@ -2596,6 +2624,17 @@ async fn recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec
     tauri::async_runtime::spawn_blocking(move||read_recent_builds(workspace,limit))
         .await.map_err(|error|error.to_string())?
 }
+#[cfg(test)]
+#[test]
+fn cache_decisions_ignore_unrelated_events_and_limit_entries(){
+    let log=b"[info] [step 1] Cache decision: frontend: output digest changed: app.exe\n[error] fail\n[info] [step 2] Cache decision: worker: verified inputs and outputs\n";
+    let reasons=cache_decision_summary(log);
+    assert_eq!(reasons.len(),2);
+    assert_eq!(reasons[0]["component"],"frontend");
+    assert_eq!(reasons[0]["reason"],"output digest changed: app.exe");
+    assert_eq!(reasons[1]["reason"],"verified inputs and outputs");
+}
+
 #[cfg(test)]
 #[test]
 fn build_history_summary_is_read_only_and_counts_cache(){
