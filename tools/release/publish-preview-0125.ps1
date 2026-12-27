@@ -40,7 +40,13 @@ function VerifyReleaseFiles([string]$directory, $release) {
 }
 Require ([bool](Get-Command gh -ErrorAction SilentlyContinue)) 'Install and authenticate GitHub CLI (gh)'
 if ($Publish) {
-  Require ((gh api user | ConvertFrom-Json).login -eq 'dreamkinRU') 'Owner GitHub login is required'
+  $trustedActions = ($env:GITHUB_ACTIONS -eq 'true' -and
+    $env:GITHUB_REPOSITORY -eq $repo -and
+    $env:GITHUB_ACTOR -eq 'dreamkinRU' -and
+    $env:GITHUB_REF -eq 'refs/heads/release/preview-0125-exact-candidate')
+  if (!$trustedActions) {
+    Require ((gh api user | ConvertFrom-Json).login -eq 'dreamkinRU') 'Owner GitHub login is required'
+  }
   Require (-not [string]::IsNullOrWhiteSpace($BackupDirectory)) '-Publish requires a durable BackupDirectory'
   Require (!(Test-Path -LiteralPath $BackupDirectory)) 'BackupDirectory must not already exist'
 }
