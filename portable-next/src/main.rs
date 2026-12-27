@@ -2609,6 +2609,15 @@ fn build_history_summary_is_read_only_and_counts_cache(){
     assert_eq!(summary["stepDurationSumMs"],0);
     assert!(summary["slowestStep"].is_null());
     assert!(manifest_history_summary(&record,Some("C:/other")).is_none());
+    let with_timing=serde_json::json!({"schemaVersion":1,"runId":"101-42","status":"PASS",
+        "source":{"workspace":"C:/repo","sha":"abc"},"profile":{"id":"fixture"},
+        "steps":[{"status":"PASS","durationMs":42},{"status":"PASS","durationMs":42},
+                 {"status":"CACHED","durationMs":0},{"status":"PASS","durationMs":12}]});
+    let measured=manifest_history_summary(&with_timing,Some("C:/repo")).unwrap();
+    assert_eq!(measured["slowestStep"]["number"],1);
+    assert_eq!(measured["slowestStep"]["durationMs"],42);
+    assert_eq!(measured["measuredSteps"],4);
+    assert_eq!(measured["stepDurationSumMs"],96);
 }
 
 #[tauri::command]
