@@ -1,0 +1,60 @@
+name: Roll back invalid Preview 0.1.25 to accepted 0.1.24
+on:
+  push:
+    branches: [release/stable-promotion]
+    paths: ['.github/workflows/rollback-invalid-preview-0125.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: preview-rollback-0125
+  cancel-in-progress: false
+jobs:
+  restore-preview:
+    if: github.actor == 'dreamkinRU' && github.ref == 'refs/heads/release/stable-promotion'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Restore exact durable Preview 0.1.24 backup and verify
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $repo='dreamkinRU/drmBuildManager'
+          $expectedOld=@{
+            'drmbuildmanager.exe'='082d3524c1b3609be307bc67b0a27fcbe8f66910cc2915de7f8e33f990bdb2f3'
+            'profile-drmbuildmanager.json'='f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda'
+            'profile-drmllmstudio.json'='6223f31204a651bf1f92e835176e95ce6c83fd61c21a621a3669869161b2e60d'
+            'update.json'='fb2841c0c97c74c4e1f9b29ab81445b0ee032e3d519b68c9e98ce46ae8eb1383'
+          }
+          $stable=gh api repos/$repo/releases/tags/latest | ConvertFrom-Json
+          $preview=gh api repos/$repo/releases/tags/preview | ConvertFrom-Json
+          if ($stable.id -ne 489324751 -or $stable.name -ne 'drmBuildManager Stable v0.1.24') { throw 'Stable identity drift; refusing Preview rollback' }
+          if ($preview.id -ne 491240609 -or $preview.name -ne 'drmBuildManager Preview v0.1.25' -or
+              @($preview.assets | Where-Object name -eq 'drmbuildmanager.exe')[0].digest -ne 'sha256:67d3b848d8ee1044bb2c9640b4abbde06e9a8b8012c175322912024034792519') {
+            throw 'Unexpected Preview state; refusing to overwrite'
+          }
+          New-Item -ItemType Directory -Force restored | Out-Null
+          gh run download 52105714317 --repo $repo --name preview-v0124-durable-backup-52105714317 --dir restored
+          $metadata=Get-Content restored/release-metadata.json -Raw | ConvertFrom-Json
+          if ($metadata.id -ne 491240609 -or $metadata.name -ne 'drmBuildManager Preview v0.1.24') { throw 'Durable backup metadata mismatch' }
+          if (@($metadata.assets).Count -ne 4) { throw 'Unexpected backup asset count' }
+          foreach ($asset in $metadata.assets) {
+            if (!$expectedOld.ContainsKey($asset.name)) { throw "Unexpected backup file $($asset.name)" }
+            $hash=(Get-FileHash (Join-Path restored $asset.name)).Hash.ToLowerInvariant()
+            if ($hash -ne $expectedOld[$asset.name] -or $asset.digest -ne "sha256:$hash") { throw "Durable backup SHA mismatch: $($asset.name)" }
+          }
+          $files=@($expectedOld.Keys | ForEach-Object { Join-Path restored $_ })
+          gh release upload preview --repo $repo @files --clobber
+          gh release edit preview --repo $repo --prerelease --title 'drmBuildManager Preview v0.1.24' --notes $metadata.body
+          $after=gh api repos/$repo/releases/tags/preview | ConvertFrom-Json
+          if ($after.name -ne 'drmBuildManager Preview v0.1.24' -or $after.id -ne 491240609 -or @($after.assets).Count -ne 4) { throw 'Preview rollback identity mismatch' }
+          foreach ($asset in $after.assets) {
+            if ($asset.digest -ne "sha256:$($expectedOld[$asset.name])") { throw "Published rollback SHA mismatch: $($asset.name)" }
+          }
+          $stableAfter=gh api repos/$repo/releases/tags/latest | ConvertFrom-Json
+          if ($stableAfter.name -ne $stable.name -or $stableAfter.id -ne $stable.id -or
+              @($stableAfter.assets | Where-Object name -eq 'drmbuildmanager.exe')[0].digest -ne @($stable.assets | Where-Object name -eq 'drmbuildmanager.exe')[0].digest) { throw 'Stable changed unexpectedly' }
+          Write-Host 'ROLLBACK PASS: Preview v0.1.24 recovered from durable backup, Stable unchanged'
