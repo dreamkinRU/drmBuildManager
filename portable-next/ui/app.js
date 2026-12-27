@@ -114,6 +114,12 @@ async function refreshPersistedBuildHistory(){
    el.textContent=String(entry.status)+' · '+String(entry.profileId||'')+' · '+sha+
      ' · cache '+Number(entry.cacheHits||0)+' / '+Number(entry.totalSteps||0)+
      ' · skipped '+Number(entry.skippedSteps||0)+longest+' · run '+run;
+   const reasons=Array.isArray(entry.cacheDecisions)?entry.cacheDecisions:[];
+   for(const decision of reasons.slice(0,12)){
+    const row=document.createElement('small');
+    row.textContent='Кэш · '+String(decision.component||'')+': '+String(decision.reason||'');
+    el.append(document.createElement('div'),row);
+   }
    list.append(el);
   }
   summary.textContent=rows.length?rows.length+' записей из локальных манифестов. SHA файлов результатов здесь повторно не проверяются; для запуска применяется отдельная проверка.':'Подходящих сохранённых сборок нет.';
