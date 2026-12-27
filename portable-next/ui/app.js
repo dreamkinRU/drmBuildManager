@@ -118,7 +118,7 @@ async function refreshPersistedBuildHistory(){
    for(const decision of reasons.slice(0,12)){
     const row=document.createElement('small');
     row.textContent='Кэш · '+String(decision.component||'')+': '+String(decision.reason||'');
-    el.append(document.createElement('div'),row);
+    row.style.display='block';el.append(row);
    }
    list.append(el);
   }
