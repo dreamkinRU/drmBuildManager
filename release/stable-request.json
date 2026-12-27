@@ -1,17 +1,17 @@
 {
-  "version": "0.1.25",
-  "sourceSha": "6da26868bb3b3d4d59d3e0d4540058090accab53",
-  "mainSha": "e23daf200bd0be07669b7f23689d58daf5e27e3f",
+  "version": "0.1.27",
+  "sourceSha": "e2b09bab9088652eb4bd564cb64941ec91a543ca",
+  "mainSha": "a6d79c859abc5c348ba59a7c5415da51f691d444",
   "stableId": 489324751,
-  "baselineVersion": "0.1.24",
-  "baselineManifestSha256": "fb2841c0c97c74c4e1f9b29ab81445b0ee032e3d519b68c9e98ce46ae8eb1383",
-  "exeSha256": "fb52c35306175814333ac0081245fcc31a6d2a9c0be85d6a5499b3cf0d5b66bd",
+  "baselineVersion": "0.1.25",
+  "baselineManifestSha256": "27f0fefab7bc632c8a951d227751723ffb9c356884d9a433b0a032f02ebad16c",
+  "exeSha256": "107742bddaeec57ea0a44e30c915d3ffa2404c77207d8a44a4d9f82b19a50cc2",
   "runs": [
-    52106702361,
-    52108157365,
-    52109170277
+    52128448539,
+    52132939586,
+    52133262413
   ],
   "publish": true,
-  "previewManifestSha256": "27f0fefab7bc632c8a951d227751723ffb9c356884d9a433b0a032f02ebad16c",
+  "previewManifestSha256": "042c494d711420ac0677af86944b96264ebefa6679406ba02e33a2f00b667e88",
   "previewId": 491240609
 }

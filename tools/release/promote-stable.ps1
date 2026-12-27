@@ -67,6 +67,32 @@ if ($q.version -eq '0.1.24') {
  if (@($receipt.changed).Count -ne 1 -or $receipt.changed[0] -ne 'drmbuildmanager.exe') { throw 'Unexpected Preview changed files' }
  if ($q.previewManifestSha256 -ne '27f0fefab7bc632c8a951d227751723ffb9c356884d9a433b0a032f02ebad16c' -or $q.previewId -ne 491240609) { throw 'Preview manifest or release identity not pinned' }
  Write-Output 'Real public Preview button upgrade evidence PASS'
+ } elseif ($q.version -eq '0.1.27') {
+ $accepted='e2b09bab9088652eb4bd564cb64941ec91a543ca'
+ $gate='6176ee4d927ba088e00c47461b6d058bb89546ca'
+ $delivery='6bd40689e8d5e020ae06627c4b0cf9848436b70d'
+ $main='a6d79c859abc5c348ba59a7c5415da51f691d444'
+ if ($q.sourceSha -ne $accepted -or $q.mainSha -ne $main -or $q.exeSha256 -ne '107742bddaeec57ea0a44e30c915d3ffa2404c77207d8a44a4d9f82b19a50cc2' -or $q.previewId -ne 491240609 -or $q.previewManifestSha256 -ne '042c494d711420ac0677af86944b96264ebefa6679406ba02e33a2f00b667e88') { throw 'Accepted v0.1.27 identity mismatch' }
+ $expectedRuns=@(
+  @{id=52128448539;sha=$accepted;event='pull_request';path='.github/workflows/portable-next.yml'},
+  @{id=52132939586;sha=$gate;event='pull_request';path='.github/workflows/portable-next.yml'},
+  @{id=52133262413;sha=$delivery;event='workflow_dispatch';path='.github/workflows/studio-production.yml'}
+ )
+ if (@($q.runs).Count -ne 3 -or @(Compare-Object @($q.runs | Sort-Object) @($expectedRuns | ForEach-Object {$_.id} | Sort-Object)).Count -ne 0) { throw 'CI identity mismatch' }
+ foreach($check in $expectedRuns) {
+  $run=Api "actions/runs/$($check.id)"
+  if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $check.sha -or $run.event -ne $check.event -or ($run.path -split '@')[0] -ne $check.path) { throw 'CI provenance mismatch' }
+ }
+ if ((Api 'git/ref/heads/main').object.sha -ne $main) { throw 'Main moved' }
+ $comparison=Api "compare/$accepted...$delivery"
+ if (@($comparison.files | Where-Object {$_.filename -ne '.github/workflows/studio-production.yml'}).Count -ne 0) { throw 'Product inputs changed' }
+ $doc=Api "compare/$delivery...$main"
+ if ($doc.status -ne 'ahead' -or $doc.total_commits -ne 1 -or @($doc.files).Count -ne 1 -or $doc.files[0].filename -ne 'ROADMAP.md') { throw 'Acceptance commit mismatch' }
+ $jobs=Api 'actions/runs/52133262413/jobs'
+ $required=@('Stage verified Builder-only payload without compilation','Publish accepted prerelease only','Real published payload replacement and restart using production helper','Actual Stable to Preview network update in WebView2','Record zero rebuild delivery evidence')
+ $job=@($jobs.jobs | Where-Object {$_.name -eq 'publish-preview' -and $_.conclusion -eq 'success'})
+ if ($job.Count -ne 1) { throw 'Delivery job missing' }
+ foreach($step in $required) { if (@($job[0].steps | Where-Object {$_.name -eq $step -and $_.conclusion -eq 'success'}).Count -ne 1) { throw "Delivery evidence missing: $step" } }
 } else {
  foreach($id in $q.runs) {
   $run=Api "actions/runs/$id"
@@ -86,9 +112,9 @@ Download latest baseline-channel
 Download preview candidate-channel
 $m=Get-Content candidate-channel/update.json -Raw | ConvertFrom-Json
 $b=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
-if ($q.version -eq '0.1.25') {
+if ($q.version -in @('0.1.25','0.1.27')) {
  $previewMeta=$preview | ConvertFrom-Json
- if ($previewMeta.id -ne $q.previewId -or !$previewMeta.prerelease -or $previewMeta.draft -or $previewMeta.name -ne 'drmBuildManager Preview v0.1.25' -or (Hash candidate-channel/update.json) -ne $q.previewManifestSha256) { throw 'Public Preview identity or manifest drift' }
+ if ($previewMeta.id -ne $q.previewId -or !$previewMeta.prerelease -or $previewMeta.draft -or $previewMeta.name -ne "drmBuildManager Preview v$($q.version)" -or (Hash candidate-channel/update.json) -ne $q.previewManifestSha256) { throw 'Public Preview identity or manifest drift' }
 }
 if($m.sourceSha -eq $q.sourceSha -and $m.version -eq $q.version -and (Hash candidate-channel/drmbuildmanager.exe) -eq $q.exeSha256 -and $b.version -eq $q.version) {
  Compare candidate-channel baseline-channel
