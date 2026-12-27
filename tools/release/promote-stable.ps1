@@ -40,18 +40,18 @@ if ($q.version -eq '0.1.24') {
  }
 } elseif ($q.version -eq '0.1.25') {
  # Exactly three distinct, independently PASSing evidence runs:
- # 1. accepted PR product regression (physical Windows candidate)
+ # 1. exact rebuilt PR candidate regression
  # 2. merge-to-main full product regression with an identical Git tree
- # 3. Windows read-only exact-candidate Preview/manifest preflight
+ # 3. successful public Preview release and real v0.1.24 → v0.1.25 Windows button upgrade
  # No Studio Production SKIPPED runs are accepted as PASS.
- $head='a8bb8ff768f1430554f94899d99a97aacd87915a'
- $merged='93f9c9c30c6a6d0d1ed4e54ed08d4e23160e49a4'
- $tree='b10cb3d076a2fe261dd7a70a07d8a4c2cfff899e'
- $acceptedExe='67d3b848d8ee1044bb2c9640b4abbde06e9a8b8012c175322912024034792519'
+ $head='6da26868bb3b3d4d59d3e0d4540058090accab53'
+ $merged='e23daf200bd0be07669b7f23689d58daf5e27e3f'
+ $tree='7ba4a55b89be8c84db3eca2a2d5860af9b929736'
+ $acceptedExe='fb52c35306175814333ac0081245fcc31a6d2a9c0be85d6a5499b3cf0d5b66bd'
  $expectedRuns=@(
-  @{id=52006621228;sha=$head;event='pull_request';path='.github/workflows/portable-next.yml'},
-  @{id=52009028449;sha=$merged;event='push';path='.github/workflows/portable-next.yml'},
-  @{id=52105413459;sha='48706704e2ea42109719b1ebf27698afd3550d2b';event='push';path='.github/workflows/preview-0125-preflight.yml'}
+  @{id=52106702361;sha=$head;event='pull_request';path='.github/workflows/portable-next.yml'},
+  @{id=52108157365;sha=$merged;event='push';path='.github/workflows/portable-next.yml'},
+  @{id=52109170277;sha='ebce48ad3fdaf1d03ba74db710b23e35867697e1';event='push';path='.github/workflows/preview-0125-preflight.yml'}
  )
  if ($q.sourceSha -ne $head -or $q.mainSha -ne $merged -or $q.exeSha256 -ne $acceptedExe -or @($q.runs).Count -ne 3) { throw 'v0.1.25 release request is not the Windows-accepted candidate' }
  if (@(Compare-Object @($q.runs | Sort-Object) @($expectedRuns | ForEach-Object { $_.id } | Sort-Object)).Count -ne 0) { throw 'Unexpected v0.1.25 release CI runs' }
@@ -60,6 +60,13 @@ if ($q.version -eq '0.1.24') {
   $run=Api "actions/runs/$($check.id)"
   if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $check.sha -or $run.event -ne $check.event -or ($run.path -split '@')[0] -ne $check.path) { throw "Exact v0.1.25 CI run mismatch $($check.id)" }
  }
+ $proofDir=Join-Path $env:RUNNER_TEMP ("preview-evidence-"+[guid]::NewGuid().ToString('N'))
+ gh run download 52109170277 --repo $repo --name preview-0125-update-evidence-52109170277 --dir $proofDir
+ $receipt=Get-Content (Join-Path $proofDir 'preview-update-evidence.json') -Raw | ConvertFrom-Json
+ if ($receipt.pass -ne $true -or $receipt.sourceSha -ne $head -or $receipt.from -ne '0.1.24' -or $receipt.to -ne '0.1.25' -or $receipt.realButton -ne $true -or $receipt.publicPreview -ne $true -or $receipt.allSha256 -ne $true -or $receipt.restartHealthAck -ne $true -or $receipt.unchangedMtime -ne $true -or $receipt.settingsPreserved -ne $true -or $receipt.projectsPreserved -ne $true -or $receipt.logsPreserved -ne $true -or $receipt.stableFallback -ne $true -or $receipt.noFurtherUpdate -ne $true -or $receipt.platform -ne 'win32') { throw 'Real Windows Preview update evidence incomplete' }
+ if (@($receipt.changed).Count -ne 1 -or $receipt.changed[0] -ne 'drmbuildmanager.exe') { throw 'Unexpected Preview changed files' }
+ if ($q.previewManifestSha256 -ne '27f0fefab7bc632c8a951d227751723ffb9c356884d9a433b0a032f02ebad16c' -or $q.previewId -ne 491240609) { throw 'Preview manifest or release identity not pinned' }
+ Write-Output 'Real public Preview button upgrade evidence PASS'
 } else {
  foreach($id in $q.runs) {
   $run=Api "actions/runs/$id"
@@ -79,6 +86,10 @@ Download latest baseline-channel
 Download preview candidate-channel
 $m=Get-Content candidate-channel/update.json -Raw | ConvertFrom-Json
 $b=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
+if ($q.version -eq '0.1.25') {
+ $previewMeta=$preview | ConvertFrom-Json
+ if ($previewMeta.id -ne $q.previewId -or !$previewMeta.prerelease -or $previewMeta.draft -or $previewMeta.name -ne 'drmBuildManager Preview v0.1.25' -or (Hash candidate-channel/update.json) -ne $q.previewManifestSha256) { throw 'Public Preview identity or manifest drift' }
+}
 if($m.sourceSha -eq $q.sourceSha -and $m.version -eq $q.version -and (Hash candidate-channel/drmbuildmanager.exe) -eq $q.exeSha256 -and $b.version -eq $q.version) {
  Compare candidate-channel baseline-channel
  $stable | Set-Content stable-backup.json
