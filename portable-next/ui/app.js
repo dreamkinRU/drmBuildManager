@@ -109,9 +109,11 @@ async function refreshPersistedBuildHistory(){
   for(const entry of rows){
    const el=document.createElement('p');
    const run=String(entry.runId||'—'),sha=String(entry.sourceSha||'').slice(0,12);
+   const slow=entry.slowestStep;
+   const longest=slow&&Number.isFinite(slow.durationMs)?' · самый долгий шаг '+Number(slow.number)+': '+Number(slow.durationMs)+' мс':'';
    el.textContent=String(entry.status)+' · '+String(entry.profileId||'')+' · '+sha+
      ' · cache '+Number(entry.cacheHits||0)+' / '+Number(entry.totalSteps||0)+
-     ' · skipped '+Number(entry.skippedSteps||0)+' · run '+run;
+     ' · skipped '+Number(entry.skippedSteps||0)+longest+' · run '+run;
    list.append(el);
   }
   summary.textContent=rows.length?rows.length+' записей из локальных манифестов. SHA файлов результатов здесь повторно не проверяются; для запуска применяется отдельная проверка.':'Подходящих сохранённых сборок нет.';
