@@ -26,7 +26,8 @@ const verify=async(file,entry)=>{
   assert.equal((await fs.stat(file)).size,entry.bytes,entry.path+" size");
   assert.equal(await sha(file),entry.sha256.toLowerCase(),entry.path+" SHA256");
 };
-let child,clicker;
+let child,clicker,consentEvidence;
+const consentFile=path.join(root,'one-click-consent.json');
 const exited=p=>p.exitCode!==null||p.signalCode!==null;
 // Match Explorer/Windows PowerShell 5.1 instead of inheriting pwsh 7 module paths through Node.
 const winPsModules=[path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','Modules'),path.join(process.env.ProgramFiles||'C:\\Program Files','WindowsPowerShell','Modules')].join(';');
@@ -43,7 +44,9 @@ async function waitFor(fn,ms,label){
   throw Error(label+" timed out: "+(last?.stack||""));
 }
 function uia(action,pid){
-  const output=execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-File",uiaScript,"-Action",action,"-AppPid",String(pid)],{encoding:"utf8",timeout:15000,windowsHide:true});
+  const args=["-NoProfile","-NonInteractive","-File",uiaScript,"-Action",action,"-AppPid",String(pid)];
+  if(stableDiscovery&&action==="confirm")args.push("-ConsentReceipt",consentFile,"-ExpectedVersion",next.version);
+  const output=execFileSync("powershell.exe",args,{encoding:"utf8",timeout:15000,windowsHide:true});
   return JSON.parse(output.trim());
 }
 function click(pid){
@@ -113,8 +116,31 @@ try{
     assert.equal(helper.exitCode,0,"actual production helper failed");
   }else{
     click(child.pid);
-    const consent=await waitFor(()=>{
-      if(exited(child)||!livePids().includes(child.pid)){if(stableDiscovery)throw Error("Process exited before explicit Preview confirmation");return "old process exited";}
+    const readConsent=async()=>{
+      try{return JSON.parse(await fs.readFile(consentFile,"utf8"));}
+      catch(error){if(error.code==="ENOENT")return null;throw error;}
+    };
+    const consent=await waitFor(async()=>{
+      if(stableDiscovery){
+        // The confirmation may close the old WebView before its UIA RPC returns.
+        // Never infer consent from process exit: require a real dialog/button receipt.
+        let proof=await readConsent();
+        if(!proof){
+          if(exited(child)||!livePids().includes(child.pid))throw Error("Process exited without real Preview dialog evidence");
+          try{uia("confirm",child.pid);}catch(error){console.log("UIA confirmation return: "+String(error).slice(0,500));}
+          proof=await readConsent();
+        }
+        if(!proof)return false;
+        assert.equal(proof.attempted,true);
+        assert.equal(proof.appPid,child.pid);
+        assert.equal(proof.expectedVersion,next.version);
+        assert.match(proof.button,/^(OK|ОК|Да|Yes|Ок|Подтвердить|Установить)$/);
+        assert.ok(proof.exactText||(proof.ownedWindow&&proof.dialogPid===child.pid&&proof.cancelCount===1),"Not the Preview consent dialog");
+        consentEvidence=proof;
+        console.log("Explicit Preview dialog/button receipt: "+JSON.stringify(proof));
+        return "explicit dialog confirmation invoked";
+      }
+      if(exited(child)||!livePids().includes(child.pid))return "old process exited";
       const r=uia("confirm",child.pid);
       if(!r.confirmed)throw Error("Dialog/accessibility: "+JSON.stringify(r));
       return "explicit dialog confirmation";
@@ -164,7 +190,7 @@ try{
   const logs=(await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"));
   assert.ok(logs.length>0,"No updater helper log");
   }
-  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly&&!bridgeMode,mode,publicPreview:true,stableDiscovery,explicitPreviewConsent:stableDiscovery?true:null,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
+  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly&&!bridgeMode,mode,publicPreview:true,stableDiscovery,explicitPreviewConsent:stableDiscovery?!!consentEvidence:null,consentEvidence:consentEvidence||null,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2)); console.log(JSON.stringify(evidence));
   }
 }catch(error){
@@ -172,7 +198,7 @@ try{
   try{for(const name of (await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"))){logs[name]=(await fs.readFile(path.join(root,"logs",name),"utf8")).slice(-4000);}}catch{}
   const transaction={};
   try{for(const name of await fs.readdir(root)){if(name.startsWith(".app-update-")){try{transaction[name]=JSON.parse(await fs.readFile(path.join(root,name,"journal.json"),"utf8"));}catch{}}else if(/\.exe(?:\.new|\.restore|\.atomic-backup)?$/.test(name)){try{transaction[name]={sha256:await sha(path.join(root,name)),bytes:(await fs.stat(path.join(root,name))).size};}catch{}}}}catch{}
-  const evidence={pass:false,mode,transaction,sourceSha:next.sourceSha,from:old.version,to:next.version,error:String(error),stack:error.stack,logs,oldExit:child?{code:child.exitCode,signal:child.signalCode}:null};
+  const evidence={pass:false,mode,transaction,consentEvidence:consentEvidence||null,sourceSha:next.sourceSha,from:old.version,to:next.version,error:String(error),stack:error.stack,logs,oldExit:child?{code:child.exitCode,signal:child.signalCode}:null};
   console.error(JSON.stringify(evidence));
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2));
   throw error;

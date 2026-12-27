@@ -1,4 +1,4 @@
-﻿param([ValidateSet('snapshot','click','confirm')][string]$Action,[int]$AppPid)
+﻿param([ValidateSet('snapshot','click','confirm')][string]$Action,[int]$AppPid,[string]$ConsentReceipt,[string]$ExpectedVersion)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient
@@ -53,7 +53,18 @@ foreach($window in $windows){
     # only one action pending (the already verified Preview update). Accept its own
     # two-button confirmation if the provider hides the message text. No other windows.
     $expected=($text -match '0\.1\.21') -and ($text -match 'Preview') -and ($text -match 'Скачать и установить')
+    if($ConsentReceipt){
+        if(!$ExpectedVersion){ throw 'Expected Preview version required' }
+        $expected=($text -match [regex]::Escape($ExpectedVersion)) -and ($text -match 'Перейти на Preview') -and ($text -match 'Скачать и установить')
+    }
     if($ok.Count -eq 1 -and ($expected -or ($ownedWindow -and $cancel.Count -eq 1))){
+        if($ConsentReceipt){
+            # Persist the selected real dialog/button BEFORE invoking: WebView may destroy
+            # the owner while InvokePattern is returning. This is intent evidence, not
+            # installation success; the caller must independently verify the new EXE.
+            $proof=@{attempted=$true;appPid=$AppPid;dialogPid=$window.Current.ProcessId;ownedWindow=$ownedWindow;exactText=$expected;expectedVersion=$ExpectedVersion;button=Name $ok[0];cancelCount=$cancel.Count;dialog=Name $window;names=$names}
+            [IO.File]::WriteAllText($ConsentReceipt,($proof | ConvertTo-Json -Compress -Depth 5),[Text.UTF8Encoding]::new($false))
+        }
         InvokeButton $ok[0]
         @{confirmed=$true;exactText=$expected;dialog=Name $window} | ConvertTo-Json -Compress
         exit

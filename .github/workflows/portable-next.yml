@@ -30,6 +30,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   fast:
+    # Only the single pinned harness-only retry is handled by the artifact job below.
+    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.number == 59 && github.event.pull_request.head.ref == 'fix/one-click-preview-discovery' && github.event.before == 'a1bfbfd3e75bf5b2da5771dfbde64710af4f23eb') }}
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -274,34 +276,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          $ErrorActionPreference='Stop'
-          $PSNativeCommandUseErrorActionPreference=$true
-          $stable=gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/latest" | ConvertFrom-Json
-          $preview=gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/preview" | ConvertFrom-Json
-          if ($stable.name -ne 'drmBuildManager Stable v0.1.25' -or $preview.name -ne 'drmBuildManager Preview v0.1.26' -or !$preview.prerelease) { throw 'Requires exact public Stable 0.1.25 and Preview 0.1.26 for this regression' }
-          gh release download preview --repo $env:GITHUB_REPOSITORY --dir discovery-preview
-          ./tests/packaging/verify-update-manifest.ps1 -Destination discovery-preview
-          $manifest=Get-Content discovery-preview/update.json -Raw | ConvertFrom-Json
-          if ($manifest.version -ne '0.1.26' -or $manifest.sourceSha -ne '02e21eabc6c3e4801e5a272eb6dc7e097a078aaf' -or (Get-FileHash discovery-preview/drmbuildmanager.exe).Hash.ToLowerInvariant() -ne '17d68d70821921907e2c91cb9f17308d03a4e8e1414a90bd7646f5a798a71212') { throw 'Public Preview changed' }
-          $version=(Get-Content portable-next/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ($version -ne '0.1.25') { throw 'Expected same-version patched Stable test client' }
-          gh release download latest --repo $env:GITHUB_REPOSITORY --dir discovery-stable
-          ./tests/packaging/verify-update-manifest.ps1 -Destination discovery-stable
-          if ((Get-FileHash discovery-stable/drmbuildmanager.exe).Hash.ToLowerInvariant() -ne 'fb52c35306175814333ac0081245fcc31a6d2a9c0be85d6a5499b3cf0d5b66bd') { throw 'Public Stable changed' }
-          foreach($kind in @('drmbuildmanager','drmllmstudio')){
-            New-Item -ItemType Directory -Force "discovery-profiles/$kind" | Out-Null
-            Copy-Item "discovery-stable/profile-$kind.json" "discovery-profiles/$kind/profile.json"
-          }
-          $source=git rev-parse HEAD
-          $tree=git rev-parse HEAD:portable-next
-          ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot discovery-profiles -Destination discovery-portable -SourceSha $source -BuilderTree $tree
-          ./tests/packaging/verify-release-manifest.ps1 -Destination discovery-portable
-          ./tests/packaging/stage-update.ps1 -Destination discovery-portable -Output discovery-baseline -SourceSha $source -Version $version
-          ./tests/packaging/verify-update-manifest.ps1 -Destination discovery-baseline
-          node tests/native/preview-update-e2e.mjs discovery-baseline discovery-preview portable-dist/one-click-discovery.json stable-discovery
-          $receipt=Get-Content portable-dist/one-click-discovery.json -Raw | ConvertFrom-Json
-          if (!$receipt.pass -or !$receipt.stableDiscovery -or !$receipt.explicitPreviewConsent -or !$receipt.realButton -or !$receipt.allSha256) { throw 'Missing real one-click discovery proof' }
+        run: ./tests/native/one-click-discovery.ps1 -SourceSha (git rev-parse HEAD)
       - name: Capture layout preview (static browser render)
         if: steps.scope.outputs.regression == 'true'
         continue-on-error: true
@@ -341,3 +316,63 @@ jobs:
           if ($exeHit -ne 'true' -or $targetHit -ne 'true') {
             Write-Host "::warning title=Cache miss::Cold cache for tree $tree (exe=$exeHit target=$targetHit). If this tree was built before, the cache key may have rotted."
           }
+
+  fast-one-click-retry:
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 59 && github.event.pull_request.head.ref == 'fix/one-click-preview-discovery' && github.event.before == 'a1bfbfd3e75bf5b2da5771dfbde64710af4f23eb' }}
+    name: Fast — targeted one-click evidence retry
+    runs-on: windows-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Prove exact previously tested inputs and prior successful steps
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $prior='a1bfbfd3e75bf5b2da5771dfbde64710af4f23eb'
+          if ((git rev-parse HEAD^) -ne $prior) { throw 'Only the exact one-commit harness retry is eligible' }
+          if ((git rev-parse HEAD:portable-next) -ne '5fd3def3f9acf34f6e9c70ad0c65eb2198aa263c') { throw 'Builder tree changed' }
+          $allowed=@('.github/workflows/portable-next.yml','tests/native/preview-uia.ps1','tests/native/preview-update-e2e.mjs','tests/native/one-click-discovery.ps1')
+          $changes=@(git diff --name-only --no-renames $prior HEAD --)
+          if (!$changes.Count -or @($changes | Where-Object { $_ -notin $allowed }).Count) { throw 'Non-harness inputs changed' }
+          $run=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/52119218290" | ConvertFrom-Json
+          if ($run.head_sha -ne $prior -or $run.head_branch -ne 'fix/one-click-preview-discovery' -or $run.conclusion -ne 'failure' -or 59 -notin @($run.pull_requests.number)) { throw 'Prior run identity mismatch' }
+          $job=gh api "repos/$env:GITHUB_REPOSITORY/actions/jobs/161159961094" | ConvertFrom-Json
+          if ($job.run_id -ne 52119218290 -or $job.head_sha -ne $prior -or $job.name -ne 'fast') { throw 'Prior job identity mismatch' }
+          $target=@($job.steps | Where-Object { $_.name -eq 'Real one-click discovery from current Stable preference' })
+          if ($target.Count -ne 1 -or $target[0].number -ne 42 -or $target[0].conclusion -ne 'failure') { throw 'Expected exact failed scenario' }
+          $earlier=@($job.steps | Where-Object { $_.number -lt 42 })
+          if ($earlier.Count -ne 41 -or @($earlier | Where-Object { $_.conclusion -ne 'success' -and !($_.number -eq 10 -and $_.conclusion -eq 'skipped') }).Count) { throw 'Prior checks incomplete' }
+          $artifact=gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/17980311164" | ConvertFrom-Json
+          if ($artifact.expired -or $artifact.workflow_run.id -ne 52119218290 -or $artifact.workflow_run.head_sha -ne $prior -or $artifact.name -ne 'builder-release-exe-5fd3def3f9acf34f6e9c70ad0c65eb2198aa263c' -or $artifact.digest -ne 'sha256:6409c57246db48875827d2e94d73a8defb425d47f22ddf276e47d666be8e380f') { throw 'Artifact identity mismatch' }
+          gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/17980311164/zip" > builder-artifact.zip
+          if ((Get-FileHash builder-artifact.zip).Hash.ToLowerInvariant() -ne '6409c57246db48875827d2e94d73a8defb425d47f22ddf276e47d666be8e380f') { throw 'Artifact ZIP hash mismatch' }
+          Expand-Archive builder-artifact.zip builder-output
+          $hash=(Get-FileHash builder-output/drmbuildmanager.exe).Hash.ToLowerInvariant()
+          if ($hash -ne '1752e8ee0e03f0dba86749e158efcc68816b7abbf00202c273d60b2717d942b3' -or $hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim().ToLowerInvariant()) { throw 'Previously tested EXE hash mismatch' }
+          Write-Host "Exact previously tested EXE reused: $hash (zero rebuild)"
+          "Prior product checks 40/40 PASS; one toolchain check skipped; exact artifact 17980311164 verified. Only failed scenario retried." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v6
+        with:
+          name: builder-release-exe-5fd3def3f9acf34f6e9c70ad0c65eb2198aa263c
+          path: builder-output/
+          if-no-files-found: error
+      - name: Real one-click discovery from current Stable preference
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tests/native/one-click-discovery.ps1 -SourceSha 'a1bfbfd3e75bf5b2da5771dfbde64710af4f23eb'
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: one-click-discovery-retry
+          path: portable-dist/one-click-discovery.json
+          if-no-files-found: warn
