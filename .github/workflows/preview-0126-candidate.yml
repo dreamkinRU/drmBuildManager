@@ -1,0 +1,176 @@
+name: Preview 0.1.26 candidate (read only)
+on:
+  push:
+    branches: [release/preview-0126-candidate]
+    paths: ['.github/workflows/preview-0126-candidate.yml']
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+concurrency:
+  group: preview-0126-candidate
+  cancel-in-progress: false
+jobs:
+  candidate:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      ACCEPTED_SHA: da583e1aa79c51cad63765a5a9c5ac06dc71b573
+      SOURCE_SHA: 02e21eabc6c3e4801e5a272eb6dc7e097a078aaf
+      BUILDER_TREE: b205335463675cb57a4ffa8f93277709a38d8c0f
+      MAIN_SHA: 8a8e6d9032e3411504249502e4a1c4cbbb3993d4
+      BASE_RUN: '52115851877'
+      CANDIDATE_RUN: '52117083243'
+      VERSION: '0.1.26'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+      - name: Verify unchanged inputs and wait for exact scoped Fast
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          function Api($path) { gh api "repos/$env:GITHUB_REPOSITORY/$path" | ConvertFrom-Json }
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA -or (git rev-parse HEAD:portable-next) -ne $env:BUILDER_TREE) { throw 'Source identity mismatch' }
+          $paths=@(git diff --name-only $env:ACCEPTED_SHA $env:SOURCE_SHA)
+          $expected=@('portable-next/Cargo.lock','portable-next/Cargo.toml','portable-next/tauri.conf.json')
+          if (@(Compare-Object $expected $paths).Count -ne 0) { throw 'Unexpected changes after accepted Source Guard' }
+          $classification=python tests/packaging/ci_native_impact.py --baseline $env:ACCEPTED_SHA --head $env:SOURCE_SHA | ConvertFrom-Json
+          if (!$classification.reuse) { throw 'Version-only proof failed' }
+          if ((Get-Content portable-next/tauri.conf.json -Raw | ConvertFrom-Json).version -ne $env:VERSION) { throw 'Tauri version mismatch' }
+          $pr=Api 'pulls/58'
+          if (!$pr.draft -or $pr.state -ne 'open' -or $pr.head.sha -ne $env:SOURCE_SHA -or $pr.base.sha -ne $env:MAIN_SHA) { throw 'PR identity changed' }
+          if ((Api 'branches/main').commit.sha -ne $env:MAIN_SHA) { throw 'Main moved' }
+          $base=Api "actions/runs/$env:BASE_RUN"
+          if ($base.head_sha -ne $env:ACCEPTED_SHA -or $base.conclusion -ne 'success' -or $base.path.Split('@')[0] -ne '.github/workflows/portable-next.yml' -or $base.head_branch -ne 'fix/source-guard-git-snapshot' -or 58 -notin $base.pull_requests.number) { throw 'Accepted CI provenance mismatch' }
+          $jobs=(Api "actions/runs/$env:BASE_RUN/jobs?per_page=100").jobs
+          $native=@($jobs | Where-Object { $_.conclusion -eq 'success' -and @($_.steps | Where-Object { $_.name -eq 'Test native build engine and process supervisor' -and $_.conclusion -eq 'success' }).Count -eq 1 -and @($_.steps | Where-Object { $_.name -eq 'Capture separate worktree build and verify original files unchanged' -and $_.conclusion -eq 'success' }).Count -eq 1 })
+          if ($native.Count -ne 1) { throw 'Full native regression proof missing' }
+          $a=(Api "actions/runs/$env:BASE_RUN/artifacts?per_page=100").artifacts
+          if (@($a | Where-Object { $_.id -eq 17979355494 -and !$_.expired -and $_.digest -eq 'sha256:b7e4b606d17f456f2e4aea488bf945fe25259628bad2a0d94263c59b1ec3b5ae' }).Count -ne 1) { throw 'Native evidence missing' }
+          $deadline=(Get-Date).AddMinutes(18)
+          do {
+            $r=Api "actions/runs/$env:CANDIDATE_RUN"
+            if ($r.head_sha -ne $env:SOURCE_SHA -or $r.path.Split('@')[0] -ne '.github/workflows/portable-next.yml' -or $r.head_branch -ne 'fix/source-guard-git-snapshot' -or $r.event -ne 'pull_request' -or 58 -notin $r.pull_requests.number) { throw 'Candidate CI provenance mismatch' }
+            if ($r.status -eq 'completed') {
+              if ($r.conclusion -ne 'success') { throw "Candidate Fast failed: $($r.conclusion)" }
+              break
+            }
+            if ((Get-Date) -ge $deadline) { throw 'Candidate Fast timeout' }
+            Start-Sleep -Seconds 20
+          } while ($true)
+          $jobs=(Api "actions/runs/$env:CANDIDATE_RUN/jobs?per_page=100").jobs
+          if (@($jobs | Where-Object { $_.conclusion -eq 'success' -and @($_.steps | Where-Object { $_.name -eq 'Verify Builder before packaging' -and $_.conclusion -eq 'success' }).Count -eq 1 }).Count -ne 1) { throw 'Candidate binary verification missing' }
+          Write-Host "Version-only reuse PASS; exact Fast PASS"
+      - name: Stage exact accepted EXE and pinned profiles without compilation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          function Api($path) { gh api "repos/$env:GITHUB_REPOSITORY/$path" | ConvertFrom-Json }
+          function Hash($path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+          $baselineHashes=@{
+            'drmbuildmanager.exe'='fb52c35306175814333ac0081245fcc31a6d2a9c0be85d6a5499b3cf0d5b66bd'
+            'profile-drmbuildmanager.json'='f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda'
+            'profile-drmllmstudio.json'='6223f31204a651bf1f92e835176e95ce6c83fd61c21a621a3669869161b2e60d'
+            'update.json'='27f0fefab7bc632c8a951d227751723ffb9c356884d9a433b0a032f02ebad16c'
+          }
+          foreach ($tag in @('latest','preview')) {
+            $release=Api "releases/tags/$tag"
+            $name=if($tag -eq 'latest'){'drmBuildManager Stable v0.1.25'}else{'drmBuildManager Preview v0.1.25'}
+            if ($release.name -ne $name -or $release.draft -or @($release.assets).Count -ne 4 -or $release.prerelease -ne ($tag -eq 'preview')) { throw "Unexpected release $tag" }
+            foreach($asset in $release.assets){
+              if (!$baselineHashes.ContainsKey($asset.name) -or $asset.digest -ne "sha256:$($baselineHashes[$asset.name])") { throw "Release digest drift: $tag/$($asset.name)" }
+            }
+          }
+          $name="builder-release-exe-$env:BUILDER_TREE"
+          $art=@((Api "actions/runs/$env:CANDIDATE_RUN/artifacts?per_page=100").artifacts | Where-Object { $_.name -eq $name -and !$_.expired -and $_.size_in_bytes -gt 0 -and $_.digest -match '^sha256:[a-f0-9]{64}$' })
+          if ($art.Count -ne 1) { throw 'Exact candidate artifact missing' }
+          gh run download $env:CANDIDATE_RUN --repo $env:GITHUB_REPOSITORY --name $name --dir builder-output
+          $exeHash=Hash 'builder-output/drmbuildmanager.exe'
+          if ($exeHash -ne (Get-Content builder-output/sha256.txt -Raw).Trim().ToLowerInvariant() -or $exeHash -eq $baselineHashes['drmbuildmanager.exe']) { throw 'New EXE checksum invalid' }
+          gh release download latest --repo $env:GITHUB_REPOSITORY --dir stable-baseline
+          foreach($key in $baselineHashes.Keys){ if ((Hash (Join-Path stable-baseline $key)) -ne $baselineHashes[$key]) { throw "Baseline SHA256 mismatch: $key" } }
+          ./tests/packaging/verify-update-manifest.ps1 -Destination stable-baseline
+          foreach($kind in @('drmbuildmanager','drmllmstudio')){
+            New-Item -ItemType Directory -Force "candidate-profiles/$kind" | Out-Null
+            Copy-Item "stable-baseline/profile-$kind.json" "candidate-profiles/$kind/profile.json"
+          }
+          ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot candidate-profiles -Destination portable-dist -SourceSha $env:SOURCE_SHA -BuilderTree $env:BUILDER_TREE
+          ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
+          ./tests/packaging/stage-update.ps1 -Destination portable-dist -Output update-channel -SourceSha $env:SOURCE_SHA -Version $env:VERSION
+          ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
+          if ((Hash 'update-channel/drmbuildmanager.exe') -ne $exeHash) { throw 'Staged EXE changed' }
+          foreach($kind in @('drmbuildmanager','drmllmstudio')){
+            $file="profile-$kind.json"
+            if ((Hash (Join-Path update-channel $file)) -ne $baselineHashes[$file]) { throw "Profile changed: $file" }
+          }
+          $manifest=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
+          if($manifest.version -ne $env:VERSION -or $manifest.sourceSha -ne $env:SOURCE_SHA){throw 'Manifest version/source mismatch'}
+          @{ sourceSha=$env:SOURCE_SHA; builderTree=$env:BUILDER_TREE; baseCI=$env:BASE_RUN; candidateCI=$env:CANDIDATE_RUN; exeArtifactId=$art[0].id; exeArtifactDigest=$art[0].digest; version=$env:VERSION; exeSha256=$exeHash; hashes=@(Get-ChildItem update-channel -File | ForEach-Object { @{name=$_.Name;sha256=(Hash $_.FullName)} }); rebuiltInStaging=$false; published=$false } | ConvertTo-Json -Depth 8 | Set-Content candidate-receipt.json -Encoding utf8
+          Write-Host "Candidate SHA256 $exeHash; 4 files staged, no publication"
+      - name: Verify real version in isolated candidate GUI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $root=Join-Path $env:RUNNER_TEMP "dbm-0126-gui-$env:GITHUB_RUN_ID"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          Copy-Item portable-dist/drmbuildmanager.exe $root
+          Copy-Item portable-dist/profiles $root -Recurse
+          $receipt=Get-Content candidate-receipt.json -Raw | ConvertFrom-Json
+          if ((Get-FileHash (Join-Path $root 'drmbuildmanager.exe')).Hash.ToLowerInvariant() -ne $receipt.exeSha256) { throw 'GUI EXE checksum mismatch' }
+          $env:DBM_CONFIG_DIR=$root
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--force-renderer-accessibility'
+          $proc=Start-Process -FilePath (Join-Path $root 'drmbuildmanager.exe') -WorkingDirectory $root -PassThru
+          try{
+            $deadline=(Get-Date).AddSeconds(90)
+            $ready=$false
+            do {
+              $proc.Refresh()
+              if($proc.HasExited){throw "Candidate exited: $($proc.ExitCode)"}
+              try {
+                $snapshot=powershell.exe -NoProfile -NonInteractive -File tests/native/preview-uia.ps1 -Action snapshot -AppPid $proc.Id | ConvertFrom-Json
+                $ready=($snapshot.updateEnabled -and @($snapshot.names | Where-Object { $_ -match ('(?<![0-9.])v'+[regex]::Escape($env:VERSION)+'(?![0-9.])') }).Count -gt 0)
+              } catch { $ready=$false }
+              if(!$ready){Start-Sleep -Seconds 1}
+            } while (!$ready -and (Get-Date) -lt $deadline)
+            if(!$ready){throw 'Candidate GUI did not report v0.1.26'}
+            $receipt | Add-Member -NotePropertyName guiVersion -NotePropertyValue $env:VERSION
+            $receipt | Add-Member -NotePropertyName guiVersionVerified -NotePropertyValue $true
+            $receipt | ConvertTo-Json -Depth 8 | Set-Content candidate-receipt.json -Encoding utf8
+            Write-Host 'Real GUI version v0.1.26 PASS; no update performed'
+          } finally {
+            if (!$proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+      - name: Confirm no release or main changes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $pr=gh api "repos/$env:GITHUB_REPOSITORY/pulls/58" | ConvertFrom-Json
+          if (!$pr.draft -or $pr.head.sha -ne $env:SOURCE_SHA -or $pr.base.sha -ne $env:MAIN_SHA) { throw 'PR changed during staging' }
+          if ((gh api "repos/$env:GITHUB_REPOSITORY/branches/main" --jq '.commit.sha') -ne $env:MAIN_SHA) { throw 'Main changed' }
+          foreach ($tag in @('latest','preview')) {
+            $release=gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" | ConvertFrom-Json
+            $name=if($tag -eq 'latest'){'drmBuildManager Stable v0.1.25'}else{'drmBuildManager Preview v0.1.25'}
+            if($release.name -ne $name -or @($release.assets).Count -ne 4){throw "Release drift: $tag"}
+            foreach($asset in $release.assets){
+              if($asset.digest -ne ("sha256:"+(Get-FileHash (Join-Path stable-baseline $asset.name)).Hash.ToLowerInvariant())){throw "Release bytes changed: $tag"}
+            }
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: preview-v0126-candidate
+          path: update-channel/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v6
+        with:
+          name: preview-v0126-receipt
+          path: candidate-receipt.json
+          if-no-files-found: error
+          retention-days: 30
