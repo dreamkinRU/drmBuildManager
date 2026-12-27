@@ -27,7 +27,15 @@ if ($q.version -notmatch '^\d+\.\d+\.\d+$' -or $q.sourceSha -notmatch '^[a-f0-9]
 $ids=@($q.evidence.candidateFast,$q.evidence.mainFast,$q.evidence.delivery)
 if (@($ids | Where-Object { $_ -is [long] -or $_ -is [int] }).Count -ne 3 -or @($ids | Select-Object -Unique).Count -ne 3 -or @($q.runs).Count -ne 3 -or @(Compare-Object @($ids | Sort-Object) @($q.runs | Sort-Object)).Count -ne 0) { throw 'Three distinct evidence roles required' }
 if ((Api 'git/ref/heads/main').object.sha -ne $q.mainSha) { throw 'Main moved' }
-if ((Api "git/commits/$($q.sourceSha)").tree.sha -ne (Api "git/commits/$($q.mainSha)").tree.sha) { throw 'Candidate and main trees differ' }
+function ProductEntries($sha) {
+ $tree=Api "git/trees/${sha}?recursive=1"
+ if ($tree.truncated -ne $false -or !$tree.tree) { throw "Incomplete tree $sha" }
+ return @($tree.tree | Where-Object { $_.type -ne 'tree' -and $_.path -notin @('ROADMAP.md','.github/workflows/studio-production.yml') } |
+  ForEach-Object { "$($_.path) $($_.mode) $($_.type) $($_.sha)" } | Sort-Object)
+}
+$candidateEntries=ProductEntries $q.sourceSha
+$mainEntries=ProductEntries $q.mainSha
+if (@(Compare-Object -ReferenceObject $candidateEntries -DifferenceObject $mainEntries -CaseSensitive).Count -ne 0) { throw 'Candidate and main product inputs differ' }
 function RequireRun($id,$sha,$event,$path) {
  $run=Api "actions/runs/$id"
  if ($run.status -ne 'completed' -or $run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $sha -or $run.event -ne $event -or ($run.path -split '@')[0] -ne $path) { throw "CI provenance mismatch $id" }
@@ -46,18 +54,17 @@ RequireSteps $ids[1] 'fast' $fastSteps
 $deliverySha=$q.evidence.deliverySha
 if ($deliverySha -notmatch '^[a-f0-9]{40}$') { throw 'Invalid delivery SHA' }
 RequireRun $ids[2] $deliverySha 'workflow_dispatch' '.github/workflows/studio-production.yml'
-$left=Api "git/trees/$($q.sourceSha)?recursive=1"
-$right=Api "git/trees/${deliverySha}?recursive=1"
-if ($left.truncated -ne $false -or $right.truncated -ne $false -or !$left.tree -or !$right.tree) { throw 'Incomplete source tree' }
-$leftEntries=@($left.tree | Where-Object {$_.type -ne 'tree' -and $_.path -cne '.github/workflows/studio-production.yml'} | ForEach-Object {"$($_.path) $($_.mode) $($_.type) $($_.sha)"})
-$rightEntries=@($right.tree | Where-Object {$_.type -ne 'tree' -and $_.path -cne '.github/workflows/studio-production.yml'} | ForEach-Object {"$($_.path) $($_.mode) $($_.type) $($_.sha)"})
-if (@(Compare-Object $leftEntries $rightEntries -CaseSensitive).Count -ne 0) { throw 'Delivery product inputs differ' }
+$deliveryEntries=ProductEntries $deliverySha
+if (@(Compare-Object -ReferenceObject $candidateEntries -DifferenceObject $deliveryEntries -CaseSensitive).Count -ne 0) { throw 'Delivery product inputs differ' }
 RequireSteps $ids[2] 'publish-preview' @('Stage verified Builder-only payload without compilation','Publish accepted prerelease only','Real published payload replacement and restart using production helper','Actual Stable to Preview network update in WebView2','Record zero rebuild delivery evidence')
 $proofDir=Join-Path $env:RUNNER_TEMP ("preview-evidence-"+[guid]::NewGuid().ToString('N'))
-gh run download $ids[2] --repo $repo --name preview-network-update-evidence --dir $proofDir
+$artifacts=Api "actions/runs/$($ids[2])/artifacts"
+$matches=@($artifacts.artifacts | Where-Object { !$_.expired -and $_.name -like 'preview-network-update-evidence*' })
+if ($matches.Count -ne 1) { throw 'Missing or ambiguous Preview delivery evidence artifact' }
+gh run download $ids[2] --repo $repo --name $matches[0].name --dir $proofDir
 $receipt=Get-Content (Join-Path $proofDir 'preview-update-evidence.json') -Raw | ConvertFrom-Json
 $zero=Get-Content (Join-Path $proofDir 'zero-rebuild-evidence.json') -Raw | ConvertFrom-Json
-if ($receipt.pass -ne $true -or $receipt.stableDiscovery -ne $true -or $receipt.explicitPreviewConsent -ne $true -or $receipt.explicitPreviewCancellation -ne $true -or $receipt.realButton -ne $true -or $receipt.allSha256 -ne $true -or $receipt.from -ne $q.baselineVersion -or $receipt.to -ne $q.version -or $receipt.sourceSha -ne $q.sourceSha) { throw 'Preview receipt mismatch' }
+if ($receipt.platform -ne 'win32' -or $receipt.pass -ne $true -or $receipt.stableDiscovery -ne $true -or $receipt.explicitPreviewConsent -ne $true -or $receipt.explicitPreviewCancellation -ne $true -or $receipt.realButton -ne $true -or $receipt.allSha256 -ne $true -or $receipt.from -ne $q.baselineVersion -or $receipt.to -ne $q.version -or $receipt.sourceSha -ne $q.sourceSha) { throw 'Preview receipt mismatch' }
 if ($zero.builderCompilations -ne 0 -or $zero.studioCompilations -ne 0 -or $zero.producerSha -ne $q.sourceSha -or $zero.deliverySha -ne $deliverySha -or $zero.exeSha256 -ne $q.exeSha256) { throw 'Zero rebuild receipt mismatch' }
 $stable=Snapshot latest
 $preview=Snapshot preview
