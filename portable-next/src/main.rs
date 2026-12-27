@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde::{Serialize,Deserialize};
-use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Write},time::Duration,collections::HashMap};
+use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Read,Write},time::Duration,collections::HashMap};
 use tauri::{Emitter,Manager};
 mod app_update;
 mod build_graph;
@@ -2426,16 +2426,35 @@ struct DoctorCheck {
 }
 
 fn probe_version(executable:&str,args:&[&str])->Option<String>{
-    let output=Command::new(executable).args(args).output().ok()?;
-    if !output.status.success(){return None}
-    let line=String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or("").trim().to_string();
-    if line.is_empty(){None}else{Some(line)}
+    // Doctor must never let a stalled tool block the UI indefinitely.
+    // Probe processes inherit no shell and can be terminated on timeout.
+    let mut child=Command::new(executable).args(args)
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let deadline=std::time::Instant::now()+Duration::from_secs(10);
+    loop {
+        match child.try_wait(){
+            Ok(Some(status))=>{
+                if !status.success(){return None}
+                let mut bytes=Vec::new();
+                child.stdout.take()?.read_to_end(&mut bytes).ok()?;
+                let line=String::from_utf8_lossy(&bytes).lines().next().unwrap_or("").trim().to_string();
+                return if line.is_empty(){None}else{Some(line)}
+            }
+            Ok(None) if std::time::Instant::now()<deadline=>
+                std::thread::sleep(Duration::from_millis(25)),
+            _=>{
+                let _=child.kill();
+                let _=child.wait();
+                return None
+            }
+        }
+    }
 }
 
 fn doctor_probe(tool:&str,executable:&str,args:&[&str])->DoctorCheck{
     match probe_version(executable,args){
         Some(version)=>DoctorCheck{tool:tool.into(),status:"OK".into(),version:Some(version),path:None,detail:String::new()},
-        None=>DoctorCheck{tool:tool.into(),status:"MISSING".into(),version:None,path:None,detail:format!("{executable}: команда версии не выполнена")}
+        None=>DoctorCheck{tool:tool.into(),status:"MISSING".into(),version:None,path:None,detail:format!("{executable}: команда версии отсутствует, завершилась ошибкой или превысила 10 с")}
     }
 }
 
@@ -2523,8 +2542,66 @@ fn run_doctor()->Vec<DoctorCheck>{
     checks
 }
 
+fn manifest_history_summary(record:&serde_json::Value,workspace:Option<&str>)->Option<serde_json::Value>{
+    if record["schemaVersion"].as_u64()!=Some(1){return None}
+    let id=record["runId"].as_str()?;
+    let status=record["status"].as_str()?;
+    if !matches!(status,"PASS"|"FAIL"|"CANCELLED"){return None}
+    let source=record["source"]["workspace"].as_str()?;
+    if workspace.is_some_and(|expected|expected!=source){return None}
+    let sha=record["source"]["sha"].as_str()?;
+    let profile=record["profile"]["id"].as_str()?;
+    let steps=record["steps"].as_array()?;
+    Some(serde_json::json!({
+        "runId":id,"status":status,"sourceSha":sha,"profileId":profile,
+        "cacheHits":steps.iter().filter(|step|step["status"]=="CACHED").count(),
+        "skippedSteps":steps.iter().filter(|step|step["status"]=="SKIPPED").count(),
+        "failedSteps":steps.iter().filter(|step|step["status"]=="FAIL"||step["status"]=="CANCELLED").count(),
+        "totalSteps":steps.len()
+    }))
+}
+fn read_recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec<serde_json::Value>,String>{
+    let dir=config_file("logs")?;
+    if !dir.is_dir(){return Ok(Vec::new())}
+    let mut files=std::fs::read_dir(dir).map_err(|error|error.to_string())?
+        .filter_map(Result::ok).map(|entry|entry.path())
+        .filter(|path|path.file_name().and_then(|value|value.to_str())
+            .is_some_and(|name|name.starts_with("build-")&&name.ends_with(".manifest.json")))
+        .collect::<Vec<_>>();
+    files.sort();files.reverse();
+    let mut result=Vec::new();
+    for file in files{
+        if result.len()>=limit.unwrap_or(5).clamp(1,10){break}
+        if std::fs::metadata(&file).map(|value|value.len()>1024*1024).unwrap_or(true){continue}
+        let Some(record)=std::fs::read(&file).ok().and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok()) else {continue};
+        if let Some(summary)=manifest_history_summary(&record,workspace.as_deref()){result.push(summary);}
+    }
+    Ok(result)
+}
 #[tauri::command]
-fn doctor()->Vec<DoctorCheck>{run_doctor()}
+async fn recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec<serde_json::Value>,String>{
+    // Large log directories are read only on the blocking pool, never on the UI executor.
+    tauri::async_runtime::spawn_blocking(move||read_recent_builds(workspace,limit))
+        .await.map_err(|error|error.to_string())?
+}
+#[cfg(test)]
+#[test]
+fn build_history_summary_is_read_only_and_counts_cache(){
+    let record=serde_json::json!({"schemaVersion":1,"runId":"100-42","status":"PASS",
+        "source":{"workspace":"C:/repo","sha":"abc"},"profile":{"id":"fixture"},
+        "steps":[{"status":"CACHED"},{"status":"PASS"},{"status":"SKIPPED"}]});
+    let summary=manifest_history_summary(&record,Some("C:/repo")).unwrap();
+    assert_eq!(summary["cacheHits"],1);
+    assert_eq!(summary["skippedSteps"],1);
+    assert_eq!(summary["totalSteps"],3);
+    assert!(manifest_history_summary(&record,Some("C:/other")).is_none());
+}
+
+#[tauri::command]
+async fn doctor()->Result<Vec<DoctorCheck>,String>{
+    // Tool discovery may involve slow installed SDKs: never block the UI thread.
+    tauri::async_runtime::spawn_blocking(run_doctor).await.map_err(|error|error.to_string())
+}
 
 #[cfg(windows)]
 mod instance {
@@ -2674,7 +2751,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]

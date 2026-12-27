@@ -1,5 +1,6 @@
 const $=id=>document.getElementById(id);
 const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
+let buildCacheEvidence={cached:0,skipped:0};const recentBuildOutcomes=[];
 const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0,productionBuild:false,previewUpdates:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false,gitStatusError='';
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
 function stamp(){return new Date().toLocaleTimeString('ru-RU');}
@@ -57,6 +58,90 @@ async function updateApp(){
  finally{appUpdating=false;render();}
 }
 $('appUpdate').onclick=updateApp;
+
+
+function renderBuildIntelligence(){
+ const summary=$('buildInsightSummary'),list=$('buildInsightHistory');
+ if(!summary||!list)return;
+ if(!recentBuildOutcomes.length){summary.textContent='Фактические данные появятся после завершённой операции. Прогноз без измерений не строится.';return;}
+ const last=recentBuildOutcomes[0];
+ summary.textContent=last.result+' · '+last.elapsedMs+' мс от запроса до события завершения · SHA cache hits: '+last.cached+' · пропущено: '+last.skipped+'. Время готовности окна Studio отдельно не измерено.';
+ list.replaceChildren();
+ for(const outcome of recentBuildOutcomes){
+  const item=document.createElement('p');
+  item.textContent=outcome.result+' · '+outcome.elapsedMs+' мс · cached '+outcome.cached+' / skipped '+outcome.skipped;
+  list.append(item);
+ }
+}
+function recordBuildOutcome(result){
+ recentBuildOutcomes.unshift({result,elapsedMs:Math.max(0,buildFinishedAt-buildStartedAt),cached:buildCacheEvidence.cached,skipped:buildCacheEvidence.skipped});
+ if(recentBuildOutcomes.length>5)recentBuildOutcomes.length=5;
+ renderBuildIntelligence();
+}
+
+
+async function refreshReleaseChannels(){
+ const button=$('releaseChannelRefresh'),status=$('releaseChannelStatus');
+ if(button.disabled)return;
+ button.disabled=true;status.textContent='Проверяем опубликованные каналы…';
+ try{
+  const checks=await Promise.all([false,true].map(preview=>invoke('check_app_update',{preview})));
+  const lines=checks.map((check,index)=>{
+   const requested=index?'Preview':'Stable',resolved=check.preview?'Preview':'Stable';
+   const identity=check.version+' · '+check.sourceSha;
+   const note=check.newerInstalled?'на компьютере версия новее':check.available?'есть доступное обновление':'обновление не требуется';
+   return requested+' → '+resolved+' · '+identity+' · '+note+(check.previewCheckError?' · Preview: '+check.previewCheckError:'');
+  });
+  status.textContent=lines.join('\n')+'\nТолько чтение; публикация Stable и установка не выполняются.';
+ }catch(error){status.textContent='Проверка каналов не завершена: '+String(error);}
+ finally{button.disabled=false;}
+}
+$('releaseChannelRefresh').onclick=refreshReleaseChannels;
+
+async function refreshPersistedBuildHistory(){
+ const list=$('persistedBuildHistory'),summary=$('persistedBuildSummary'),button=$('persistedBuildRefresh');
+ if(!list||!summary||!button||button.disabled)return;
+ button.disabled=true;summary.textContent='Читаем сохранённые манифесты…';
+ try{
+  const rows=await invoke('recent_builds',{workspace:active?.workspace||null,limit:5});
+  if(!Array.isArray(rows))throw Error('Некорректный ответ истории');
+  list.replaceChildren();
+  for(const entry of rows){
+   const el=document.createElement('p');
+   const run=String(entry.runId||'—'),sha=String(entry.sourceSha||'').slice(0,12);
+   el.textContent=String(entry.status)+' · '+String(entry.profileId||'')+' · '+sha+
+     ' · cache '+Number(entry.cacheHits||0)+' / '+Number(entry.totalSteps||0)+
+     ' · skipped '+Number(entry.skippedSteps||0)+' · run '+run;
+   list.append(el);
+  }
+  summary.textContent=rows.length?rows.length+' записей из локальных манифестов. SHA файлов результатов здесь повторно не проверяются; для запуска применяется отдельная проверка.':'Подходящих сохранённых сборок нет.';
+ }catch(error){summary.textContent='История недоступна: '+String(error);}
+ finally{button.disabled=false;}
+}
+$('persistedBuildRefresh').onclick=refreshPersistedBuildHistory;
+
+async function refreshEnvironmentDoctor(){
+ const button=$('doctorRefresh'),summary=$('doctorSummary'),root=$('doctorChecks');
+ if(button.disabled)return;
+ button.disabled=true;summary.textContent='Проверяем установленные инструменты…';
+ try{
+  const checks=await invoke('doctor');
+  if(!Array.isArray(checks)||!checks.length)throw Error('Диагностика не вернула список инструментов');
+  root.replaceChildren();
+  for(const check of checks){
+   const item=document.createElement('div'),heading=document.createElement('strong'),description=document.createElement('small');
+   const ok=check.status==='OK',optional=check.tool==='nsis';
+   heading.textContent=(ok?'✓ ':optional?'— ':'! ')+check.tool+' · '+(ok?'OK':optional?'не требуется для Portable':'требует проверки');
+   description.textContent=[check.version,check.detail,check.path].filter(Boolean).join(' · ')||'Инструмент найден';
+   item.append(heading,description);root.append(item);
+  }
+  const attention=checks.filter(check=>check.status!=='OK'&&check.tool!=='nsis');
+  summary.textContent=attention.length?checks.length+' инструментов проверено; '+attention.length+' требуют внимания. Это диагностика без установки и изменения кэшей.':checks.length+' инструментов проверено: все OK. Это проверка среды, не гарантия успешной сборки.';
+ }catch(error){summary.textContent='Ошибка диагностики: '+String(error);}
+ finally{button.disabled=false;}
+}
+$('doctorRefresh').onclick=refreshEnvironmentDoctor;
+
 function renderVersions(){
  const root=$('versionCards');root.replaceChildren();
  if(!active)return;
@@ -154,7 +239,7 @@ async function inspect(save=false){const workspace=$('workspace').value.trim();i
 async function loadProject(workspace){if(busy||building)return;$('workspace').value=workspace;await inspect(false);await refreshFolders();navigate('projects');}
 async function browse(){if(busy||building)return;try{const workspace=await invoke('choose_workspace');if(workspace){$('workspace').value=workspace;navigate('projects');await inspect(true);await refreshFolders();}}catch(e){log('Ошибка диалога: '+String(e));}}
 async function chooseOutput(){try{const output=await invoke('choose_output');if(output)$('output').value=output;}catch(e){$('settingsHint').textContent=String(e);}}
-async function runBuild(launch=true,historical=false){if(!active||!selectedProfile||profileError||building||busy||updating||appUpdating)return;building=true;stopRequested=false;buildStartedAt=Date.now();buildFinishedAt=0;stepTimings=[];lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildLiveLog').textContent='';$('buildCurrentOperation').textContent='Подготовка · '+name(active.workspace);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile);$('stepLabel').textContent='Проверка среды';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch,expectedSha:active.sha,historical});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;buildFinishedAt=Date.now();lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));await reconcileBuildError();render();navigate('build');}}
+async function runBuild(launch=true,historical=false){if(!active||!selectedProfile||profileError||building||busy||updating||appUpdating)return;building=true;stopRequested=false;buildStartedAt=Date.now();buildFinishedAt=0;stepTimings=[];buildCacheEvidence={cached:0,skipped:0};lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildLiveLog').textContent='';$('buildCurrentOperation').textContent='Подготовка · '+name(active.workspace);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile);$('stepLabel').textContent='Проверка среды';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch,expectedSha:active.sha,historical});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;buildFinishedAt=Date.now();lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));await reconcileBuildError();render();navigate('build');}}
 async function stopBuild(){if(!building||stopRequested)return;stopRequested=true;$('buildCurrentOperation').textContent='Останавливаем текущий процесс и дочерние процессы…';render();try{await invoke('stop_build');log('Запрошена остановка процесса; ожидаем завершения Job Object.');}catch(e){stopRequested=false;log('Ошибка Stop: '+String(e));$('buildCurrentOperation').textContent='Ошибка остановки: '+String(e);render();}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
 async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked,nativeJobs:Number($('nativeJobs').value),productionBuild:$('productionBuild').checked,previewUpdates:$('previewUpdates').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
@@ -219,11 +304,13 @@ async function init(){
   const listen=window.__TAURI__.event?.listen;
   if(listen)await listen('builder-event',async({payload:e})=>{
    log(e.message);
+    if(e.kind==='cached')buildCacheEvidence.cached++;
+    if(e.kind==='skipped')buildCacheEvidence.skipped++;
    if(e.kind==='step'){lastStep=e.step;const count=availableProfiles.find(p=>p.id===selectedProfile)?.steps||1;$('stepLabel').textContent='Шаг '+e.step+' / '+count;$('buildCurrentOperation').textContent=e.message;const percent=Math.min(95,5+Math.floor((e.step-1)*90/count));$('overviewProgress').style.width=percent+'%';}
     if(e.kind==='timing'&&!e.message.startsWith('Performance:'))stepTimings.push({step:e.step,message:e.message});
      if(e.kind==='heartbeat'){$('buildCurrentOperation').textContent=e.message;}
     if(e.kind==='info'&&e.step===0&&building){$('buildCurrentOperation').textContent=e.message;}
-   if(e.kind==='done'||e.kind==='error'){building=false;buildFinishedAt=Date.now();stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();if(e.kind==='error')await reconcileBuildError();else refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;if(e.kind==='done')$('overviewProgress').style.width='100%';navigate('build');render();}
+   if(e.kind==='done'||e.kind==='error'){building=false;buildFinishedAt=Date.now();stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();if(e.kind==='error')await reconcileBuildError();else refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;if(e.kind==='done')$('overviewProgress').style.width='100%';navigate('build');recordBuildOutcome(lastResult);render();void refreshPersistedBuildHistory();}
   });
   render();navigate('overview');if(profiles.length&&!building){lock(false);await loadProject(profiles[0].workspace);navigate('overview');}
   if(loaded[0].status==='fulfilled'&&loaded[1].status==='fulfilled'&&loaded[4].status==='fulfilled')await invoke('update_boot_ready');
