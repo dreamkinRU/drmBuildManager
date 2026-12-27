@@ -2542,6 +2542,56 @@ fn run_doctor()->Vec<DoctorCheck>{
     checks
 }
 
+fn manifest_history_summary(record:&serde_json::Value,workspace:Option<&str>)->Option<serde_json::Value>{
+    if record["schemaVersion"].as_u64()!=Some(1){return None}
+    let id=record["runId"].as_str()?;
+    let status=record["status"].as_str()?;
+    if !matches!(status,"PASS"|"FAIL"|"CANCELLED"){return None}
+    let source=record["source"]["workspace"].as_str()?;
+    if workspace.is_some_and(|expected|expected!=source){return None}
+    let sha=record["source"]["sha"].as_str()?;
+    let profile=record["profile"]["id"].as_str()?;
+    let steps=record["steps"].as_array()?;
+    Some(serde_json::json!({
+        "runId":id,"status":status,"sourceSha":sha,"profileId":profile,
+        "cacheHits":steps.iter().filter(|step|step["status"]=="CACHED").count(),
+        "skippedSteps":steps.iter().filter(|step|step["status"]=="SKIPPED").count(),
+        "failedSteps":steps.iter().filter(|step|step["status"]=="FAIL"||step["status"]=="CANCELLED").count(),
+        "totalSteps":steps.len()
+    }))
+}
+#[tauri::command]
+fn recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec<serde_json::Value>,String>{
+    let dir=config_file("logs")?;
+    if !dir.is_dir(){return Ok(Vec::new())}
+    let mut files=std::fs::read_dir(dir).map_err(|error|error.to_string())?
+        .filter_map(Result::ok).map(|entry|entry.path())
+        .filter(|path|path.file_name().and_then(|value|value.to_str())
+            .is_some_and(|name|name.starts_with("build-")&&name.ends_with(".manifest.json")))
+        .collect::<Vec<_>>();
+    files.sort();files.reverse();
+    let mut result=Vec::new();
+    for file in files{
+        if result.len()>=limit.unwrap_or(5).clamp(1,10){break}
+        if std::fs::metadata(&file).map(|value|value.len()>1024*1024).unwrap_or(true){continue}
+        let Some(record)=std::fs::read(&file).ok().and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok()) else {continue};
+        if let Some(summary)=manifest_history_summary(&record,workspace.as_deref()){result.push(summary);}
+    }
+    Ok(result)
+}
+#[cfg(test)]
+#[test]
+fn build_history_summary_is_read_only_and_counts_cache(){
+    let record=serde_json::json!({"schemaVersion":1,"runId":"100-42","status":"PASS",
+        "source":{"workspace":"C:/repo","sha":"abc"},"profile":{"id":"fixture"},
+        "steps":[{"status":"CACHED"},{"status":"PASS"},{"status":"SKIPPED"}]});
+    let summary=manifest_history_summary(&record,Some("C:/repo")).unwrap();
+    assert_eq!(summary["cacheHits"],1);
+    assert_eq!(summary["skippedSteps"],1);
+    assert_eq!(summary["totalSteps"],3);
+    assert!(manifest_history_summary(&record,Some("C:/other")).is_none());
+}
+
 #[tauri::command]
 fn doctor()->Vec<DoctorCheck>{run_doctor()}
 
@@ -2693,7 +2743,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
