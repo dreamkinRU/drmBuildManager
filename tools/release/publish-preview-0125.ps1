@@ -31,7 +31,7 @@ function VerifyReleaseFiles([string]$directory, $release) {
   Require (@($release.assets).Count -eq 4) 'Release asset count changed'
   $actualNames = @($release.assets | ForEach-Object { $_.name } | Sort-Object)
   $expectedNames = @($names | Sort-Object)
-  Require ((Compare-Object -ReferenceObject $expectedNames -DifferenceObject $actualNames).Count -eq 0) 'Unexpected release asset names'
+  Require (@(Compare-Object -ReferenceObject $expectedNames -DifferenceObject $actualNames).Count -eq 0) 'Unexpected release asset names'
   foreach ($asset in $release.assets) {
     $file = Join-Path $directory $asset.name
     Require (Test-Path -LiteralPath $file -PathType Leaf) "Asset missing: $($asset.name)"
