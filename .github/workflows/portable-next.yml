@@ -126,6 +126,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Frontend syntax check failed' }
           node --test tests/packaging/test_source_guard_ui.cjs
           if ($LASTEXITCODE -ne 0) { throw 'Source Guard UI regression failed' }
+          node --test tests/packaging/test_one_click_update_ui.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'One Click Update UI regression failed' }
       - name: Identify tracked Builder inputs
         id: source
         shell: pwsh
@@ -271,6 +273,55 @@ jobs:
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Real one-click discovery from current Stable preference
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUSTC_WRAPPER: sccache
+        run: |
+          $files = @(
+            'portable-next/Cargo.toml',
+            'portable-next/Cargo.lock',
+            'portable-next/tauri.conf.json'
+          )
+          $original = @{}
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $previousTarget = $env:CARGO_TARGET_DIR
+          $candidateHash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
+          try {
+            foreach ($file in $files) {
+              $original[$file] = [IO.File]::ReadAllBytes((Resolve-Path $file))
+              $text = [IO.File]::ReadAllText((Resolve-Path $file))
+              if ([regex]::Matches($text,'0\.1\.27').Count -ne 1) {
+                throw "Unexpected candidate version: $file"
+              }
+              [IO.File]::WriteAllText(
+                (Resolve-Path $file).Path,
+                $text.Replace('0.1.27','0.1.25'),
+                $utf8
+              )
+            }
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'discovery-target'
+            cargo build --release --locked --manifest-path portable-next/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw 'Discovery compilation failed' }
+            New-Item -ItemType Directory -Force discovery-builder-output | Out-Null
+            Copy-Item "$env:CARGO_TARGET_DIR/release/drmbuildmanager.exe" discovery-builder-output/
+            (Get-FileHash discovery-builder-output/drmbuildmanager.exe).Hash |
+              Set-Content discovery-builder-output/sha256.txt
+            ./tests/native/one-click-discovery.ps1 -SourceSha (git rev-parse HEAD) -BuilderOutput discovery-builder-output
+          } finally {
+            foreach ($file in $original.Keys) {
+              [IO.File]::WriteAllBytes((Resolve-Path $file).Path,$original[$file])
+            }
+            $env:CARGO_TARGET_DIR = $previousTarget
+          }
+          if ((Get-FileHash builder-output/drmbuildmanager.exe).Hash -ne $candidateHash) {
+            throw 'Product binary was modified'
+          }
+          git diff --exit-code -- portable-next
+          if ($LASTEXITCODE -ne 0) { throw 'Product sources were modified' }
+          sccache --show-stats
       - name: Capture layout preview (static browser render)
         if: steps.scope.outputs.regression == 'true'
         continue-on-error: true

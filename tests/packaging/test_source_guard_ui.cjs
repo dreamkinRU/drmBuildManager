@@ -117,3 +117,17 @@ test('Synchronous start rejection refreshes the Git snapshot',async()=>{
   assert.equal(h.run('busy'),false);
   assert.equal(h.run('building'),false);
 });
+
+test('Active app update blocks build, source sync and revision changes',async()=>{
+ const h=harness();
+ h.seed();
+ h.run('appUpdating=true;render();');
+ await h.run('buildWithUpdate(false)');
+ await h.run('runBuild(false)');
+ await h.run('syncSources()');
+ await h.run('updateVersion()');
+ assert.equal(h.calls.length,0);
+ assert.equal(h.get('sourceSync').disabled,true);
+ assert.equal(h.get('updateProject').disabled,true);
+ assert.equal(h.get('overviewBuildOnly').disabled,true);
+});

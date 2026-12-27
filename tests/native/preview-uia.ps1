@@ -1,4 +1,4 @@
-﻿param([ValidateSet('snapshot','click','confirm')][string]$Action,[int]$AppPid)
+﻿param([ValidateSet('snapshot','click','confirm','cancel-preview','cancel-repair')][string]$Action,[int]$AppPid,[string]$ConsentReceipt,[string]$ExpectedVersion)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient
@@ -33,6 +33,29 @@ if($Action -eq 'click'){
     if($update.Count -ne 1){ throw "Update button not accessible: $($update.Count); nodes=$(@($elements|ForEach-Object {Name $_}) -join '|')" }
     InvokeButton $update[0]
     '{"clicked":true}'
+    exit
+}
+# The app-update dialog in the real WebView DOM is controlled by our app, not
+# window.confirm. Require the exact accessible affirmative and cancellation buttons.
+if($ConsentReceipt -or $Action -in @('cancel-preview','cancel-repair')){
+    $acceptLabel=if($Action -eq 'cancel-repair'){'Восстановить Stable'}else{'Перейти на Preview'}
+    $accept=@($elements | Where-Object { (Button $_) -and (Enabled $_) -and (Name $_) -eq $acceptLabel })
+    $cancel=@($elements | Where-Object { (Button $_) -and (Enabled $_) -and (Name $_) -eq 'Отмена обновления' })
+    $names=@($elements|ForEach-Object {Name $_}|Where-Object {$_})
+    if($accept.Count -eq 1 -and $cancel.Count -eq 1){
+        if($Action -ne 'confirm'){
+            InvokeButton $cancel[0]
+            '{"cancelled":true}'
+            exit
+        }
+        if(!$ExpectedVersion){throw 'Expected Preview version required'}
+        $proof=@{attempted=$true;appPid=$AppPid;dialogPid=$AppPid;ownedWindow=$true;exactText=(($names -join ' ') -match [regex]::Escape($ExpectedVersion));expectedVersion=$ExpectedVersion;button=Name $accept[0];cancelCount=$cancel.Count;dialog='Подтверждение обновления приложения';names=$names;controlledDom=$true}
+        [IO.File]::WriteAllText($ConsentReceipt,($proof | ConvertTo-Json -Compress -Depth 5),[Text.UTF8Encoding]::new($false))
+        InvokeButton $accept[0]
+        '{"confirmed":true}'
+        exit
+    }
+    @{confirmed=$false;cancelled=$false;names=$names} | ConvertTo-Json -Compress -Depth 5
     exit
 }
 # WebView dialogs may be separate renderer-owned top-level windows or nested UIA elements.
