@@ -2560,8 +2560,7 @@ fn manifest_history_summary(record:&serde_json::Value,workspace:Option<&str>)->O
         "totalSteps":steps.len()
     }))
 }
-#[tauri::command]
-fn recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec<serde_json::Value>,String>{
+fn read_recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec<serde_json::Value>,String>{
     let dir=config_file("logs")?;
     if !dir.is_dir(){return Ok(Vec::new())}
     let mut files=std::fs::read_dir(dir).map_err(|error|error.to_string())?
@@ -2578,6 +2577,12 @@ fn recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec<serde
         if let Some(summary)=manifest_history_summary(&record,workspace.as_deref()){result.push(summary);}
     }
     Ok(result)
+}
+#[tauri::command]
+async fn recent_builds(workspace:Option<String>,limit:Option<usize>)->Result<Vec<serde_json::Value>,String>{
+    // Large log directories are read only on the blocking pool, never on the UI executor.
+    tauri::async_runtime::spawn_blocking(move||read_recent_builds(workspace,limit))
+        .await.map_err(|error|error.to_string())?
 }
 #[cfg(test)]
 #[test]
