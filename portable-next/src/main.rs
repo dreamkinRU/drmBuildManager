@@ -362,6 +362,38 @@ fn external_path(path:&Path)->PathBuf{
     }
     path.to_path_buf()
 }
+// Reserve the full nested Vulkan shader CMake path, not just the worktree root.
+fn native_short_path_required(root:&Path,target:&str)->bool{
+    let predicted=external_path(root).join(target).join("release/build/llama-cpp-sys-2/0000000000000000/out/build/ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build/CMakeFiles/CMakeScratch/TryCompile-000000/CMakeFiles/cmTC_00000.dir/testCCompiler.c.obj");
+    // Leave room beneath CMake's Windows object path budget for longer generated names.
+    predicted.to_string_lossy().encode_utf16().count()>240
+}
+#[test]
+fn native_path_budget_includes_nested_shader_build(){
+    assert!(native_short_path_required(Path::new(r"C:\Users\dreamkin\Desktop\drmBuildManager\worktrees\drm-b9e75216"),".dbm-vk"));
+    assert!(!native_short_path_required(Path::new("Z:/"),".dbm-vk"));
+    assert!(native_short_path_required(Path::new("C:/some/worktree"),"a-very-long-custom-native-target-directory"));
+}
+// Support both Cargo release/build/llama-cpp-sys-2-<hash> and the newer
+// release/build/llama-cpp-sys-2/<hash> layout. Only inspect real directories.
+fn native_build_entries(target:&Path)->Result<Vec<PathBuf>,String>{
+    let dir=target.join("release").join("build");
+    if !dir.exists(){return Ok(Vec::new())}
+    let mut result=Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e|e.to_string())?{
+        let entry=entry.map_err(|e|e.to_string())?;
+        if !entry.file_type().map_err(|e|e.to_string())?.is_dir(){continue}
+        let name=entry.file_name();let name=name.to_string_lossy();
+        if name.starts_with("llama-cpp-sys-2-"){result.push(entry.path());}
+        else if name=="llama-cpp-sys-2"{
+            for child in std::fs::read_dir(entry.path()).map_err(|e|e.to_string())?{
+                let child=child.map_err(|e|e.to_string())?;
+                if child.file_type().map_err(|e|e.to_string())?.is_dir(){result.push(child.path());}
+            }
+        }
+    }
+    Ok(result)
+}
 // CMake caches absolute paths; never reuse a generated tree under a different drive spelling.
 fn cmake_cache_matches(cache:&str, expected:&Path)->bool{
     let normalize=|s:&str|s.replace('\\',"/").trim_end_matches('/').to_ascii_lowercase();
@@ -370,14 +402,13 @@ fn cmake_cache_matches(cache:&str, expected:&Path)->bool{
 }
 fn migrate_native_cmake(target:&Path)->Result<Vec<PathBuf>,String>{
     let mut moved=Vec::new();
-    let dir=target.join("release").join("build");
-    if !dir.exists(){return Ok(moved)}
-    for entry in std::fs::read_dir(&dir).map_err(|e|e.to_string())?{
-        let entry=entry.map_err(|e|e.to_string())?;
-        if !entry.file_name().to_string_lossy().starts_with("llama-cpp-sys-2-"){continue}
-        let build=entry.path().join("out").join("build");
+    for entry in native_build_entries(target)?{
+        let build=entry.join("out").join("build");
         let nested=build.join("ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build");
         if !build.is_dir(){continue}
+        let canonical_target=target.canonicalize().map_err(|e|e.to_string())?;
+        let canonical_build=build.canonicalize().map_err(|e|e.to_string())?;
+        if !canonical_build.starts_with(&canonical_target){return Err("Native CMake migration: generated directory escapes target".into())}
         let mut stale=!build.join("CMakeCache.txt").is_file();
         for folder in [&build,&nested]{
             let cache=folder.join("CMakeCache.txt");
@@ -403,11 +434,15 @@ fn native_cmake_path_migration_contract(){
     let build=root.join("release/build/llama-cpp-sys-2-fixture/out/build");
     std::fs::create_dir_all(&build).unwrap();
     std::fs::write(build.join("CMakeCache.txt"),"CMAKE_CACHEFILE_DIR:INTERNAL=C:/old/build\n").unwrap();
+    let nested_layout=root.join("release/build/llama-cpp-sys-2/579c899958a99915/out/build");
+    std::fs::create_dir_all(&nested_layout).unwrap();
+    std::fs::write(nested_layout.join("CMakeCache.txt"),"CMAKE_CACHEFILE_DIR:INTERNAL=C:/old/build\n").unwrap();
     std::fs::write(root.join("keep.txt"),"cache").unwrap();
     let moved=migrate_native_cmake(&root).unwrap();
-    assert_eq!(moved.len(),1);
-    assert!(moved[0].join("CMakeCache.txt").is_file());
+    assert_eq!(moved.len(),2);
+    assert!(moved.iter().all(|path|path.join("CMakeCache.txt").is_file()));
     assert!(!build.exists());
+    assert!(!nested_layout.exists());
     assert!(root.join("keep.txt").is_file());
     assert!(migrate_native_cmake(&root).unwrap().is_empty());
     std::fs::remove_dir_all(root).unwrap();
@@ -2066,7 +2101,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     resolve_env_exe(&portable_env,&format!("{executable}.exe")).ok_or_else(||format!("Не найден {executable} в PATH сборки"))?
                 }else{PathBuf::from(executable)};
                 #[cfg(windows)]
-                let native_drive=if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") && external_path(&cwd).as_os_str().to_string_lossy().len()>65 {
+                let native_drive=if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") && step.env.get("CARGO_TARGET_DIR").is_some_and(|target|native_short_path_required(&cwd,target)) {
                     let mapping=NativeDrive::new(&cwd)?;
                     report("info",format!("Native short path: {} -> {}",cwd.display(),mapping.root.display()),i+1);
                     Some(mapping)
@@ -2102,7 +2137,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let npm_ci=step.executable=="npm" && step.args.first().map(String::as_str)==Some("ci");
                 if npm_ci{
                     cmd.args(["--loglevel=verbose","--progress=false"]);
-                    report("info","npm ci: подробный журнал; лимит без вывода 300 с, общий лимит 1200 с; npm-кэш сохраняется".into(),i+1);
+                    report("info","npm ci: подробный журнал; предупреждение без вывода 300 с, общий лимит 1800 с; npm-кэш сохраняется".into(),i+1);
                 }
                 #[cfg(windows)]
                 {
@@ -2152,6 +2187,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let a=report.clone();let out_activity=activity.clone();
                 let out_thread=std::thread::spawn(move||log_lines(stdout,a,number,out_activity));
                 let mut next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
+                let mut npm_quiet_warned=false;
                 #[cfg(windows)]
                 let mut next_memory=std::time::Instant::now();
                 #[cfg(windows)]
@@ -2195,7 +2231,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                             let elapsed=process_started.elapsed();
                             let quiet=activity.as_ref().and_then(|a|a.lock().ok().map(|last|last.elapsed()));
                             if npm_ci {
-                                if let Some(reason)=npm_watchdog::timeout_reason(elapsed,quiet){
+                                let warn=npm_watchdog::quiet_warning(quiet);
+                                if warn && !npm_quiet_warned {
+                                    report("info","npm ci: более 5 минут без вывода. Это не доказывает зависание; установка продолжится до общего лимита или Stop.".into(),i+1);
+                                }
+                                npm_quiet_warned=warn;
+                                if let Some(reason)=npm_watchdog::timeout_reason(elapsed){
                                     let detail=format!("npm ci: {reason}; {} с с запуска, {} с без вывода. Проверьте последние сообщения npm (реестр, install-скрипты, доступ к файлам). Кэш не очищается.",elapsed.as_secs(),quiet.map(|q|q.as_secs().to_string()).unwrap_or_else(||"неизвестно".into()));
                                     report("error",detail.clone(),i+1);
                                     #[cfg(windows)]
@@ -2222,10 +2263,9 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                         report("info","Native build failed; Cargo build-script diagnostics follow (cache preserved).".into(),i+1);
                         if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
                             if let Ok(dir)=safe_relative(&cwd,target){
-                                if let Ok(entries)=std::fs::read_dir(dir.join("release").join("build")){
-                                    for entry in entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("llama-cpp-sys-2")){
-                                        let mut dirs=vec![entry.path()];
-                                        if let Ok(sub)=std::fs::read_dir(entry.path()){dirs.extend(sub.flatten().map(|e|e.path()));}
+                                if let Ok(entries)=native_build_entries(&dir){
+                                    for entry in entries{
+                                        let dirs=[entry];
                                         for dir in dirs{
                                             for name in ["output","stderr"]{
                                                 let file=dir.join(name);
@@ -2245,12 +2285,13 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     #[cfg(windows)]
                     if native_retry==0 && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
                         if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
-                            let dir=safe_relative(&cwd,target)?.join("release").join("build");
+                            let dir=safe_relative(&cwd,target)?;
+                            let dir=native_drive.as_ref().map(|mapping|mapping.root.join(target)).unwrap_or_else(||external_path(&dir));
                             let ninja=resolve_env_exe(&portable_env,"ninja.exe").ok_or("Ninja unavailable")?;
                             let mut repaired=false;
-                            if let Ok(entries)=std::fs::read_dir(dir){
-                                for entry in entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with("llama-cpp-sys-2-")){
-                                    let nested=entry.path().join("out/build/ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build");
+                            if let Ok(entries)=native_build_entries(&dir){
+                                for entry in entries{
+                                    let nested=entry.join("out/build/ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/vulkan-shaders-gen-build");
                                     let cache=nested.join("CMakeCache.txt");
                                     if !cache.is_file(){continue}
                                     let mut probe=Command::new(&ninja);
