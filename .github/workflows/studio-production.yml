@@ -21,6 +21,14 @@ on:
         description: 'Publish the prerelease preview channel after acceptance (never stable)'
         type: boolean
         default: false
+      accepted_fast_run:
+        description: 'Exact accepted Fast run ID for Builder-only delivery'
+        type: string
+        default: ''
+      approved_version:
+        description: 'Explicit owner-approved Preview version (x.y.z)'
+        type: string
+        default: ''
 concurrency:
   group: studio-production-${{ github.event.label.name == 'verify-preview-update' && 'verify' || 'build' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
@@ -452,19 +460,25 @@ jobs:
               return
             }
 
-            // Builder-only updater fix: exact successful Fast producer, no Studio build.
-            if (!manual && context.payload.pull_request?.number === 48) {
-              const baseline = 'fc82def896d1359cf4654a83320d60c8522dccb7'
-              const runId = 51964974579
-              const diff = await exec.getExecOutput('git', ['diff','--quiet',baseline,head,'--',...paths], {ignoreReturnCode:true})
-              if (diff.exitCode !== 0) throw Error('Product inputs changed after Fast acceptance')
+            // Explicit manual Builder-only delivery: bind the accepted run, version and product inputs.
+            if (manual && context.payload.inputs?.accepted_fast_run) {
+              const runId = Number(context.payload.inputs.accepted_fast_run)
+              const version = context.payload.inputs.approved_version
+              if (!Number.isSafeInteger(runId) || runId <= 0 || !/^\d+\.\d+\.\d+$/.test(version || '')) throw Error('Explicit run and version required')
+              if (context.actor !== context.repo.owner) throw Error('Repository owner approval required')
               const {data:run} = await github.rest.actions.getWorkflowRun({...context.repo,run_id:runId})
-              if (run.head_sha !== baseline || run.conclusion !== 'success' || run.path.split('@')[0] !== '.github/workflows/portable-next.yml' || run.head_repository?.full_name !== process.env.GITHUB_REPOSITORY || !(run.pull_requests || []).some(p=>p.number===48)) throw Error('Fast provenance mismatch')
+              if (run.conclusion !== 'success' || run.path.split('@')[0] !== '.github/workflows/portable-next.yml' || run.head_repository?.full_name !== process.env.GITHUB_REPOSITORY) throw Error('Fast provenance mismatch')
+              await exec.exec('git',['fetch','--no-tags','origin',run.head_sha])
+              const diff = await exec.getExecOutput('git',['diff','--quiet',run.head_sha,head,'--',...paths],{ignoreReturnCode:true})
+              if (diff.exitCode !== 0) throw Error('Product inputs changed after Fast acceptance')
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun,{...context.repo,run_id:runId,filter:'latest',per_page:100})
+              const required = ['Verify Builder before packaging','Capture real GUI build, launch, event log and filled native window','Real one-click discovery from current Stable preference']
+              if (!jobs.some(j=>j.conclusion==='success' && required.every(n=>j.steps?.some(s=>s.name===n && s.conclusion==='success')))) throw Error('Full Fast acceptance missing')
               const tree=(await exec.getExecOutput('git',['rev-parse','HEAD:portable-next'])).stdout.trim()
               const name='builder-release-exe-'+tree
               const {data:assets}=await github.rest.actions.listWorkflowRunArtifacts({...context.repo,run_id:runId,name})
-              if (!assets.artifacts.some(a=>a.id===17917524823 && a.name===name && !a.expired)) throw Error('Exact Fast artifact missing')
-              core.setOutput('sha',baseline)
+              if (assets.artifacts.filter(a=>a.name===name && !a.expired && a.size_in_bytes>0).length!==1) throw Error('Exact Fast artifact missing or ambiguous')
+              core.setOutput('sha',run.head_sha)
               core.setOutput('run',String(runId))
               core.setOutput('name',name)
               core.setOutput('builder_only','true')
@@ -557,11 +571,12 @@ jobs:
         env:
           SOURCE_SHA: ${{ steps.accepted.outputs.sha }}
           BUILDER_TREE: ${{ steps.accepted.outputs.tree }}
+          APPROVED_VERSION: ${{ inputs.approved_version }}
         run: |
           $hash=(Get-FileHash builder-output/drmbuildmanager.exe -Algorithm SHA256).Hash
           if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Fast checksum mismatch' }
           $version=(Get-Content portable-next/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ($version -ne '0.1.23') { throw 'Unexpected candidate version' }
+          if ($version -ne $env:APPROVED_VERSION) { throw 'Unexpected candidate version' }
           ./tests/packaging/stage-portable.ps1 -BuilderOutput builder-output -ProfilesRoot profiles -Destination portable-dist -SourceSha $env:SOURCE_SHA -BuilderTree $env:BUILDER_TREE
           ./tests/packaging/verify-release-manifest.ps1 -Destination portable-dist
           ./tests/packaging/stage-update.ps1 -Destination portable-dist -BuilderOutput builder-output -ProfilesRoot profiles -Output update-channel -SourceSha $env:SOURCE_SHA -Version $version
@@ -584,13 +599,18 @@ jobs:
           CURRENT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           LABEL: ${{ github.event.label.name }}
           PR: ${{ github.event.pull_request.number }}
+          APPROVED_VERSION: ${{ inputs.approved_version }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
         run: |
           ./tests/packaging/verify-update-manifest.ps1 -Destination update-channel
           ./tests/packaging/verify-update-manifest.ps1 -Destination baseline-channel
           $manifest=Get-Content update-channel/update.json -Raw | ConvertFrom-Json
           $baseline=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
           if ($manifest.sourceSha -ne $env:HEAD_SHA -or [version]$manifest.version -le [version]$baseline.version) { throw 'Unexpected release candidate or baseline' }
-          if ($env:LABEL -eq 'publish-preview-update' -and !(($env:PR -eq '46' -and $manifest.version -eq '0.1.21') -or ($env:PR -eq '48' -and $manifest.version -eq '0.1.23'))) { throw 'Approval does not match PR/version' }
+          if ($manifest.version -ne (Get-Content portable-next/tauri.conf.json -Raw | ConvertFrom-Json).version) { throw 'Manifest version differs from candidate' }
+          if ($env:ACTOR -ne $env:OWNER) { throw 'Repository owner approval required' }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $manifest.version -ne $env:APPROVED_VERSION) { throw 'Explicit approved version required' }
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Manual release-only requires main' }
             $main=gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
@@ -615,7 +635,56 @@ jobs:
             gh release create preview --draft --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $env:HEAD_SHA --title "drmBuildManager Preview v$version" --notes $notes
             if ($LASTEXITCODE) { throw 'Could not create preview draft' }
           } else { throw "Could not inspect preview release: $view" }
-          if ($version -notin @('0.1.21','0.1.23')) { throw 'Unapproved Preview version' }
+          if ($version -notmatch '^\d+\.\d+\.\d+
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
+          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
+          if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
+          gh release edit preview --repo $env:GITHUB_REPOSITORY --draft=false --prerelease --latest=false --title "drmBuildManager Preview v$version" --notes $notes
+          if ($LASTEXITCODE) { throw 'Could not publish preview' }
+          gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
+          if ($LASTEXITCODE) { throw 'Could not download published assets' }
+          ./tests/packaging/verify-update-manifest.ps1 -Destination published-channel
+          foreach ($file in Get-ChildItem update-channel -File | Where-Object Name -in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) {
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
+          }
+      - name: Verify published release without uploading again
+        if: github.event.label.name == 'verify-preview-update' || (github.event_name == 'workflow_dispatch' && !inputs.publish_update)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
+          if ($LASTEXITCODE) { throw 'Could not download published assets' }
+          ./tests/packaging/verify-update-manifest.ps1 -Destination published-channel
+          foreach ($file in Get-ChildItem update-channel -File | Where-Object Name -in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) {
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
+          }
+      - name: Real published payload replacement and restart using production helper
+        shell: pwsh
+        run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-helper-evidence.json helper
+      - name: Actual Stable to Preview network update in WebView2
+        if: success()
+        shell: pwsh
+        run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-update-evidence.json
+      - name: Record zero rebuild delivery evidence
+        if: success()
+        shell: pwsh
+        env:
+          PRODUCER_RUN: ${{ steps.accepted.outputs.run }}
+          PRODUCER_SHA: ${{ steps.accepted.outputs.sha }}
+        run: |
+          @{producerRun=$env:PRODUCER_RUN; producerSha=$env:PRODUCER_SHA; deliverySha=$env:GITHUB_SHA; builderCompilations=0; studioCompilations=0; exeSha256=(Get-FileHash published-channel/drmbuildmanager.exe).Hash} | ConvertTo-Json | Set-Content zero-rebuild-evidence.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: preview-network-update-evidence
+          path: |
+            preview-update-evidence.json
+            preview-helper-evidence.json
+            zero-rebuild-evidence.json
+          if-no-files-found: warn
+) { throw 'Invalid Preview version' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
           if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
           gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
