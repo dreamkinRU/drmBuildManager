@@ -1,6 +1,38 @@
 # drmBuildManager — Product First
 
-## Актуальное состояние — 26.12.2026
+## Актуальное состояние — 27.12.2026
+
+**Stable и Preview v0.1.25 опубликованы; релизный этап CLOSED, физическая приёмка владельцем на Windows 10 — PASS 5/5.**
+
+- [PR #55](https://github.com/dreamkinRU/drmBuildManager/pull/55) MERGED: исправлены три источника версии Builder. Исходный HEAD принятого EXE `6da26868bb3b3d4d59d3e0d4540058090accab53`; продуктовый main `e23daf200bd0be07669b7f23689d58daf5e27e3f`. [Коммит разрешённой публикации](https://github.com/dreamkinRU/drmBuildManager/commit/8b0b4e0c924e888bd47e3a861bc1bc95faee2ea5) в `release/stable-promotion`.
+- [Stable/latest](https://github.com/dreamkinRU/drmBuildManager/releases/tag/latest) и [Preview](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview) — v0.1.25. SHA-256 всех четырёх опубликованных файлов совпали между каналами; EXE `fb52c35306175814333ac0081245fcc31a6d2a9c0be85d6a5499b3cf0d5b66bd`. Бинарник PR закреплён по хешу; отличающийся EXE повторной сборки main не подставлялся.
+- [Fast PR 52106702361](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52106702361) PASS; [Fast main 52108157365](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52108157365) PASS; [Preview E2E 52109170277](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52109170277) PASS; [Stable Preflight 52109543751](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52109543751) PASS; [Stable Promotion 52110741203](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52110741203) PASS.
+- Реальное кнопочное обновление Stable v0.1.24 → v0.1.25 на Windows runner: новый GUI, перезапуск, подтверждение работоспособности (health ack), сохранение настроек, проектов, журналов и неизменённых профилей, отсутствие повторного обновления — PASS. [Артефакт доказательств](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52110741203/artifacts/17976482297), [резервная копия Stable v0.1.24](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52110741203/artifacts/17977035414). Zero Rebuild при продвижении; локальная проверка rollback прошла. В успешной транзакции v0.1.25 аварийное восстановление не потребовалось.
+- [Физическая приёмка владельца PR #55](https://github.com/dreamkinRU/drmBuildManager/pull/55#issuecomment-8120922895): Windows 10, 5/5 PASS — штатное обновление, версия v0.1.25 после перезапуска, сохранение настроек/проектов/кэшей, сборка и запуск Studio, отсутствие наблюдаемых зависаний и заметной утечки памяти. Это свидетельство владельца, не новый инструментальный замер агента; отдельный тест Vulkan/GGUF на этом релизе не заявлен.
+- Исторический сбой [Stable Promotion 52106042726](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52106042726): манифест v0.1.25 указывал на EXE со встроенной v0.1.24. Автоматический rollback Stable и [восстановление Preview 52106559363](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52106559363) завершились успешно. PR #55 создал настоящий v0.1.25. Старый EXE `67d3b848...` не является текущим релизным кандидатом; старые запросы публикации не повторять.
+
+### Текущая очередь Product First
+
+| Направление | Статус и следующий проверяемый результат |
+|---|---|
+| Релиз Builder v0.1.25 | **CLOSED / ACCEPTED.** Сохранить выпущенный Stable. Повторные релизные и физические тесты не требуются без изменения соответствующего кода. |
+| Modular Build Graph A/B | **A CLOSED; B PARTIAL / OPEN** — [#45](https://github.com/dreamkinRU/drmBuildManager/issues/45). [PR #46](https://github.com/dreamkinRU/drmBuildManager/pull/46) MERGED: локальные Frontend/Desktop, замороженные Runtime/Shader, Legacy и импорт 745 сохранены; [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51957984529) и [Native](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51957984572) PASS, [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51957984497) SKIPPED. Полная независимая исходная компиляция Runtime/Shader не доказана. Studio #354/#355 приостановлены; это не блокер релиза Builder. |
+| Instant Build | **NEXT** — [#51](https://github.com/dreamkinRU/drmBuildManager/issues/51) OPEN, [#49](https://github.com/dreamkinRU/drmBuildManager/issues/49) CLOSED, [PR #52](https://github.com/dreamkinRU/drmBuildManager/pull/52) MERGED. Цель: ~1000 мс полного warm-профиля при сохранении проверок SHA-256, инвалидации, холодной подготовки и Production. |
+| Environment Doctor | WAIT — предварительная диагностика и адресное восстановление инструментов без уничтожения исправных кэшей. |
+| Build Intelligence | WAIT — план до сборки, причины cache hit/miss, история и прогноз по фактическим измерениям. |
+| Release Control Center | WAIT — интеграция существующих доказательств CI, артефактов и каналов в Unified Workspace с разрешением владельца на Stable. |
+
+### Следующая продуктовая задача — Instant Build (#51)
+
+Измеренный ориентир: [физическое сравнение владельца от 27.12.2026](https://github.com/dreamkinRU/drmBuildManager/issues/51#issuecomment-8119605812) — 1887 → 1261 мс полного warm-профиля, Toolchain verify 1071 → 456 мс, 12/12 проверенных cache-hit, запуск Studio PASS. 1261 мс измерено на оптимизированном EXE со встроенной **v0.1.24** (`67d3b848...`), до исправления версии PR #55. Не переносить это число на выпущенный EXE v0.1.25 как новое физическое измерение.
+
+- При продолжении #51 получить сопоставимые последовательные измерения на текущем точном EXE, закреплённом Studio SHA и одинаковых настройках профиля; отделить engine profile от времени GUI click-to-launch. Не запускать повторные релизные тесты.
+- Сокращать только доказанные задержки обязательных проверок Toolchain; полные SHA-256, tamper invalidation, кэши, fallback, cold provisioning, Production и Windows 10 сохранять. Цель 1000 мс ещё не достигнута.
+- Работать в отдельном Draft PR по разрешению владельца. Независимых исполнителей не запускать, Stable не менять, CAS force=false, Studio не изменять.
+
+---
+
+## Исторический снимок — 26.12.2026 (v0.1.20)
 
 **Stable и Preview v0.1.20 опубликованы, физическая приёмка обновления и работы Builder владельцем завершена.** [PR #44](https://github.com/dreamkinRU/drmBuildManager/pull/44) объединён squash: принятый исходный HEAD `53adcb0ef68663215a8c1078112f907de1a462ef`, кодовая база main `931c58680efd86b3f296a4649ec60f84681fe7b1`. Git tree `49f6b158419de290a0ab77e38feadf6476ddf77d` совпал с принятым HEAD. Последующие документальные коммиты не меняют код или опубликованный EXE.
 
@@ -12,14 +44,14 @@
 
 Исторические снимки ниже не являются текущими статусами.
 
-## Проверка релизного кандидата Builder v0.1.21 — 26.12.2026
+## Исторический снимок проверки релизного кандидата Builder v0.1.21 — 26.12.2026
 
 - [Draft PR #46](https://github.com/dreamkinRU/drmBuildManager/pull/46) реализует локальную сборку Frontend/Desktop с замороженными Runtime/Shader. Полный source-built граф Runtime/Shader остаётся PARTIAL в [#45](https://github.com/dreamkinRU/drmBuildManager/issues/45), не является обязательным условием самостоятельного релиза Builder.
 - После успешных Fast и Native отдельный этап **стадирует, но не публикует** Portable ZIP и direct-update payload, привязанные к PR HEAD. Проверяет Fast SHA-256, файлы и лимиты манифеста, версию выше опубликованного Stable. Использует ранее принятое Native-доказательство при неизменных продуктовых входах; сборка Studio не запускается.
 - Контрольное ускорение CI-only изменений: [Fast #51956174018](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51956174018) PASS за 44 секунды; [Native #51956174158](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51956174158) PASS за 28 секунд с повторным использованием [Native #51953816934](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51953816934). Реальные продуктовые изменения по-прежнему требуют полного Native.
 - Первый запуск нового этапа упаковки должен быть отдельно подтверждён CI. Для публикации необходимы последующая приёмка и разрешение владельца; main/Stable v0.1.20 не изменены, Studio #354/#355 приостановлены.
 
-## Утверждённая программа развития — 26.12.2026
+## Историческая программа развития — 26.12.2026 (замещена актуальной очередью выше)
 
 Порядок направлений согласован владельцем 25.12.2026. Завершённые работы не повторять.
 
@@ -31,7 +63,7 @@
 
 Windows 10, Portable-only, Cache First, CAS force=false, отдельные рабочие PR, без запуска независимых исполнителей. Целевой показатель 1000 мс — ориентир, не подтверждённый результат. Не расширять обязательный scope за пределы двух проектов.
 
-## Следующая продуктовая задача — Modular Build Graph B ([#45](https://github.com/dreamkinRU/drmBuildManager/issues/45))
+## Исторический план задачи — Modular Build Graph B ([#45](https://github.com/dreamkinRU/drmBuildManager/issues/45))
 
 **Цель:** настоящий локальный профиль Studio с независимо отслеживаемыми frontend/runtime/shader/desktop и избирательной сборкой, а не повторная проверка готового импорта.
 
