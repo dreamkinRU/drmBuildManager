@@ -57,6 +57,29 @@ async function updateApp(){
  finally{appUpdating=false;render();}
 }
 $('appUpdate').onclick=updateApp;
+
+async function refreshEnvironmentDoctor(){
+ const button=$('doctorRefresh'),summary=$('doctorSummary'),root=$('doctorChecks');
+ if(button.disabled)return;
+ button.disabled=true;summary.textContent='Проверяем установленные инструменты…';
+ try{
+  const checks=await invoke('doctor');
+  if(!Array.isArray(checks)||!checks.length)throw Error('Диагностика не вернула список инструментов');
+  root.replaceChildren();
+  for(const check of checks){
+   const item=document.createElement('div'),heading=document.createElement('strong'),description=document.createElement('small');
+   const ok=check.status==='OK';
+   heading.textContent=(ok?'✓ ':'! ')+check.tool+' · '+(ok?'OK':'требует проверки');
+   description.textContent=[check.version,check.detail,check.path].filter(Boolean).join(' · ')||'Инструмент найден';
+   item.append(heading,description);root.append(item);
+  }
+  const attention=checks.filter(check=>check.status!=='OK');
+  summary.textContent=attention.length?checks.length+' инструментов проверено; '+attention.length+' требуют внимания. Это диагностика без установки и изменения кэшей.':checks.length+' инструментов проверено: все OK. Это проверка среды, не гарантия успешной сборки.';
+ }catch(error){summary.textContent='Ошибка диагностики: '+String(error);}
+ finally{button.disabled=false;}
+}
+$('doctorRefresh').onclick=refreshEnvironmentDoctor;
+
 function renderVersions(){
  const root=$('versionCards');root.replaceChildren();
  if(!active)return;
