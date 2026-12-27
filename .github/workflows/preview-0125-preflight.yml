@@ -14,11 +14,30 @@ concurrency:
   cancel-in-progress: false
 jobs:
   preview-preflight:
-    name: Verify accepted Preview payload (read-only)
+    name: Verify exact new Preview payload (read-only)
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - name: Wait for exact main Fast CI (no rebuild)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $deadline=(Get-Date).AddMinutes(18)
+          do {
+            $r=gh api repos/dreamkinRU/drmBuildManager/actions/runs/52108157365 | ConvertFrom-Json
+            if ($r.head_sha -ne 'e23daf200bd0be07669b7f23689d58daf5e27e3f' -or $r.event -ne 'push' -or $r.head_branch -ne 'main' -or $r.path -ne '.github/workflows/portable-next.yml') { throw 'Unexpected main CI run identity' }
+            if ($r.status -eq 'completed') {
+              if ($r.conclusion -ne 'success') { throw "Main Fast CI ended: $($r.conclusion)" }
+              Write-Host 'Main Fast PASS'
+              break
+            }
+            if ((Get-Date) -ge $deadline) { throw 'Main Fast CI has not completed; no publication' }
+            Start-Sleep -Seconds 20
+          } while ($true)
       - name: Parse PowerShell script
         shell: pwsh
         run: |
@@ -92,16 +111,19 @@ jobs:
           if-no-files-found: error
 
   publish-preview:
-    name: Publish accepted Preview v0.1.25 (zero rebuild)
+    name: Publish and test Preview v0.1.25 (zero rebuild)
     needs: backup-preview
     if: github.event_name == 'push' && github.actor == 'dreamkinRU' && github.ref == 'refs/heads/release/preview-0125-exact-candidate'
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: write
       actions: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
       - uses: actions/download-artifact@v4
         with:
           name: preview-v0124-durable-backup-${{ github.run_id }}
@@ -121,7 +143,7 @@ jobs:
           }
           $meta=Get-Content durable-backup/release-metadata.json -Raw | ConvertFrom-Json
           if ($meta.id -ne 491240609 -or $meta.name -ne 'drmBuildManager Preview v0.1.24') { throw 'Durable backup release metadata mismatch' }
-      - name: Publish and verify the exact Windows-accepted EXE
+      - name: Publish exact CI candidate and verify real Preview button upgrade
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -143,5 +165,11 @@ jobs:
           if ($stable.name -ne 'drmBuildManager Stable v0.1.24' -or $stable.id -ne 489324751) { throw 'Stable changed unexpectedly' }
           if ($preview.name -ne 'drmBuildManager Preview v0.1.25' -or $preview.id -ne 491240609) { throw 'Preview not published as intended' }
           $exe=@($preview.assets | Where-Object { $_.name -eq 'drmbuildmanager.exe' })
-          if ($exe.Count -ne 1 -or $exe[0].digest -ne 'sha256:67d3b848d8ee1044bb2c9640b4abbde06e9a8b8012c175322912024034792519') { throw 'Published EXE SHA256 mismatch' }
+          if ($exe.Count -ne 1 -or $exe[0].digest -ne 'sha256:fb52c35306175814333ac0081245fcc31a6d2a9c0be85d6a5499b3cf0d5b66bd') { throw 'Published EXE SHA256 mismatch' }
           Write-Host 'Preview v0.1.25 PASS; Stable v0.1.24 unchanged'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: preview-0125-update-evidence-${{ github.run_id }}
+          path: preview-update-evidence.json
+          if-no-files-found: warn

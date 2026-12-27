@@ -11,14 +11,14 @@ if ($PSVersionTable.PSVersion -lt [version]'7.3') { throw 'PowerShell 7.3+ requi
 # Pinned one-off Preview operation. Default invocation is PRE-FLIGHT ONLY.
 $repo = 'dreamkinRU/drmBuildManager'
 $version = '0.1.25'
-$source = 'a8bb8ff768f1430554f94899d99a97aacd87915a'
-$main = '93f9c9c30c6a6d0d1ed4e54ed08d4e23160e49a4'
-$gitTree = 'b10cb3d076a2fe261dd7a70a07d8a4c2cfff899e'
-$builderTree = '2cf87700d9384a22f098f81050fec5b08f3b6ed8'
-$exeSha = '67d3b848d8ee1044bb2c9640b4abbde06e9a8b8012c175322912024034792519'
-$prRun = 52006621228
-$mainRun = 52009028449
-$exeArtifact = 'builder-release-exe-2cf87700d9384a22f098f81050fec5b08f3b6ed8'
+$source = '6da26868bb3b3d4d59d3e0d4540058090accab53'
+$main = 'e23daf200bd0be07669b7f23689d58daf5e27e3f'
+$gitTree = '7ba4a55b89be8c84db3eca2a2d5860af9b929736'
+$builderTree = '0543a38f808e5d9ba66bcf8fdde17aff39b17a41'
+$exeSha = 'fb52c35306175814333ac0081245fcc31a6d2a9c0be85d6a5499b3cf0d5b66bd'
+$prRun = 52106702361
+$mainRun = 52108157365
+$exeArtifact = 'builder-release-exe-0543a38f808e5d9ba66bcf8fdde17aff39b17a41'
 $names = @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')
 $profileHashes = @{
   'profile-drmbuildmanager.json' = 'f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda'
@@ -118,6 +118,9 @@ if (!$Publish) { exit 0 }
 
 # Check release identity again immediately before the first write.
 Require ((Api 'branches/main').commit.sha -eq $main) 'Main moved before upload'
+if ($trustedActions) {
+  Require ((Api 'git/ref/heads/release/preview-0125-exact-candidate').object.sha -eq $env:GITHUB_SHA) 'Release branch moved before upload'
+}
 Require ((Api 'releases/tags/latest').updated_at -eq $stable.updated_at) 'Stable moved before upload'
 Require ((Api 'releases/tags/preview').updated_at -eq $preview.updated_at) 'Preview moved before upload'
 Require ((Api 'releases/tags/preview').id -eq $preview.id) 'Preview identity moved before upload'
@@ -127,21 +130,35 @@ $mutated = $false
 try {
   $mutated = $true
   gh release upload preview --repo $repo @candidateAssets --clobber
-  gh release edit preview --repo $repo --prerelease --title "drmBuildManager Preview v$version" --notes "Windows 10 accepted candidate $source. Merged main $main. EXE SHA256 $exeSha. Fast CI $prRun, $mainRun. Zero rebuild."
+  gh release edit preview --repo $repo --prerelease --title "drmBuildManager Preview v$version" --notes "Кандидат $source; main $main; EXE SHA256 $exeSha; Fast CI $prRun, $mainRun. Публикация без повторной сборки; проверка обновления Windows 0.1.24 → 0.1.25."
   $published = Join-Path $WorkDirectory 'published'
   New-Item -ItemType Directory -Force $published | Out-Null
   gh release download preview --repo $repo --dir $published
   foreach ($name in $names) { Require ((Hash (Join-Path $candidate $name)) -eq (Hash (Join-Path $published $name))) "Published asset differs: $name" }
   & $verify -Destination $published
   Require ((Api 'releases/tags/latest').updated_at -eq $stable.updated_at) 'Stable mutated while publishing Preview'
-  Write-Output "PREVIEW v$version PUBLISHED AND VERIFIED; Stable unchanged."
+  # The public channel now serves the pinned freshly built EXE. Exercise the real old GUI button.
+  $updateEvidence = Join-Path (Get-Location).Path 'preview-update-evidence.json'
+  $e2e = Join-Path $PSScriptRoot '../../tests/native/preview-update-e2e.mjs'
+  node $e2e $baseline $published $updateEvidence
+  if ($LASTEXITCODE -ne 0) { throw 'Real Preview upgrade failed' }
+  $receipt = Get-Content -LiteralPath $updateEvidence -Raw | ConvertFrom-Json
+  Require ($receipt.pass -eq $true -and $receipt.realButton -eq $true -and $receipt.from -eq '0.1.24' -and $receipt.to -eq $version -and $receipt.sourceSha -eq $source -and $receipt.allSha256 -eq $true -and $receipt.restartHealthAck -eq $true -and $receipt.settingsPreserved -eq $true -and $receipt.projectsPreserved -eq $true -and $receipt.logsPreserved -eq $true -and $receipt.unchangedMtime -eq $true -and $receipt.noFurtherUpdate -eq $true -and $receipt.stableFallback -eq $true) 'Incomplete real update receipt'
+  Require ((Api 'releases/tags/latest').updated_at -eq $stable.updated_at) 'Stable mutated during update acceptance'
+  Write-Output "PREVIEW v$version PUBLISHED AND REAL BUTTON UPDATE VERIFIED; Stable unchanged."
 } catch {
   $errorToThrow = $_
   if ($mutated) {
     try {
       gh release upload preview --repo $repo @backupAssets --clobber
       gh release edit preview --repo $repo --prerelease --title $preview.name --notes $preview.body
-      Write-Warning "Preview rolled back from durable backup $backup"
+      $restored = Join-Path $WorkDirectory 'restored'
+      New-Item -ItemType Directory -Force $restored | Out-Null
+      gh release download preview --repo $repo --dir $restored
+      foreach ($name in $names) { Require ((Hash (Join-Path $backup $name)) -eq (Hash (Join-Path $restored $name))) "Rollback asset differs: $name" }
+      & $verify -Destination $restored
+      Require ((Api 'releases/tags/preview').name -eq $preview.name) 'Rollback metadata mismatch'
+      Write-Warning "Preview rolled back and SHA256-verified from durable backup $backup"
     } catch { Write-Warning "ROLLBACK FAILED. Restore manually from $backup : $_" }
   }
   throw $errorToThrow
