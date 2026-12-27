@@ -85,6 +85,7 @@ $expectedPaths = @{
   'profiles/drmllmstudio/profile.json' = $profileHashes['profile-drmllmstudio.json']
 }
 Require (@($manifest.files).Count -eq 3) 'CI release manifest file count mismatch'
+Require (@($manifest.files | ForEach-Object { $_.path } | Select-Object -Unique).Count -eq 3) 'Duplicate native manifest paths'
 foreach ($file in $manifest.files) {
   Require ($expectedPaths.ContainsKey($file.path)) "Unexpected native manifest path: $($file.path)"
   Require ($file.sha256.ToLowerInvariant() -eq $expectedPaths[$file.path]) "CI release manifest SHA mismatch: $($file.path)"
