@@ -24,7 +24,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference=$true
           $repo='dreamkinRU/drmBuildManager'
           $expectedOld=@{
-            'drmbuildmanager.exe'='082d3524c1b3609be307bc67b0a27fcbe8f66910cc2915de7f8e33f990bdb2f3'
+            'drmbuildmanager.exe'='082d3524c1b3609be307bc67b0a27fcbe8f66910cc2915de7f8d33f990bdb2f3'
             'profile-drmbuildmanager.json'='f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda'
             'profile-drmllmstudio.json'='6223f31204a651bf1f92e835176e95ce6c83fd61c21a621a3669869161b2e60d'
             'update.json'='fb2841c0c97c74c4e1f9b29ab81445b0ee032e3d519b68c9e98ce46ae8eb1383'
