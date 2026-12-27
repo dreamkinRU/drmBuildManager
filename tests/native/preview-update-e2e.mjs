@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
+import {updateTestEnvironment} from "./update-e2e-env.mjs";
 const [baselineDir,acceptedDir,evidenceFile]=process.argv.slice(2,5).map(p=>path.resolve(p));
 const legacyRollback=process.argv[5]==='legacy-rollback';
 const bridgeMode=['bridge','bridge-rollback'].includes(process.argv[5]);
@@ -29,11 +30,7 @@ const verify=async(file,entry)=>{
 let child,clicker,consentEvidence;
 const consentFile=path.join(root,'one-click-consent.json');
 const exited=p=>p.exitCode!==null||p.signalCode!==null;
-// Match Explorer/Windows PowerShell 5.1 instead of inheriting pwsh 7 module paths through Node.
-const winPsModules=[path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','Modules'),path.join(process.env.ProgramFiles||'C:\\Program Files','WindowsPowerShell','Modules')].join(';');
-const appEnv={...process.env,PSModulePath:winPsModules,DBM_CONFIG_DIR:root,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--force-renderer-accessibility'};
-for(const key of Object.keys(appEnv))if(key.startsWith('DBM_UPDATE_'))delete appEnv[key];
-if(injectRollback)appEnv.DBM_UPDATE_MODE='rollback';
+const appEnv=updateTestEnvironment(process.env,root,{rollback:injectRollback});
 const uiaScript=fileURLToPath(new URL('./preview-uia.ps1',import.meta.url));
 async function waitFor(fn,ms,label){
   const deadline=Date.now()+ms; let last;
@@ -46,12 +43,12 @@ async function waitFor(fn,ms,label){
 function uia(action,pid){
   const args=["-NoProfile","-NonInteractive","-File",uiaScript,"-Action",action,"-AppPid",String(pid)];
   if(stableDiscovery&&action==="confirm")args.push("-ConsentReceipt",consentFile,"-ExpectedVersion",next.version);
-  const output=execFileSync("powershell.exe",args,{encoding:"utf8",timeout:15000,windowsHide:true});
+  const output=execFileSync("powershell.exe",args,{env:appEnv,encoding:"utf8",timeout:15000,windowsHide:true});
   return JSON.parse(output.trim());
 }
 function click(pid){
   // InvokePattern may wait for a modal confirmation; use a separate process.
-  clicker=spawn("powershell.exe",["-NoProfile","-NonInteractive","-File",uiaScript,"-Action","click","-AppPid",String(pid)],{stdio:"inherit",windowsHide:true});
+  clicker=spawn("powershell.exe",["-NoProfile","-NonInteractive","-File",uiaScript,"-Action","click","-AppPid",String(pid)],{env:appEnv,stdio:"inherit",windowsHide:true});
 }
 function livePids(){
   const output=execFileSync("pwsh",["-NoProfile","-NonInteractive","-Command","@((Get-Process drmbuildmanager -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:DBM_E2E_EXE }).Id) | ConvertTo-Json -Compress"],{env:{...process.env,DBM_E2E_EXE:exe},encoding:"utf8",timeout:10000,windowsHide:true}).trim();
