@@ -1,5 +1,16 @@
 # drmBuildManager — Product First
 
+## Актуальный кандидат — v0.1.28 (27.12.2026)
+
+- **Физическая сборка v0.1.27 — FAIL.** На ПК владельца npm ci с отсутствующим frontend receipt длительно не выдавал сообщений (не менее 421 с), затем продолжил сборку; дедлок не подтверждён. Toolchain verification 666 мс, graph initialization 58 мс. Worker упал на шаге 5/12: вложенный Vulkan shader CMake, каталог объекта 276 символов при лимите 250, MSVC C1083, Cargo exit 101.
+- [Draft PR #70](https://github.com/dreamkinRU/drmBuildManager/pull/70): расчёт полного вложенного пути вместо порога длины worktree, короткий диск; миграция несовместимого CMake build с сохранением backup для обоих layout Cargo. npm: подробный вывод, предупреждение после 300 с тишины, общий предел 1800 с. Не считать тишину ошибкой установки. Кэши, SHA-проверки, Studio и Stable не изменяются.
+- [Fast #52150408877](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52150408877) — PASS на исходном HEAD `99184e1ec1ff5c09c27750753a1584ba55cb29e4`, 77/77 нативных тестов, включая новые регрессии. Production [52150408857](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52150408857) SKIPPED. Реальная сборка Studio Windows 10 после исправления ещё не выполнена.
+- Кандидат v0.1.28: три источника версии (Cargo.toml, Cargo.lock, tauri.conf.json) синхронизированы; требуется Fast на новом HEAD. Stable/Preview остаются v0.1.27; публикация Preview только после явного согласия владельца. Main до интеграции неизменен.
+- P1 [#51](https://github.com/dreamkinRU/drmBuildManager/issues/51): Instant Build Meter v1.0 для текущего выпущенного v0.1.27 подготовлен, 22/22 синтетических тестов. Для v0.1.28 необходимо закрепить новый EXE SHA в измерителе после проверки артефакта/публикации. Тёплая пара и ≤1000 мс не подтверждены.
+- P2: #65–#68 интегрированы в main; [Draft PR #69](https://github.com/dreamkinRU/drmBuildManager/pull/69) Fast [52147681271](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52147681271) PASS, отдельный кандидат, не включён в #70. Не подменять физическую приёмку CI.
+
+---
+
 ## P0 / P1 / P2 — прогресс разработки (27.12.2026)
 
 - **P0 Fast CI:** [PR #62](https://github.com/dreamkinRU/drmBuildManager/pull/62) merged, Fast [52138040334](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52138040334) PASS. После merge P2 выявлена повторная холодная подготовка Rust на любом push в main; [Draft PR #66](https://github.com/dreamkinRU/drmBuildManager/pull/66) ограничивает эту проверку изменениями её входов, оставляя полную регрессию. Пока не merged.
