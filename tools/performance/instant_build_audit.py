@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read two existing Builder v0.1.25 warm-run logs. Does not launch or write anything."""
+"""Read two existing Builder warm-run logs. Does not launch or write anything."""
 import argparse
 import hashlib
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sys
 
-EXE_SHA = "fb52c35306175814333ac0081245fcc31a6d2a9c0be85d6a5499b3cf0d5b66bd"
+
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SHA1 = re.compile(r"[0-9a-f]{40}")
 NAME = re.compile(r"build-(\d+)-(\d+)\.log")
@@ -46,7 +46,7 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def read_run(log_path):
+def read_run(log_path, expected_version, expected_sha):
     log_path = log_path.resolve()
     name = NAME.fullmatch(log_path.name)
     require(name is not None, "Expected build-<unix-ns>-<PID>.log")
@@ -59,7 +59,7 @@ def read_run(log_path):
     version, pid_str, exe_sha = exactly_one(IDENTITY.findall(log), "Builder identity")
     pid = int(pid_str)
     require(pid == filename_pid and pid > 0, "PID mismatch between log content and filename")
-    require(version == "0.1.25" and exe_sha == EXE_SHA, "Not the published Stable v0.1.25 EXE")
+    require(version == expected_version and exe_sha == expected_sha, "Not the published expected EXE")
     require(manifest.get("schemaVersion") == 1 and manifest.get("runId") == log_path.stem.removeprefix("build-"),
             "Manifest schema/runId mismatch")
     require(ntpath.basename(manifest.get("log", "")) == log_path.name, "Manifest log filename mismatch")
@@ -139,11 +139,12 @@ def read_run(log_path):
     return timestamp, pid, identity, report
 
 
-def analyze(first, second, wall_ms=None):
+def analyze(first, second, wall_ms=None, *, expected_version, expected_sha):
+    require(re.fullmatch(r"\d+\.\d+\.\d+", expected_version) and SHA256.fullmatch(expected_sha), "Invalid expected release identity")
     first, second = first.resolve(), second.resolve()
     require(first.parent == second.parent and first != second, "Provide two different logs from the same directory")
-    t1, p1, identity1, r1 = read_run(first)
-    t2, p2, identity2, r2 = read_run(second)
+    t1, p1, identity1, r1 = read_run(first, expected_version, expected_sha)
+    t2, p2, identity2, r2 = read_run(second, expected_version, expected_sha)
     require(p1 == p2 and t1 < t2, "Runs must be chronological in the same Builder PID")
     require(identity1 == identity2, "Source, profile, tool versions or output receipts changed")
     for path in first.parent.glob("build-*.log"):
@@ -176,9 +177,11 @@ def main():
     parser.add_argument("second_log", type=Path)
     parser.add_argument("--wall-ms", type=int, nargs=2, metavar=("FIRST", "SECOND"),
                         help="optional owner stopwatch values, not measured by this script")
+    parser.add_argument("--expected-version", required=True)
+    parser.add_argument("--expected-sha", required=True, help="EXE SHA-256 from independently verified release manifest")
     args = parser.parse_args()
     try:
-        result = analyze(args.first_log, args.second_log, args.wall_ms)
+        result = analyze(args.first_log, args.second_log, args.wall_ms, expected_version=args.expected_version, expected_sha=args.expected_sha)
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
         print(json.dumps({"status": "REJECTED", "reason": str(exc)}, ensure_ascii=True), file=sys.stderr)
         return 2

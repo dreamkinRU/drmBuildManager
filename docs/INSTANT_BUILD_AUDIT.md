@@ -56,3 +56,6 @@ python -m unittest -v test_instant_build_audit.py
 ```
 
 16 синтетических тестов формата/отказов; не бенчмарк Builder и не продуктовая приёмка. Код Builder, CI, профили, Studio, Stable и main не изменяются. Цель 1000 мс пока NOT PROVEN; оптимизацию выполнять только после ранжирования фактических задержек.
+
+## Current audit invocation
+Historical measurements above are not v0.1.27 results. Supply the independently verified release EXE digest and version explicitly: `python tools/performance/instant_build_audit.py FIRST SECOND --expected-version 0.1.27 --expected-sha VERIFIED_EXE_SHA256`. Never derive the expected identity from the measured logs.
