@@ -21,7 +21,14 @@ function Snapshot($tag) {
 function Download($tag,$dir) { New-Item -ItemType Directory -Force $dir | Out-Null; gh release download $tag --repo $repo --dir $dir --pattern '*' ; ./tests/packaging/verify-update-manifest.ps1 -Destination $dir }
 function Hash($p) { (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Upload($dir) { foreach($name in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) { gh release upload latest --repo $repo (Join-Path $dir $name) --clobber } }
-function Compare($a,$b) { foreach($f in Get-ChildItem $a -File) { if ((Hash $f.FullName) -ne (Hash (Join-Path $b $f.Name))) { throw "Byte mismatch: $($f.Name)" } } }
+function Compare($a,$b) {
+ $left=@(Get-ChildItem -LiteralPath $a -File | Sort-Object Name)
+ $right=@(Get-ChildItem -LiteralPath $b -File | Sort-Object Name)
+ if (@(Compare-Object -ReferenceObject @($left.Name) -DifferenceObject @($right.Name) -CaseSensitive).Count -ne 0) { throw 'Release asset file set mismatch' }
+ foreach($file in $left) {
+  if ((Hash $file.FullName) -ne (Hash (Join-Path $b $file.Name))) { throw "Byte mismatch: $($file.Name)" }
+ }
+}
 # Future promotions require explicit, distinct evidence roles; historical requests are not reusable.
 if ($q.version -notmatch '^\d+\.\d+\.\d+$' -or $q.sourceSha -notmatch '^[a-f0-9]{40}$' -or $q.mainSha -notmatch '^[a-f0-9]{40}$' -or $q.exeSha256 -notmatch '^[a-f0-9]{64}$' -or $q.previewManifestSha256 -notmatch '^[a-f0-9]{64}$' -or $q.baselineManifestSha256 -notmatch '^[a-f0-9]{64}$' -or !$q.previewId -or !$q.stableId) { throw 'Invalid release request' }
 $ids=@($q.evidence.candidateFast,$q.evidence.mainFast,$q.evidence.delivery)
