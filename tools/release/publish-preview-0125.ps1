@@ -6,6 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
+if ($PSVersionTable.PSVersion -lt [version]'7.3') { throw 'PowerShell 7.3+ required for native command failure handling' }
 
 # Pinned one-off Preview operation. Default invocation is PRE-FLIGHT ONLY.
 $repo = 'dreamkinRU/drmBuildManager'
@@ -28,6 +29,9 @@ function Api([string]$path) { gh api "repos/$repo/$path" | ConvertFrom-Json }
 function Hash([string]$file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
 function VerifyReleaseFiles([string]$directory, $release) {
   Require (@($release.assets).Count -eq 4) 'Release asset count changed'
+  $actualNames = @($release.assets | ForEach-Object { $_.name } | Sort-Object)
+  $expectedNames = @($names | Sort-Object)
+  Require ((Compare-Object -ReferenceObject $expectedNames -DifferenceObject $actualNames).Count -eq 0) 'Unexpected release asset names'
   foreach ($asset in $release.assets) {
     $file = Join-Path $directory $asset.name
     Require (Test-Path -LiteralPath $file -PathType Leaf) "Asset missing: $($asset.name)"
@@ -86,6 +90,10 @@ $stage = Join-Path $PSScriptRoot '../../tests/packaging/stage-update.ps1'
 & $stage -Destination $evidence -Output $candidate -SourceSha $source -Version $version -BuilderOutput $builder -ProfilesRoot $profiles
 & $verify -Destination $candidate
 Require ((Hash (Join-Path $candidate 'drmbuildmanager.exe')) -eq $exeSha) 'Staged EXE changed'
+$candidateManifest = Get-Content -LiteralPath (Join-Path $candidate 'update.json') -Raw | ConvertFrom-Json
+Require ($candidateManifest.version -eq $version -and $candidateManifest.sourceSha -eq $source) 'Candidate update identity mismatch'
+Require (@($candidateManifest.files).Count -eq 3) 'Candidate asset count mismatch'
+Require (@($candidateManifest.files | Where-Object { $_.asset -eq 'drmbuildmanager.exe' -and $_.sha256 -eq $exeSha }).Count -eq 1) 'Candidate manifest EXE mismatch'
 Write-Output "PREFLIGHT PASS: $version, accepted EXE=$exeSha. No rebuild or GitHub mutation."
 Write-Output "Candidate: $candidate"
 if (!$Publish) { exit 0 }
