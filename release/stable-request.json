@@ -11,7 +11,16 @@
     52132939586,
     52133262413
   ],
-  "publish": true,
+  "publish": false,
   "previewManifestSha256": "042c494d711420ac0677af86944b96264ebefa6679406ba02e33a2f00b667e88",
-  "previewId": 491240609
+  "previewId": 491240609,
+  "evidence": {
+    "candidateFast": null,
+    "mainFast": null,
+    "delivery": null,
+    "deliverySha": null,
+    "changedFiles": [
+      "drmbuildmanager.exe"
+    ]
+  }
 }
