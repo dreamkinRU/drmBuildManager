@@ -11,7 +11,7 @@ permissions:
   actions: read
 concurrency:
   group: preview-0125-readonly-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   preview-preflight:
     name: Verify accepted Preview payload (read-only)
@@ -45,3 +45,103 @@ jobs:
           if ($stable.name -ne 'drmBuildManager Stable v0.1.24' -or
               $preview.name -ne 'drmBuildManager Preview v0.1.24') { throw 'Unexpected release mutation' }
           Write-Host 'Read-only release state PASS'
+
+  backup-preview:
+    name: Durable backup before Preview write
+    needs: preview-preflight
+    if: github.event_name == 'push' && github.actor == 'dreamkinRU' && github.ref == 'refs/heads/release/preview-0125-exact-candidate'
+    runs-on: windows-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify published Preview identity and back up exact bytes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $preview=gh api repos/dreamkinRU/drmBuildManager/releases/tags/preview | ConvertFrom-Json
+          $stable=gh api repos/dreamkinRU/drmBuildManager/releases/tags/latest | ConvertFrom-Json
+          if ($preview.id -ne 491240609 -or $preview.name -ne 'drmBuildManager Preview v0.1.24' -or
+              $stable.id -ne 489324751 -or $stable.name -ne 'drmBuildManager Stable v0.1.24') { throw 'Release identity drift' }
+          $dir='preview-backup'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          gh release download preview --repo dreamkinRU/drmBuildManager --dir $dir
+          $expected=@{
+            'drmbuildmanager.exe'='082d3524c1b3609be307bc67b0a27fcbe8f66910cc2915de7f8d33f990bdb2f3'
+            'profile-drmbuildmanager.json'='f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda'
+            'profile-drmllmstudio.json'='6223f31204a651bf1f92e835176e95ce6c83fd61c21a621a3669869161b2e60d'
+            'update.json'='fb2841c0c97c74c4e1f9b29ab81445b0ee032e3d519b68c9e98ce46ae8eb1383'
+          }
+          if (@($preview.assets).Count -ne 4) { throw 'Preview asset count drift' }
+          foreach ($asset in $preview.assets) {
+            if (!$expected.ContainsKey($asset.name)) { throw "Unexpected Preview asset $($asset.name)" }
+            $hash=(Get-FileHash (Join-Path $dir $asset.name)).Hash.ToLowerInvariant()
+            if ($hash -ne $expected[$asset.name] -or $asset.digest -ne "sha256:$hash") { throw "Backup digest mismatch: $($asset.name)" }
+          }
+          $preview | ConvertTo-Json -Depth 30 | Set-Content (Join-Path $dir 'release-metadata.json')
+          Write-Host 'Durable backup ready and SHA256-verified; no mutation'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-v0124-durable-backup-${{ github.run_id }}
+          path: preview-backup/
+          retention-days: 30
+          if-no-files-found: error
+
+  publish-preview:
+    name: Publish accepted Preview v0.1.25 (zero rebuild)
+    needs: backup-preview
+    if: github.event_name == 'push' && github.actor == 'dreamkinRU' && github.ref == 'refs/heads/release/preview-0125-exact-candidate'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview-v0124-durable-backup-${{ github.run_id }}
+          path: durable-backup
+      - name: Verify durable rollback payload independently
+        shell: pwsh
+        run: |
+          $expected=@{
+            'drmbuildmanager.exe'='082d3524c1b3609be307bc67b0a27fcbe8f66910cc2915de7f8d33f990bdb2f3'
+            'profile-drmbuildmanager.json'='f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda'
+            'profile-drmllmstudio.json'='6223f31204a651bf1f92e835176e95ce6c83fd61c21a621a3669869161b2e60d'
+            'update.json'='fb2841c0c97c74c4e1f9b29ab81445b0ee032e3d519b68c9e98ce46ae8eb1383'
+          }
+          foreach ($name in $expected.Keys) {
+            $hash=(Get-FileHash (Join-Path durable-backup $name)).Hash.ToLowerInvariant()
+            if ($hash -ne $expected[$name]) { throw "Durable backup failed independent SHA256 check for $name" }
+          }
+          $meta=Get-Content durable-backup/release-metadata.json -Raw | ConvertFrom-Json
+          if ($meta.id -ne 491240609 -or $meta.name -ne 'drmBuildManager Preview v0.1.24') { throw 'Durable backup release metadata mismatch' }
+      - name: Publish and verify the exact Windows-accepted EXE
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $backup=Join-Path $env:RUNNER_TEMP "preview-v0124-publish-$env:GITHUB_RUN_ID"
+          ./tools/release/publish-preview-0125.ps1 -Publish -BackupDirectory $backup
+          if ($LASTEXITCODE -ne 0) { throw 'Exact Preview publication failed' }
+      - name: Verify Stable remains unchanged and Preview metadata is correct
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $preview=gh api repos/dreamkinRU/drmBuildManager/releases/tags/preview | ConvertFrom-Json
+          $stable=gh api repos/dreamkinRU/drmBuildManager/releases/tags/latest | ConvertFrom-Json
+          if ($stable.name -ne 'drmBuildManager Stable v0.1.24' -or $stable.id -ne 489324751) { throw 'Stable changed unexpectedly' }
+          if ($preview.name -ne 'drmBuildManager Preview v0.1.25' -or $preview.id -ne 491240609) { throw 'Preview not published as intended' }
+          $exe=@($preview.assets | Where-Object { $_.name -eq 'drmbuildmanager.exe' })
+          if ($exe.Count -ne 1 -or $exe[0].digest -ne 'sha256:67d3b848d8ee1044bb2c9640b4abbde06e9a8b8012c175322912024034792519') { throw 'Published EXE SHA256 mismatch' }
+          Write-Host 'Preview v0.1.25 PASS; Stable v0.1.24 unchanged'
