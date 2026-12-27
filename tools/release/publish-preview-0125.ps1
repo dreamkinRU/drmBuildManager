@@ -114,6 +114,7 @@ if (!$Publish) { exit 0 }
 Require ((Api 'branches/main').commit.sha -eq $main) 'Main moved before upload'
 Require ((Api 'releases/tags/latest').updated_at -eq $stable.updated_at) 'Stable moved before upload'
 Require ((Api 'releases/tags/preview').updated_at -eq $preview.updated_at) 'Preview moved before upload'
+Require ((Api 'releases/tags/preview').id -eq $preview.id) 'Preview identity moved before upload'
 $candidateAssets = @($names | ForEach-Object { Join-Path $candidate $_ })
 $backupAssets = @($names | ForEach-Object { Join-Path $backup $_ })
 $mutated = $false
