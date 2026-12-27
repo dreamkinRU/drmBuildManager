@@ -263,11 +263,13 @@ async function init(){
   const listen=window.__TAURI__.event?.listen;
   if(listen)await listen('builder-event',async({payload:e})=>{
    log(e.message);
+    if(e.kind==='cached')buildCacheEvidence.cached++;
+    if(e.kind==='skipped')buildCacheEvidence.skipped++;
    if(e.kind==='step'){lastStep=e.step;const count=availableProfiles.find(p=>p.id===selectedProfile)?.steps||1;$('stepLabel').textContent='Шаг '+e.step+' / '+count;$('buildCurrentOperation').textContent=e.message;const percent=Math.min(95,5+Math.floor((e.step-1)*90/count));$('overviewProgress').style.width=percent+'%';}
     if(e.kind==='timing'&&!e.message.startsWith('Performance:'))stepTimings.push({step:e.step,message:e.message});
      if(e.kind==='heartbeat'){$('buildCurrentOperation').textContent=e.message;}
     if(e.kind==='info'&&e.step===0&&building){$('buildCurrentOperation').textContent=e.message;}
-   if(e.kind==='done'||e.kind==='error'){building=false;buildFinishedAt=Date.now();stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();if(e.kind==='error')await reconcileBuildError();else refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;if(e.kind==='done')$('overviewProgress').style.width='100%';navigate('build');render();}
+   if(e.kind==='done'||e.kind==='error'){building=false;buildFinishedAt=Date.now();stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();if(e.kind==='error')await reconcileBuildError();else refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;if(e.kind==='done')$('overviewProgress').style.width='100%';navigate('build');recordBuildOutcome(lastResult);render();}
   });
   render();navigate('overview');if(profiles.length&&!building){lock(false);await loadProject(profiles[0].workspace);navigate('overview');}
   if(loaded[0].status==='fulfilled'&&loaded[1].status==='fulfilled'&&loaded[4].status==='fulfilled')await invoke('update_boot_ready');
