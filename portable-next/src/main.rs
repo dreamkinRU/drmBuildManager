@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde::{Serialize,Deserialize};
-use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Write},time::Duration,collections::HashMap};
+use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Read,Write},time::Duration,collections::HashMap};
 use tauri::{Emitter,Manager};
 mod app_update;
 mod build_graph;
@@ -2426,16 +2426,35 @@ struct DoctorCheck {
 }
 
 fn probe_version(executable:&str,args:&[&str])->Option<String>{
-    let output=Command::new(executable).args(args).output().ok()?;
-    if !output.status.success(){return None}
-    let line=String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or("").trim().to_string();
-    if line.is_empty(){None}else{Some(line)}
+    // Doctor must never let a stalled tool block the UI indefinitely.
+    // Probe processes inherit no shell and can be terminated on timeout.
+    let mut child=Command::new(executable).args(args)
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let deadline=std::time::Instant::now()+Duration::from_secs(10);
+    loop {
+        match child.try_wait(){
+            Ok(Some(status))=>{
+                if !status.success(){return None}
+                let mut bytes=Vec::new();
+                child.stdout.take()?.read_to_end(&mut bytes).ok()?;
+                let line=String::from_utf8_lossy(&bytes).lines().next().unwrap_or("").trim().to_string();
+                return if line.is_empty(){None}else{Some(line)}
+            }
+            Ok(None) if std::time::Instant::now()<deadline=>
+                std::thread::sleep(Duration::from_millis(25)),
+            _=>{
+                let _=child.kill();
+                let _=child.wait();
+                return None
+            }
+        }
+    }
 }
 
 fn doctor_probe(tool:&str,executable:&str,args:&[&str])->DoctorCheck{
     match probe_version(executable,args){
         Some(version)=>DoctorCheck{tool:tool.into(),status:"OK".into(),version:Some(version),path:None,detail:String::new()},
-        None=>DoctorCheck{tool:tool.into(),status:"MISSING".into(),version:None,path:None,detail:format!("{executable}: команда версии не выполнена")}
+        None=>DoctorCheck{tool:tool.into(),status:"MISSING".into(),version:None,path:None,detail:format!("{executable}: команда версии отсутствует, завершилась ошибкой или превысила 10 с")}
     }
 }
 
