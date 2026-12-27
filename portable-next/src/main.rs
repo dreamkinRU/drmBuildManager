@@ -4,6 +4,7 @@ use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{B
 use tauri::{Emitter,Manager};
 mod app_update;
 mod build_graph;
+mod npm_watchdog;
 
 
 #[cfg(windows)]
@@ -1114,14 +1115,20 @@ fn decode_output(bytes:&[u8])->String{
         }).collect::<String>())
     }
 }
-fn log_lines<R:std::io::Read>(reader:R,report:Reporter,step:usize){
+fn log_lines<R:std::io::Read>(reader:R,report:Reporter,step:usize,activity:Option<Arc<Mutex<std::time::Instant>>>){
     let mut buffered=BufReader::new(reader);
     let mut buf=Vec::new();
     loop{
         buf.clear();
         match buffered.read_until(b'\n',&mut buf){
             Ok(0)=>break,
-            Ok(_)=>report("log",decode_output(&buf),step),
+            Ok(_)=>{
+                let line=decode_output(&buf);
+                if !line.trim().is_empty(){
+                    if let Some(activity)=&activity{if let Ok(mut last)=activity.lock(){*last=std::time::Instant::now();}}
+                }
+                report("log",line,step);
+            },
             Err(_)=>break
         }
     }
@@ -2091,6 +2098,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
                 let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
                 cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
+                // Scope the watchdog to dependency installation; never time-limit Rust builds.
+                let npm_ci=step.executable=="npm" && step.args.first().map(String::as_str)==Some("ci");
+                if npm_ci{
+                    cmd.args(["--loglevel=verbose","--progress=false"]);
+                    report("info","npm ci: подробный журнал; лимит без вывода 300 с, общий лимит 1200 с; npm-кэш сохраняется".into(),i+1);
+                }
                 #[cfg(windows)]
                 {
                     cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
@@ -2132,11 +2145,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 let mut child=cmd.spawn().map_err(|e|format!("{}: {}",step.executable,e))?;
                 let stderr=child.stderr.take().ok_or("Нет stderr")?;
                 let stdout=child.stdout.take().ok_or("Нет stdout")?;
-                let a=report.clone();let number=i+1;
-                let err_thread=std::thread::spawn(move||log_lines(stderr,a,number));
-                let a=report.clone();
-                let out_thread=std::thread::spawn(move||log_lines(stdout,a,number));
                 let process_started=std::time::Instant::now();
+                let activity=npm_ci.then(||Arc::new(Mutex::new(process_started)));
+                let a=report.clone();let number=i+1;let err_activity=activity.clone();
+                let err_thread=std::thread::spawn(move||log_lines(stderr,a,number,err_activity));
+                let a=report.clone();let out_activity=activity.clone();
+                let out_thread=std::thread::spawn(move||log_lines(stdout,a,number,out_activity));
                 let mut next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
                 #[cfg(windows)]
                 let mut next_memory=std::time::Instant::now();
@@ -2178,8 +2192,22 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     match child.try_wait().map_err(|e|e.to_string())?{
                         Some(status)=>break status,
                         None=>{
+                            let elapsed=process_started.elapsed();
+                            let quiet=activity.as_ref().and_then(|a|a.lock().ok().map(|last|last.elapsed()));
+                            if npm_ci {
+                                if let Some(reason)=npm_watchdog::timeout_reason(elapsed,quiet){
+                                    let detail=format!("npm ci: {reason}; {} с с запуска, {} с без вывода. Проверьте последние сообщения npm (реестр, install-скрипты, доступ к файлам). Кэш не очищается.",elapsed.as_secs(),quiet.map(|q|q.as_secs().to_string()).unwrap_or_else(||"неизвестно".into()));
+                                    report("error",detail.clone(),i+1);
+                                    #[cfg(windows)]
+                                    {let _=job.terminate();drop(job);}
+                                    let _=child.kill();let _=child.wait();
+                                    let _=out_thread.join();let _=err_thread.join();
+                                    return Err(detail)
+                                }
+                            }
                             if std::time::Instant::now()>=next_heartbeat {
-                                report("heartbeat",format!("Шаг {}/{}: {} выполняется {} сек (Stop доступен)",i+1,total,step.executable,process_started.elapsed().as_secs()),i+1);
+                                let quiet_text=quiet.map(|q|format!("; без вывода {} сек",q.as_secs())).unwrap_or_default();
+                                report("heartbeat",format!("Шаг {}/{}: {} выполняется {} сек{} (Stop доступен)",i+1,total,step.executable,elapsed.as_secs(),quiet_text),i+1);
                                 next_heartbeat=std::time::Instant::now()+Duration::from_secs(12);
                             }
                             std::thread::sleep(Duration::from_millis(120));
