@@ -84,8 +84,14 @@ if ($q.version -eq '0.1.24') {
   if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $check.sha -or $run.event -ne $check.event -or ($run.path -split '@')[0] -ne $check.path) { throw 'CI provenance mismatch' }
  }
  if ((Api 'git/ref/heads/main').object.sha -ne $main) { throw 'Main moved' }
- $comparison=Api "compare/$accepted...$delivery"
- if (@($comparison.files | Where-Object {$_.filename -ne '.github/workflows/studio-production.yml'}).Count -ne 0) { throw 'Product inputs changed' }
+ # Compare endpoint trees, not the merge-base diff of a squash-merged PR.
+ $left=Api "git/trees/${accepted}?recursive=1"
+ $right=Api "git/trees/${delivery}?recursive=1"
+ if ($left.truncated -ne $false -or $right.truncated -ne $false -or !$left.tree -or !$right.tree) { throw 'Incomplete source tree' }
+ $leftEntries=@($left.tree | Where-Object {$_.type -ne 'tree' -and $_.path -cne '.github/workflows/studio-production.yml'} | ForEach-Object {"$($_.path) $($_.mode) $($_.type) $($_.sha)"})
+ $rightEntries=@($right.tree | Where-Object {$_.type -ne 'tree' -and $_.path -cne '.github/workflows/studio-production.yml'} | ForEach-Object {"$($_.path) $($_.mode) $($_.type) $($_.sha)"})
+ if (@(Compare-Object -ReferenceObject $leftEntries -DifferenceObject $rightEntries -CaseSensitive).Count -ne 0) { throw 'Product inputs changed' }
+ Write-Output 'Exact endpoint product trees PASS'
  $doc=Api "compare/$delivery...$main"
  if ($doc.status -ne 'ahead' -or $doc.total_commits -ne 1 -or @($doc.files).Count -ne 1 -or $doc.files[0].filename -ne 'ROADMAP.md') { throw 'Acceptance commit mismatch' }
  $jobs=Api 'actions/runs/52133262413/jobs'
