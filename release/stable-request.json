@@ -18,6 +18,9 @@
     "candidateFast": null,
     "mainFast": null,
     "delivery": null,
-    "deliverySha": null
+    "deliverySha": null,
+    "changedFiles": [
+      "drmbuildmanager.exe"
+    ]
   }
 }
