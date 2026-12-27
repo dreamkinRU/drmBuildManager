@@ -1,6 +1,16 @@
 # drmBuildManager — Product First
 
-## Актуальное состояние — 27.12.2026 (Preview v0.1.27)
+## Актуальное состояние — 27.12.2026 (Stable v0.1.27)
+
+**Stable Promotion — PASS, релизный этап CLOSED.** Владелец разрешил продвижение принятого Preview; физическое обновление до Preview v0.1.27 подтверждено ранее.
+
+- [Stable/latest](https://github.com/dreamkinRU/drmBuildManager/releases/tag/latest) и [Preview](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview) — v0.1.27. SHA-256 4/4 совпадают, Preview неизменен. EXE `107742bddaeec57ea0a44e30c915d3ffa2404c77207d8a44a4d9f82b19a50cc2`.
+- [Stable Promotion 52134474083](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52134474083) — PASS: preflight, проверка резервной копии, изолированная регрессия rollback, публикация. [Исправление сравнения конечных Git trees](https://github.com/dreamkinRU/drmBuildManager/commit/529166431ab22a020eb9ffc3d35970bfe3e4e971).
+- [Резервная копия Stable v0.1.25](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52134474083/artifacts/17985398995) проверена; [доказательства Stable Promotion](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52134474083/artifacts/17986635355) сохранены. Zero Rebuild — PASS.
+- Реальное сетевое обновление кнопкой Stable 0.1.25 → 0.1.27 в Windows CI — PASS: заменён только EXE, перезапуск и health ack, настройки, проекты, журналы и неизменные профили сохранены; дальнейшего обновления нет.
+- Физическая приёмка владельцем относится к Preview; отдельная физическая проверка канала Stable не заявлена. Реальный сетевой rollback не выполнялся. Универсализация теста обнаружения будущих Preview остаётся открытой задачей.
+
+## Предыдущий снимок — 27.12.2026 (Preview v0.1.27)
 
 **Physical One Click Update — PASS.** Владелец подтвердил: «обновился кнопкой до 1.27». Подтверждение относится к обновлению, не к отдельным замерам производительности, памяти или сборке Studio.
 
