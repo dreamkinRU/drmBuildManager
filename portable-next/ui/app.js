@@ -12,6 +12,18 @@ function navigate(page){if(page==='journal')setFullLog(true);if(page==='settings
 function setFullLog(on){$('buildLiveLog').scrollIntoView({block:'nearest'});}
 
 function renderAppUpdate(){$('appUpdate').disabled=appUpdating||building||busy;$('appUpdate').textContent=appUpdating?'Обновление…':'Обновить приложение';}
+function confirmAppUpdate(message,acceptLabel){
+ const dialog=$('appUpdateConfirm');
+ $('appUpdateConfirmText').textContent=message;
+ $('appUpdateAccept').textContent=acceptLabel;
+ dialog.returnValue='cancel';
+ return new Promise((resolve,reject)=>{
+  const closed=()=>resolve(dialog.returnValue==='accept');
+  dialog.addEventListener('close',closed,{once:true});
+  try{dialog.showModal();$('appUpdateCancel').focus();}
+  catch(error){dialog.removeEventListener('close',closed);reject(error);}
+ });
+}
 async function updateApp(){
  if(appUpdating||building||busy)return;
  appUpdating=true;$('appUpdateStatus').textContent='Проверка…';renderAppUpdate();
@@ -26,8 +38,8 @@ async function updateApp(){
   if(!check.available){$('appUpdateStatus').textContent='Актуальная версия · '+channel;log('App update: уже установлена актуальная версия '+check.version+' · '+channel+' · '+check.sourceSha.slice(0,12));return;}
   let switching=check.preview&&!settings.previewUpdates;
   const message=(switching?'Stable v'+(check.stableVersion||check.currentVersion)+'. Доступен предварительный канал Preview v'+check.version+'. Перейти на Preview?\n':'Канал '+channel+'. ' )+'Скачать и установить drmBuildManager '+check.version+' ('+check.sourceSha.slice(0,12)+')? Приложение перезапустится. Настройки, проекты и журналы сохранятся. ZIP не требуется.';
-  if(!window.confirm(message)){
-   if(!switching||!check.stableRepair||!window.confirm('Остаться на Stable и восстановить файлы версии '+check.stableRepair.version+'? Приложение перезапустится.')){
+  if(!await confirmAppUpdate(message,switching?'Перейти на Preview':'Установить обновление')){
+   if(!switching||!check.stableRepair||!await confirmAppUpdate('Остаться на Stable и восстановить файлы версии '+check.stableRepair.version+'? Приложение перезапустится.','Восстановить Stable')){
     $('appUpdateStatus').textContent='Отменено';log('App update: переход или обновление отменены; канал не изменён');return;
    }
    check={...check.stableRepair,preview:false};channel='Stable';switching=false;

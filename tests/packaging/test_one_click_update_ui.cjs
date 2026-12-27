@@ -13,8 +13,16 @@ const repair = {version:'0.1.25',sourceSha:'c'.repeat(40),manifestId:'d'.repeat(
 function harness({response=newer,choices=[true],enabled=false}={}){
  const nodes=new Map(),calls=[],messages=[],logs=[];
  const $=id=>{if(!nodes.has(id))nodes.set(id,{textContent:'',disabled:false,checked:enabled});return nodes.get(id);};
+ const dialog=$('appUpdateConfirm');let closeListener;
+ dialog.addEventListener=(event,listener)=>{assert.equal(event,'close');closeListener=listener;dialog.closeForTest=()=>{dialog.returnValue='cancel';listener();};};
+ dialog.removeEventListener=()=>{closeListener=null;};
+ $('appUpdateCancel').focus=()=>{};
+ dialog.showModal=()=>{
+  messages.push($('appUpdateConfirmText').textContent);
+  queueMicrotask(()=>{dialog.returnValue=choices.shift()===true?'accept':'cancel';const closed=closeListener;closeListener=null;closed();});
+ };
  const context=vm.createContext({$,settings:{theme:'dark',previewUpdates:enabled},busy:false,building:false,appUpdating:false,log:s=>logs.push(s),
-  window:{confirm:s=>{messages.push(s);return choices.shift()??false;},alert:s=>{throw Error('Unexpected alert: '+s);}},
+  window:{confirm:()=>{throw Error('Unexpected native confirm');},alert:s=>{throw Error('Unexpected alert: '+s);}},
   invoke:async(name,args)=>{calls.push({name,args:JSON.parse(JSON.stringify(args))});if(name==='check_app_update')return {...response};if(name==='save_settings')return args.settings;if(name==='install_app_update')return {started:true};throw Error(name);}
  });
  vm.runInContext(updater,context);
@@ -69,4 +77,15 @@ test('Newer installed version cannot be downgraded',async()=>{
  const h=harness({response:{...newer,currentVersion:"0.1.27",newerInstalled:true,available:false}});await h.run();
  assert.equal(h.calls.length,1);
  assert.match(h.logs.join('\n'),/понижение запрещено/);
+});
+
+test('App updater consent waits for explicit DOM dialog close before touching settings or install',async()=>{
+ const h=harness();const d=h.nodes.get('appUpdateConfirm');let shown=false;d.showModal=()=>{shown=true;};
+ const running=h.run();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(shown,true);assert.equal(d.returnValue,'cancel');
+ assert.equal(h.calls.length,1);assert.equal(h.context.settings.previewUpdates,false);
+ assert.equal(h.nodes.get('appUpdateAccept').textContent,'Перейти на Preview');
+ // Complete the pending dialog with default cancel instead of accepting.
+ const close=h.nodes.get('appUpdateConfirm').closeForTest;
+ close();await running;assert.equal(h.calls.length,1);
 });

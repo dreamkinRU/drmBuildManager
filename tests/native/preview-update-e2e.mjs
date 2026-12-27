@@ -87,6 +87,20 @@ try{
   // Verify that the exact helper host can discover its system SHA-256 cmdlet.
   execFileSync("powershell.exe",["-NoProfile","-NonInteractive","-Command","Get-Command Get-FileHash -ErrorAction Stop | Out-Null"],{env:appEnv,stdio:"inherit"});
   child=await start(old.version);
+  if(stableDiscovery){
+    // Prove actual cancel does not select Preview or touch the installed bytes.
+    click(child.pid);
+    await waitFor(()=>uia("cancel-preview",child.pid).cancelled,90000,"decline actual Preview dialog");
+    await waitFor(()=>{
+      const view=uia("snapshot",child.pid);
+      if(view.names.some(n=>n.includes("переход или обновление отменены; канал не изменён")))return true;
+      return uia("cancel-repair",child.pid).cancelled;
+    },90000,"decline optional Stable repair");
+    await waitFor(()=>uia("snapshot",child.pid).names.some(n=>n.includes("переход или обновление отменены; канал не изменён")),30000,"cancelled without updates");
+    assert.equal(await sha(exe),before["drmbuildmanager.exe"].sha,"Declined update changed EXE");
+    for(const [rel,value] of Object.entries(keep))assert.equal(await fs.readFile(path.join(root,rel),"utf8"),value,"Declined update changed "+rel);
+    console.log("Actual Preview cancellation: old EXE and all settings/user files unchanged");
+  }
   if(bridgeMode){
     const script=fileURLToPath(new URL("../../tools/recovery/bridge-preview-020.ps1",import.meta.url));
     const bridgeLog=await fs.open(path.join(root,"logs","app-update-bridge.log"),"w");
@@ -134,8 +148,8 @@ try{
         assert.equal(proof.attempted,true);
         assert.equal(proof.appPid,child.pid);
         assert.equal(proof.expectedVersion,next.version);
-        assert.match(proof.button,/^(OK|ОК|Да|Yes|Ок|Подтвердить|Установить)$/);
-        assert.ok(proof.exactText||(proof.ownedWindow&&proof.dialogPid===child.pid&&proof.cancelCount===1),"Not the Preview consent dialog");
+        assert.equal(proof.button,"Перейти на Preview");
+        assert.ok(proof.controlledDom&&proof.ownedWindow&&proof.dialogPid===child.pid&&proof.cancelCount===1,"Not the controlled Preview consent dialog");
         consentEvidence=proof;
         console.log("Explicit Preview dialog/button receipt: "+JSON.stringify(proof));
         return "explicit dialog confirmation invoked";
@@ -190,7 +204,7 @@ try{
   const logs=(await fs.readdir(path.join(root,"logs"))).filter(n=>n.startsWith("app-update-"));
   assert.ok(logs.length>0,"No updater helper log");
   }
-  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly&&!bridgeMode,mode,publicPreview:true,stableDiscovery,explicitPreviewConsent:stableDiscovery?!!consentEvidence:null,consentEvidence:consentEvidence||null,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
+  const evidence={pass:true,sourceSha:next.sourceSha,from:old.version,to:next.version,realButton:!helperOnly&&!bridgeMode,mode,publicPreview:true,stableDiscovery,explicitPreviewConsent:stableDiscovery?!!consentEvidence:null,explicitPreviewCancellation:stableDiscovery?true:null,consentEvidence:consentEvidence||null,changed,allSha256:true,restartHealthAck:true,unchangedMtime:true,settingsPreserved:true,projectsPreserved:true,logsPreserved:true,stableFallback:helperOnly?null:true,noFurtherUpdate:helperOnly?null:true,platform:process.platform};
   await fs.writeFile(evidenceFile,JSON.stringify(evidence,null,2)); console.log(JSON.stringify(evidence));
   }
 }catch(error){

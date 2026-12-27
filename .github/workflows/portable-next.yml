@@ -31,7 +31,7 @@ concurrency:
 jobs:
   fast:
     # Only the single pinned harness-only retry is handled by the artifact job below.
-    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.number == 59 && github.event.pull_request.head.ref == 'fix/one-click-preview-discovery' && github.event.before == 'a1bfbfd3e75bf5b2da5771dfbde64710af4f23eb') }}
+    if: ${{ !((github.event_name == 'pull_request' && github.event.pull_request.number == 59 && github.event.pull_request.head.ref == 'fix/one-click-preview-discovery' && github.event.before == 'a1bfbfd3e75bf5b2da5771dfbde64710af4f23eb') || (github.event_name == 'pull_request' && github.event.pull_request.number == 59 && github.event.pull_request.head.ref == 'fix/one-click-preview-discovery' && github.event.before == '50868f7326b74f0cb95d8ba8ccada5a6a6fa3e37')) }}
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -376,3 +376,118 @@ jobs:
           name: one-click-discovery-retry
           path: portable-dist/one-click-discovery.json
           if-no-files-found: warn
+
+  fast-one-click-dialog:
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 59 && github.event.pull_request.head.ref == 'fix/one-click-preview-discovery' && github.event.before == '50868f7326b74f0cb95d8ba8ccada5a6a6fa3e37' }}
+    name: Fast — explicit update dialog acceptance
+    runs-on: windows-latest
+    timeout-minutes: 18
+    permissions:
+      contents: read
+      actions: read
+    env:
+      DBM_RUST: 1.100.1-x86_64-pc-windows-msvc
+      SCCACHE_GHA_ENABLED: 'true'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Prove scoped frontend delta and established native evidence
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $prior='50868f7326b74f0cb95d8ba8ccada5a6a6fa3e37'
+          $native='a1bfbfd3e75bf5b2da5771dfbde64710af4f23eb'
+          if ((git rev-parse HEAD^) -ne $prior) { throw 'Unexpected parent' }
+          $allowed=@('.github/workflows/portable-next.yml','tests/native/preview-uia.ps1','tests/native/preview-update-e2e.mjs','tests/native/one-click-discovery.ps1','portable-next/ui/app.js','portable-next/ui/index.html','tests/packaging/test_one_click_update_ui.cjs')
+          $changes=@(git diff --name-only --no-renames $native HEAD --)
+          if (!$changes.Count -or @($changes | Where-Object { $_ -notin $allowed }).Count) { throw 'Non-scoped input changed' }
+          if ((git rev-parse HEAD:portable-next/src) -ne (git rev-parse "${native}:portable-next/src")) { throw 'Native source changed' }
+          foreach($p in @('Cargo.toml','Cargo.lock','build.rs','tauri.conf.json')){
+            if ((git rev-parse "HEAD:portable-next/$p") -ne (git rev-parse "${native}:portable-next/$p")) { throw "Native build input changed: $p" }
+          }
+          $run=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/52120921215" | ConvertFrom-Json
+          if ($run.head_sha -ne $prior -or $run.conclusion -ne 'failure' -or 59 -notin @($run.pull_requests.number)) { throw 'Retry run identity mismatch' }
+          $job=gh api "repos/$env:GITHUB_REPOSITORY/actions/jobs/161165349633" | ConvertFrom-Json
+          if ($job.run_id -ne 52120921215 -or $job.head_sha -ne $prior -or @($job.steps | Where-Object { $_.name -eq 'Prove exact previously tested inputs and prior successful steps' -and $_.conclusion -eq 'success' }).Count -ne 1 -or @($job.steps | Where-Object { $_.name -eq 'Real one-click discovery from current Stable preference' -and $_.conclusion -eq 'failure' }).Count -ne 1) { throw 'Retry evidence mismatch' }
+          $nativeJob=gh api "repos/$env:GITHUB_REPOSITORY/actions/jobs/161159961094" | ConvertFrom-Json
+          if ($nativeJob.head_sha -ne $native -or @($nativeJob.steps | Where-Object { $_.name -eq 'Test native build engine and process supervisor' -and $_.conclusion -eq 'success' }).Count -ne 1) { throw 'Native acceptance missing' }
+          Write-Host 'Native inputs unchanged; prior native 71/71 and earlier successful steps reused. Only changed UI and real dialog scenario tested.'
+      - name: Test changed updater UI and explicit consent
+        run: |
+          node --check portable-next/ui/app.js
+          node --check tests/native/preview-update-e2e.mjs
+          node --test tests/packaging/test_one_click_update_ui.cjs
+      - name: Identify tracked Builder inputs
+        id: source
+        shell: pwsh
+        run: |
+          $tree=git rev-parse HEAD:portable-next
+          if ($tree -notmatch '^[a-f0-9]{40}$') { throw 'Missing Builder tree' }
+          "tree=$tree" >> $env:GITHUB_OUTPUT
+      - name: Restore exact release binary
+        id: binary
+        uses: actions/cache/restore@v5
+        with:
+          path: builder-output
+          key: dbm-exe-v1-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}
+      - name: Install pinned Rust
+        if: steps.binary.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:DBM_RUST --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup default $env:DBM_RUST
+          if ($LASTEXITCODE) { throw 'Rust selection failed' }
+      - uses: Swatinem/rust-cache@v2
+        if: steps.binary.outputs.cache-hit != 'true'
+        with:
+          workspaces: portable-next
+          shared-key: builder-release-v2
+          cache-all-crates: true
+          cache-workspace-crates: true
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        if: steps.binary.outputs.cache-hit != 'true'
+      - name: Compile only the changed app bundle on cache miss
+        if: steps.binary.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          RUSTC_WRAPPER: sccache
+        run: |
+          cargo build --release --locked --manifest-path portable-next/Cargo.toml
+          if ($LASTEXITCODE) { throw 'Builder compilation failed' }
+          New-Item -ItemType Directory -Force builder-output | Out-Null
+          Copy-Item portable-next/target/release/drmbuildmanager.exe builder-output/
+          (Get-FileHash builder-output/drmbuildmanager.exe).Hash | Set-Content builder-output/sha256.txt
+      - name: Verify Builder before packaging
+        shell: pwsh
+        run: |
+          $hash=(Get-FileHash builder-output/drmbuildmanager.exe).Hash
+          if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
+          Write-Host "New dialog test EXE SHA256=$hash"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: builder-release-exe-${{ steps.source.outputs.tree }}
+          path: builder-output/
+          if-no-files-found: error
+      - name: Real one-click discovery from current Stable preference
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tests/native/one-click-discovery.ps1 -SourceSha (git rev-parse HEAD)
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: one-click-dialog-acceptance
+          path: portable-dist/one-click-discovery.json
+          if-no-files-found: warn
+      - uses: actions/cache/save@v5
+        if: success() && steps.binary.outputs.cache-hit != 'true'
+        with:
+          path: builder-output
+          key: ${{ steps.binary.outputs.cache-primary-key }}

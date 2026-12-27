@@ -1,4 +1,4 @@
-﻿param([ValidateSet('snapshot','click','confirm')][string]$Action,[int]$AppPid,[string]$ConsentReceipt,[string]$ExpectedVersion)
+﻿param([ValidateSet('snapshot','click','confirm','cancel-preview','cancel-repair')][string]$Action,[int]$AppPid,[string]$ConsentReceipt,[string]$ExpectedVersion)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient
@@ -35,6 +35,29 @@ if($Action -eq 'click'){
     '{"clicked":true}'
     exit
 }
+# The app-update dialog in the real WebView DOM is controlled by our app, not
+# window.confirm. Require the exact accessible affirmative and cancellation buttons.
+if($ConsentReceipt -or $Action -in @('cancel-preview','cancel-repair')){
+    $acceptLabel=if($Action -eq 'cancel-repair'){'Восстановить Stable'}else{'Перейти на Preview'}
+    $accept=@($elements | Where-Object { (Button $_) -and (Enabled $_) -and (Name $_) -eq $acceptLabel })
+    $cancel=@($elements | Where-Object { (Button $_) -and (Enabled $_) -and (Name $_) -eq 'Отмена обновления' })
+    $names=@($elements|ForEach-Object {Name $_}|Where-Object {$_})
+    if($accept.Count -eq 1 -and $cancel.Count -eq 1){
+        if($Action -ne 'confirm'){
+            InvokeButton $cancel[0]
+            '{"cancelled":true}'
+            exit
+        }
+        if(!$ExpectedVersion){throw 'Expected Preview version required'}
+        $proof=@{attempted=$true;appPid=$AppPid;dialogPid=$AppPid;ownedWindow=$true;exactText=(($names -join ' ') -match [regex]::Escape($ExpectedVersion));expectedVersion=$ExpectedVersion;button=Name $accept[0];cancelCount=$cancel.Count;dialog='Подтверждение обновления приложения';names=$names;controlledDom=$true}
+        [IO.File]::WriteAllText($ConsentReceipt,($proof | ConvertTo-Json -Compress -Depth 5),[Text.UTF8Encoding]::new($false))
+        InvokeButton $accept[0]
+        '{"confirmed":true}'
+        exit
+    }
+    @{confirmed=$false;cancelled=$false;names=$names} | ConvertTo-Json -Compress -Depth 5
+    exit
+}
 # WebView dialogs may be separate renderer-owned top-level windows or nested UIA elements.
 # A modal can disable its owner window. Do not skip its descendants.
 $diagnostic=@()
@@ -53,18 +76,7 @@ foreach($window in $windows){
     # only one action pending (the already verified Preview update). Accept its own
     # two-button confirmation if the provider hides the message text. No other windows.
     $expected=($text -match '0\.1\.21') -and ($text -match 'Preview') -and ($text -match 'Скачать и установить')
-    if($ConsentReceipt){
-        if(!$ExpectedVersion){ throw 'Expected Preview version required' }
-        $expected=($text -match [regex]::Escape($ExpectedVersion)) -and ($text -match 'Перейти на Preview') -and ($text -match 'Скачать и установить')
-    }
     if($ok.Count -eq 1 -and ($expected -or ($ownedWindow -and $cancel.Count -eq 1))){
-        if($ConsentReceipt){
-            # Persist the selected real dialog/button BEFORE invoking: WebView may destroy
-            # the owner while InvokePattern is returning. This is intent evidence, not
-            # installation success; the caller must independently verify the new EXE.
-            $proof=@{attempted=$true;appPid=$AppPid;dialogPid=$window.Current.ProcessId;ownedWindow=$ownedWindow;exactText=$expected;expectedVersion=$ExpectedVersion;button=Name $ok[0];cancelCount=$cancel.Count;dialog=Name $window;names=$names}
-            [IO.File]::WriteAllText($ConsentReceipt,($proof | ConvertTo-Json -Compress -Depth 5),[Text.UTF8Encoding]::new($false))
-        }
         InvokeButton $ok[0]
         @{confirmed=$true;exactText=$expected;dialog=Name $window} | ConvertTo-Json -Compress
         exit

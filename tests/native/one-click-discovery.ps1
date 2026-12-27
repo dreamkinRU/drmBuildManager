@@ -27,4 +27,4 @@ $tree=git rev-parse HEAD:portable-next
 ./tests/packaging/verify-update-manifest.ps1 -Destination discovery-baseline
 node tests/native/preview-update-e2e.mjs discovery-baseline discovery-preview portable-dist/one-click-discovery.json stable-discovery
 $receipt=Get-Content portable-dist/one-click-discovery.json -Raw | ConvertFrom-Json
-if (!$receipt.pass -or !$receipt.stableDiscovery -or !$receipt.explicitPreviewConsent -or !$receipt.consentEvidence.attempted -or !$receipt.realButton -or !$receipt.allSha256) { throw 'Missing real one-click discovery proof' }
+if (!$receipt.pass -or !$receipt.stableDiscovery -or !$receipt.explicitPreviewConsent -or !$receipt.explicitPreviewCancellation -or !$receipt.consentEvidence.attempted -or !$receipt.realButton -or !$receipt.allSha256) { throw 'Missing real one-click discovery proof' }
