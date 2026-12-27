@@ -2552,8 +2552,20 @@ fn manifest_history_summary(record:&serde_json::Value,workspace:Option<&str>)->O
     let sha=record["source"]["sha"].as_str()?;
     let profile=record["profile"]["id"].as_str()?;
     let steps=record["steps"].as_array()?;
+    // Report measured step durations only; this is not end-to-end startup time.
+    // Stable tie-break by step index keeps diagnostics deterministic.
+    let slowest=steps.iter().enumerate()
+        .filter_map(|(index,step)|{
+            let duration=step["durationMs"].as_u64()?;
+            if !matches!(step["status"].as_str(),Some("PASS")|Some("FAIL")|Some("CANCELLED")){return None}
+            Some((index+1,duration))
+        }).max_by_key(|(index,duration)|(*duration,std::cmp::Reverse(*index)));
+    let measured_steps=steps.iter().filter(|step|step["durationMs"].is_u64()).count();
+    let measured_ms=steps.iter().filter_map(|step|step["durationMs"].as_u64()).fold(0u64,u64::saturating_add);
     Some(serde_json::json!({
         "runId":id,"status":status,"sourceSha":sha,"profileId":profile,
+        "measuredSteps":measured_steps,"stepDurationSumMs":measured_ms,
+        "slowestStep":slowest.map(|(number,duration)|serde_json::json!({"number":number,"durationMs":duration})),
         "cacheHits":steps.iter().filter(|step|step["status"]=="CACHED").count(),
         "skippedSteps":steps.iter().filter(|step|step["status"]=="SKIPPED").count(),
         "failedSteps":steps.iter().filter(|step|step["status"]=="FAIL"||step["status"]=="CANCELLED").count(),
@@ -2594,7 +2606,18 @@ fn build_history_summary_is_read_only_and_counts_cache(){
     assert_eq!(summary["cacheHits"],1);
     assert_eq!(summary["skippedSteps"],1);
     assert_eq!(summary["totalSteps"],3);
+    assert_eq!(summary["stepDurationSumMs"],0);
+    assert!(summary["slowestStep"].is_null());
     assert!(manifest_history_summary(&record,Some("C:/other")).is_none());
+    let with_timing=serde_json::json!({"schemaVersion":1,"runId":"101-42","status":"PASS",
+        "source":{"workspace":"C:/repo","sha":"abc"},"profile":{"id":"fixture"},
+        "steps":[{"status":"PASS","durationMs":42},{"status":"PASS","durationMs":42},
+                 {"status":"CACHED","durationMs":0},{"status":"PASS","durationMs":12}]});
+    let measured=manifest_history_summary(&with_timing,Some("C:/repo")).unwrap();
+    assert_eq!(measured["slowestStep"]["number"],1);
+    assert_eq!(measured["slowestStep"]["durationMs"],42);
+    assert_eq!(measured["measuredSteps"],4);
+    assert_eq!(measured["stepDurationSumMs"],96);
 }
 
 #[tauri::command]

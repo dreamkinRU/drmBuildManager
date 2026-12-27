@@ -1,5 +1,15 @@
 # drmBuildManager — Product First
 
+## P0 / P1 / P2 — прогресс разработки (27.12.2026)
+
+- **P0 Fast CI:** [PR #62](https://github.com/dreamkinRU/drmBuildManager/pull/62) merged, Fast [52138040334](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52138040334) PASS. После merge P2 выявлена повторная холодная подготовка Rust на любом push в main; [Draft PR #66](https://github.com/dreamkinRU/drmBuildManager/pull/66) ограничивает эту проверку изменениями её входов, оставляя полную регрессию. Пока не merged.
+- **P1 Stable Promotion:** [PR #63](https://github.com/dreamkinRU/drmBuildManager/pull/63) merged в `release/stable-promotion`, Windows PowerShell Contract и Fast PASS; новые публикации блокируются пустыми доказательствами, `publish=false`. Stable/Preview остаются v0.1.27.
+- **P1 Instant Build:** [PR #57](https://github.com/dreamkinRU/drmBuildManager/pull/57) merged. Анализатор независим от версии, 16/16 Python-тестов PASS на компьютере владельца. Исторический замер 1261 мс **не** является измерением текущего v0.1.27. Цель ≤1000 мс и оптимизация текущего реального критического пути **OPEN**: необходимы два сопоставимых warm-журнала и receipt для установленного EXE.
+- **P2 Unified Workspace:** [PR #64](https://github.com/dreamkinRU/drmBuildManager/pull/64) merged: вручную запускаемый Environment Doctor без изменения кэшей, статистика событий сборки и ограниченная read-only история из манифестов, просмотр Stable/Preview без возможности публикации. [Draft PR #65](https://github.com/dreamkinRU/drmBuildManager/pull/65) добавляет самый продолжительный измеренный шаг из receipt. Документирование этапа не означает, что измерена задержка запуска Studio.
+- **P2 осталось:** адресное восстановление Toolchain с явным согласием, причины инвалидации и прогноз по измерениям, безопасные owner-gated действия Release Control Center и приёмка настоящего продукта Windows 10. Успешные тесты не повторять ради тестирования; сохранять кэши, main менять только по проверенному PR, новую публикацию Stable не выполнять без отдельной приёмки.
+
+---
+
 ## Актуальное состояние — 27.12.2026 (Stable v0.1.27)
 
 **Stable Promotion — PASS, релизный этап CLOSED.** Владелец разрешил продвижение принятого Preview; физическое обновление до Preview v0.1.27 подтверждено ранее.
