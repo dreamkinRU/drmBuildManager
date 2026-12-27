@@ -299,7 +299,7 @@ async fn resolve_project_revision(workspace:String,target:String)->Result<String
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-async fn update_project(workspace:String,expected_sha:String,target:String,confirmed:bool,state:tauri::State<'_,AppState>)->Result<Project,String>{
+async fn update_project(workspace:String,expected_sha:String,target:String,confirmed:bool,expected_dirty:Option<bool>,state:tauri::State<'_,AppState>)->Result<Project,String>{
     if !confirmed{return Err("Требуется подтверждение обновления".into())}
     let shared=state.0.clone();
     tauri::async_runtime::spawn_blocking(move||{
@@ -307,6 +307,7 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         if guard.running||guard.updating{return Err("Сборка или обновление приложения выполняется".into())}
         let p=inspect(workspace)?;
         if p.sha!=expected_sha{return Err("SHA устарел. Обновите сведения о проекте.".into())}
+        if expected_dirty.is_some_and(|expected|expected!=p.dirty){return Err("Состояние Git изменилось после подтверждения. Проверьте рабочую копию и повторите действие.".into())}
         let root=Path::new(&p.workspace);
         let is_sha=revision_is_sha(&target)?;
         if !is_sha{git(root,&["fetch","origin"])?;}
