@@ -92,7 +92,7 @@ async function refreshReleaseChannels(){
    const note=check.newerInstalled?'на компьютере версия новее':check.available?'есть доступное обновление':'обновление не требуется';
    return requested+' → '+resolved+' · '+identity+' · '+note+(check.previewCheckError?' · Preview: '+check.previewCheckError:'');
   });
-  status.textContent=lines.join('\\n')+'\\nТолько чтение; публикация Stable и установка не выполняются.';
+  status.textContent=lines.join('\n')+'\nТолько чтение; публикация Stable и установка не выполняются.';
  }catch(error){status.textContent='Проверка каналов не завершена: '+String(error);}
  finally{button.disabled=false;}
 }
