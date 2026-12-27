@@ -2593,7 +2593,10 @@ fn build_history_summary_is_read_only_and_counts_cache(){
 }
 
 #[tauri::command]
-fn doctor()->Vec<DoctorCheck>{run_doctor()}
+async fn doctor()->Result<Vec<DoctorCheck>,String>{
+    // Tool discovery may involve slow installed SDKs: never block the UI thread.
+    tauri::async_runtime::spawn_blocking(run_doctor).await.map_err(|error|error.to_string())
+}
 
 #[cfg(windows)]
 mod instance {
