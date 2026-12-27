@@ -114,7 +114,7 @@ async function refreshPersistedBuildHistory(){
      ' · skipped '+Number(entry.skippedSteps||0)+' · run '+run;
    list.append(el);
   }
-  summary.textContent=rows.length?rows.length+' записей из проверяемых локальных манифестов. Длительности отдельно не заявляются.':'Подходящих сохранённых сборок нет.';
+  summary.textContent=rows.length?rows.length+' записей из локальных манифестов. SHA файлов результатов здесь повторно не проверяются; для запуска применяется отдельная проверка.':'Подходящих сохранённых сборок нет.';
  }catch(error){summary.textContent='История недоступна: '+String(error);}
  finally{button.disabled=false;}
 }
