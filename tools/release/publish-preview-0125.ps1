@@ -41,7 +41,7 @@ function VerifyReleaseFiles([string]$directory, $release) {
 Require ([bool](Get-Command gh -ErrorAction SilentlyContinue)) 'Install and authenticate GitHub CLI (gh)'
 if ($Publish) {
   Require ((gh api user | ConvertFrom-Json).login -eq 'dreamkinRU') 'Owner GitHub login is required'
-  Require (![string]::IsNullOrWhiteSpace($BackupDirectory)) '-Publish requires a durable BackupDirectory'
+  Require (-not [string]::IsNullOrWhiteSpace($BackupDirectory)) '-Publish requires a durable BackupDirectory'
   Require (!(Test-Path -LiteralPath $BackupDirectory)) 'BackupDirectory must not already exist'
 }
 $pr = Api "actions/runs/$prRun"
@@ -78,6 +78,17 @@ Require ((Hash (Join-Path $builder 'drmbuildmanager.exe')) -eq $exeSha) 'Accepte
 Require ((Get-Content (Join-Path $builder 'sha256.txt') -Raw).Trim().ToLowerInvariant() -eq $exeSha) 'Artifact checksum mismatch'
 $manifest = Get-Content (Join-Path $evidence 'release-manifest.json') -Raw | ConvertFrom-Json
 Require ($manifest.sourceSha -eq $source -and $manifest.builderTree -eq $builderTree -and $manifest.builderSha256.ToLowerInvariant() -eq $exeSha) 'CI native manifest mismatch'
+# Native evidence is read-only: do not modify it or substitute CI data.
+$expectedPaths = @{
+  'drmbuildmanager.exe' = $exeSha
+  'profiles/drmbuildmanager/profile.json' = $profileHashes['profile-drmbuildmanager.json']
+  'profiles/drmllmstudio/profile.json' = $profileHashes['profile-drmllmstudio.json']
+}
+Require (@($manifest.files).Count -eq 3) 'CI release manifest file count mismatch'
+foreach ($file in $manifest.files) {
+  Require ($expectedPaths.ContainsKey($file.path)) "Unexpected native manifest path: $($file.path)"
+  Require ($file.sha256.ToLowerInvariant() -eq $expectedPaths[$file.path]) "CI release manifest SHA mismatch: $($file.path)"
+}
 foreach ($name in $profileHashes.Keys) {
   Require ((Hash (Join-Path $baseline $name)) -eq $profileHashes[$name]) "Accepted profile mismatch: $name"
 }
