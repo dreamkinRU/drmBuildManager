@@ -96,6 +96,19 @@ jobs:
             if ($LASTEXITCODE) { throw 'Cannot determine changed paths' }
             $toolchain=[bool]($changed | Where-Object { $_ -in @('portable-next/src/prepare-build-tools.ps1','tests/native/portable-rust-preflight.ps1') })
             $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|ui/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/(native|packaging)/|^\.github/(workflows|actions)/' })
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'push') {
+            # Main push: a product change still runs full native regression,
+            # but a cold Rust bootstrap probe is necessary only when its inputs change.
+            $event=Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+            $before=[string]$event.before
+            $head=[string]$event.after
+            $toolchain=$true  # Fail closed for branch creation / missing predecessor.
+            if ($before -match '^[a-f0-9]{40}$' -and $before -ne ('0'*40) -and $head -match '^[a-f0-9]{40}$') {
+              $changed=@(git diff --name-only $before $head)
+              if ($LASTEXITCODE) { throw 'Cannot determine changed push paths' }
+              $toolchain=[bool]($changed | Where-Object { $_ -in @('portable-next/src/prepare-build-tools.ps1','tests/native/portable-rust-preflight.ps1','.github/workflows/portable-next.yml') })
+              Write-Host "Main push: $($changed.Count) paths; cold bootstrap verification=$toolchain"
+            }
           } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             $required=[bool](ConvertFrom-Json '${{ inputs.regression }}')
           }
