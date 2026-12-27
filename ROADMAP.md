@@ -1,5 +1,17 @@
 # drmBuildManager — Product First
 
+## Актуальный кандидат — v0.1.29 (27.12.2026)
+
+- Физический отзыв владельца о Preview v0.1.28: перед началом сборки UI долго остаётся в состоянии «Ожидание / 0 шагов», затем сборка начинается. Причина конкретной паузы на ПК ещё не измерена. В коде обнаружены две сетевые проверки Git без прежних тайм-аутов.
+- [Draft PR #71](https://github.com/dreamkinRU/drmBuildManager/pull/71): первая проверка заменена на `git ls-remote` без скачивания объектов, окончательный fetch и SHA-контроль сохранены. Сетевой Git ограничен 90 с, локальные read-only проверки — 60 с на команду, журнал и heartbeat 12 с, Stop для нативного fetch. Кэши не очищаются.
+- [Fast #52157773171](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52157773171) PASS на точном HEAD `f9aeaa75c47f0acf9c1bda956a2b8e9fc92a0208`: 80/80 нативных тестов, 10/10 UI Source Guard, три реальных GUI-сценария PASS, отказ при ошибке компилятора/отсутствии EXE и восстановление updater PASS. Холодная подготовка Rust пропущена по существующему scope.
+- [EXE](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52157773171/artifacts/17994249205), SHA-256 `03a737a3cb9cf4cf8c5c6172db2d2512b0d554d4040144704d74c9de9baee626` — проверен независимо от манифеста, совпадает с EXE из [GUI evidence](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52157773171/artifacts/17996055076). Это бинарник с версией 0.1.28 из #71, не опубликованный Preview.
+- Измерения на Windows CI fixture: локальная Git-проверка 386/408/448 мс, engine profile 2090/2091/2394 мс при сборке тестовых репозиториев; warm native fixture 481 мс. Это не физический замер Studio, не доказательство цели Instant Build ≤1000 мс, не замер сети GitHub в пользовательском сценарии.
+- Preview v0.1.28 опубликован по разрешению владельца: [Production 52153360950](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52153360950) и [Release-only 52153420710](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52153420710) PASS. Stable v0.1.27 неизменен. Физический запуск сборки 0.1.28 подтверждён владельцем, но завершение сборки и Instant Build не приняты. Текущие публичные SHA-256 4/4 каждого канала проверены, новые публикации не выполнялись.
+- Подготовка v0.1.29: синхронизированы Cargo.toml, Cargo.lock и tauri.conf.json. Требуется Fast для нового точного HEAD (использовать проверенное повторное использование доказательств, если CI допускает). Далее Production с фактическим Studio и Release Gate; публикация только после отдельного согласия владельца. Main и каналы не изменять.
+
+---
+
 ## Актуальный кандидат — v0.1.28 (27.12.2026)
 
 - **Физическая сборка v0.1.27 — FAIL.** На ПК владельца npm ci с отсутствующим frontend receipt длительно не выдавал сообщений (не менее 421 с), затем продолжил сборку; дедлок не подтверждён. Toolchain verification 666 мс, graph initialization 58 мс. Worker упал на шаге 5/12: вложенный Vulkan shader CMake, каталог объекта 276 символов при лимите 250, MSVC C1083, Cargo exit 101.
