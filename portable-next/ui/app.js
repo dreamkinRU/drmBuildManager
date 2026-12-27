@@ -79,6 +79,25 @@ function recordBuildOutcome(result){
  renderBuildIntelligence();
 }
 
+
+async function refreshReleaseChannels(){
+ const button=$('releaseChannelRefresh'),status=$('releaseChannelStatus');
+ if(button.disabled)return;
+ button.disabled=true;status.textContent='Проверяем опубликованные каналы…';
+ try{
+  const checks=await Promise.all([false,true].map(preview=>invoke('check_app_update',{preview})));
+  const lines=checks.map((check,index)=>{
+   const requested=index?'Preview':'Stable',resolved=check.preview?'Preview':'Stable';
+   const identity=check.version+' · '+check.sourceSha;
+   const note=check.newerInstalled?'на компьютере версия новее':check.available?'есть доступное обновление':'обновление не требуется';
+   return requested+' → '+resolved+' · '+identity+' · '+note+(check.previewCheckError?' · Preview: '+check.previewCheckError:'');
+  });
+  status.textContent=lines.join('\\n')+'\\nТолько чтение; публикация Stable и установка не выполняются.';
+ }catch(error){status.textContent='Проверка каналов не завершена: '+String(error);}
+ finally{button.disabled=false;}
+}
+$('releaseChannelRefresh').onclick=refreshReleaseChannels;
+
 async function refreshEnvironmentDoctor(){
  const button=$('doctorRefresh'),summary=$('doctorSummary'),root=$('doctorChecks');
  if(button.disabled)return;
