@@ -435,7 +435,9 @@ jobs:
               const diff = await exec.getExecOutput('git',['diff','--quiet',run.head_sha,head,'--',...paths],{ignoreReturnCode:true})
               if (diff.exitCode !== 0) throw Error('Product inputs changed after Fast acceptance')
               const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun,{...context.repo,run_id:runId,filter:'latest',per_page:100})
-              const required = ['Verify Builder before packaging','Capture real GUI build, launch, event log and filled native window','Real one-click discovery from current Stable preference']
+              // Fast proves deterministic resolver/UI contracts; actual public discovery is
+              // verified against the real Stable EXE and new Preview during delivery.
+              const required = ['Verify Builder before packaging','Test deterministic One Click Update and fixture isolation','Test native build engine and process supervisor','Test direct app update channel and helper contracts','Capture real GUI build, launch, event log and filled native window','Verify update power-loss recovery and lock serialization']
               if (!jobs.some(j=>j.conclusion==='success' && required.every(n=>j.steps?.some(s=>s.name===n && s.conclusion==='success')))) throw Error('Full Fast acceptance missing')
               const tree=(await exec.getExecOutput('git',['rev-parse','HEAD:portable-next'])).stdout.trim()
               const name='builder-release-exe-'+tree
@@ -666,7 +668,11 @@ jobs:
       - name: Actual Stable to Preview network update in WebView2
         if: success()
         shell: pwsh
-        run: node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-update-evidence.json
+        run: |
+          node tests/native/preview-update-e2e.mjs baseline-channel published-channel preview-update-evidence.json stable-discovery
+          if ($LASTEXITCODE -ne 0) { throw 'Real Stable-to-Preview discovery failed' }
+          $receipt=Get-Content preview-update-evidence.json -Raw | ConvertFrom-Json
+          if (!$receipt.pass -or !$receipt.stableDiscovery -or !$receipt.explicitPreviewConsent -or !$receipt.explicitPreviewCancellation -or !$receipt.consentEvidence.attempted -or !$receipt.realButton -or !$receipt.allSha256) { throw 'Missing real one-click discovery proof' }
       - name: Record zero rebuild delivery evidence
         if: success()
         shell: pwsh
