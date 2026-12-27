@@ -38,6 +38,28 @@ if ($q.version -eq '0.1.24') {
   $run=Api "actions/runs/$($check.id)"
   if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $check.sha -or $run.event -ne $check.event -or ($run.path -split '@')[0] -ne $check.path) { throw "Exact v0.1.24 CI run mismatch $($check.id)" }
  }
+} elseif ($q.version -eq '0.1.25') {
+ # Exactly three distinct, independently PASSing evidence runs:
+ # 1. accepted PR product regression (physical Windows candidate)
+ # 2. merge-to-main full product regression with an identical Git tree
+ # 3. Windows read-only exact-candidate Preview/manifest preflight
+ # No Studio Production SKIPPED runs are accepted as PASS.
+ $head='a8bb8ff768f1430554f94899d99a97aacd87915a'
+ $merged='93f9c9c30c6a6d0d1ed4e54ed08d4e23160e49a4'
+ $tree='b10cb3d076a2fe261dd7a70a07d8a4c2cfff899e'
+ $acceptedExe='67d3b848d8ee1044bb2c9640b4abbde06e9a8b8012c175322912024034792519'
+ $expectedRuns=@(
+  @{id=52006621228;sha=$head;event='pull_request';path='.github/workflows/portable-next.yml'},
+  @{id=52009028449;sha=$merged;event='push';path='.github/workflows/portable-next.yml'},
+  @{id=52105413459;sha='48706704e2ea42109719b1ebf27698afd3550d2b';event='push';path='.github/workflows/preview-0125-preflight.yml'}
+ )
+ if ($q.sourceSha -ne $head -or $q.mainSha -ne $merged -or $q.exeSha256 -ne $acceptedExe -or @($q.runs).Count -ne 3) { throw 'v0.1.25 release request is not the Windows-accepted candidate' }
+ if (@(Compare-Object @($q.runs | Sort-Object) @($expectedRuns | ForEach-Object { $_.id } | Sort-Object)).Count -ne 0) { throw 'Unexpected v0.1.25 release CI runs' }
+ if ((Api "git/commits/$head").tree.sha -ne $tree -or (Api "git/commits/$merged").tree.sha -ne $tree -or (Api 'git/ref/heads/main').object.sha -ne $merged) { throw 'v0.1.25 accepted and main source trees differ, or main moved' }
+ foreach($check in $expectedRuns) {
+  $run=Api "actions/runs/$($check.id)"
+  if($run.conclusion -ne 'success' -or $run.head_repository.full_name -ne $repo -or $run.head_sha -ne $check.sha -or $run.event -ne $check.event -or ($run.path -split '@')[0] -ne $check.path) { throw "Exact v0.1.25 CI run mismatch $($check.id)" }
+ }
 } else {
  foreach($id in $q.runs) {
   $run=Api "actions/runs/$id"
