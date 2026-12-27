@@ -11,7 +11,7 @@
     52108157365,
     52109170277
   ],
-  "publish": false,
+  "publish": true,
   "previewManifestSha256": "27f0fefab7bc632c8a951d227751723ffb9c356884d9a433b0a032f02ebad16c",
   "previewId": 491240609
 }
