@@ -1,6 +1,16 @@
 # drmBuildManager — Product First
 
-## Актуальное состояние — 27.12.2026
+## Актуальное состояние — 27.12.2026 (Preview v0.1.27)
+
+**Physical One Click Update — PASS.** Владелец подтвердил: «обновился кнопкой до 1.27». Подтверждение относится к обновлению, не к отдельным замерам производительности, памяти или сборке Studio.
+
+- [Preview v0.1.27](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview) опубликован; Stable v0.1.25 неизменен, SHA-256 4/4 файлов Stable сохранены.
+- [PR60](https://github.com/dreamkinRU/drmBuildManager/pull/60) и [PR61](https://github.com/dreamkinRU/drmBuildManager/pull/61) MERGED; продуктовый main `6bd40689e8d5e020ae06627c4b0cf9848436b70d`.
+- [Fast Integration](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52128448539), [Fast Release Gate](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52132939586), [Release-only](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52133262413) — PASS. Zero Rebuild, сетевое обновление через WebView2 и перезапуск — PASS.
+- [Принятый EXE](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52128448539/artifacts/17984056091), SHA-256 `107742bddaeec57ea0a44e30c915d3ffa2404c77207d8a44a4d9f82b19a50cc2`; [доказательства доставки](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52133262413/artifacts/17985207388).
+- Приёмка кнопочного обновления CLOSED. Успешные тесты не повторять. Stable Promotion только по отдельному разрешению владельца. Универсализация теста обнаружения Preview остаётся открытой задачей.
+
+## Предыдущий снимок — 27.12.2026 (v0.1.25)
 
 **Stable и Preview v0.1.25 опубликованы; релизный этап CLOSED, физическая приёмка владельцем на Windows 10 — PASS 5/5.**
 
