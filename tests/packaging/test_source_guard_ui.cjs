@@ -213,4 +213,7 @@ test('Compiler display drops Cargo bookkeeping and keeps C++ diagnostics and pro
  assert.equal(clean(prefix+'PATH = Some(C:\\tools)'),'');
  assert.equal(clean(prefix+'\x1b[33mwrapper.cpp(28): warning C4530: Ошибка\x1b[0m'),'wrapper.cpp(28): warning C4530: Ошибка');
  assert.equal(clean(prefix+'[36/461] Generate vulkan shaders'),'[36/461] Generate vulkan shaders');
+ assert.equal(clean(prefix+'granite-swa.cpp(37): note: �. ��뫪� "Model"'),'granite-swa.cpp(37): note: текст повреждён до получения Builder · "Model"');
+ assert.equal(clean('file.cpp(42): note: см. ссылку'),'file.cpp(42): note: см. ссылку');
+ assert.equal(clean('file.cpp(42): error C1234: �'),'file.cpp(42): error C1234: �');
 });

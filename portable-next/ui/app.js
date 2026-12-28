@@ -10,6 +10,12 @@ function cleanCompilerOutput(message){
   const text=line.replace(/^\s*\[llama-cpp-sys-2\s+[^\]]+\]\s*/,'');
   if(/^cargo::?rerun-if-(?:env-)?changed=/.test(text))return '';
   if(text!==line && /^[A-Z0-9_]+ = (?:Some\(.*\)|None)\s*$/.test(text))return '';
+  // В исходном файле журнала остаётся строка от Cargo без изменений.
+  const note=text.match(/^(.*\(\d+(?:,\d+)?\):\s*note:\s*)(.*)$/i);
+  if(note && note[2].includes('\uFFFD')){
+   const names=note[2].match(/"[^"\uFFFD]+"|'[^'\uFFFD]+'/g)||[];
+   return note[1]+'текст повреждён до получения Builder'+(names.length?' · '+names.join(' '):'');
+  }
   return text;
  }).filter(Boolean).join('\n');
 }

@@ -1276,6 +1276,72 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     result
 }
 type Reporter=Arc<dyn Fn(&str,String,usize)+Send+Sync>;
+
+#[cfg(windows)]
+fn utf8_native_command(exe:&Path,args:&[String])->Option<Command>{
+    use std::os::windows::process::CommandExt;
+    // Только простые токены закреплённого профиля. Остальные запускаются напрямую.
+    if !exe.is_absolute() || exe.to_str()?.contains(['"', '\r','\n']) ||
+        args.iter().any(|a| a.is_empty() || !a.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-_.:,/\\=".contains(&b))) {
+        return None;
+    }
+    let system=PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
+    let mut cmd=Command::new(system.join("cmd.exe"));
+    cmd.env("DBM_NATIVE_PROGRAM",exe).env("DBM_CHCP",system.join("chcp.com"));
+    // Отдельная скрытая консоль Job. Смена страницы до Cargo и захвата вывода cc-rs.
+    cmd.args(["/d","/v:off","/s","/c"]).raw_arg(format!(
+        r#"""%DBM_CHCP%" 65001 >nul && "%DBM_NATIVE_PROGRAM%" {}""#,args.join(" ")));
+    Some(cmd)
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn native_console_utf8_before_capture(){
+    use std::os::windows::process::CommandExt;
+    let exe=PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/chcp.com");
+    assert!(utf8_native_command(&exe,&["a&b".into()]).is_none());
+    let out=utf8_native_command(&exe,&[]).unwrap().creation_flags(0x08000000).output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("65001"),"{out:?}");
+}
+
+type NinjaObjects=std::collections::BTreeMap<(PathBuf,String),String>;
+fn collect_objects(dir:&Path,log:&str,objects:&mut NinjaObjects){
+    for line in log.lines(){
+        let mut fields=line.split('\t');
+        if let (Some(path),Some(_))=(fields.nth(3),fields.next()){
+            if path.ends_with(".obj") || path.ends_with(".o"){
+                objects.insert((dir.to_owned(),path.to_owned()),line.to_owned());
+            }
+        }
+    }
+}
+fn ninja_objects(target:&Path)->Option<NinjaObjects>{
+    let mut objects=NinjaObjects::new();
+    for dir in native_build_entries(target).ok()?{
+        let file=dir.join("out/build/.ninja_log");
+        match std::fs::read_to_string(file){
+            Ok(log)=>collect_objects(&dir,&log,&mut objects),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
+            Err(_)=>return None,
+        }
+    }
+    Some(objects)
+}
+fn object_delta(old:&NinjaObjects,new:&NinjaObjects)->usize{
+    new.iter().filter(|(k,v)|old.get(*k)!=Some(*v)).count()
+}
+#[test]
+fn ninja_tracks_last_object_even_after_compaction(){
+    let mut old=NinjaObjects::new();
+    let dir=Path::new("worker");
+    collect_objects(dir,"0\t2\t1\ta.cpp.obj\tabc\n1\t3\t2\ta.cpp.obj\tabc\n2\t3\t4\tx.lib\tabc",&mut old);
+    let mut new=NinjaObjects::new();
+    collect_objects(dir,"1\t3\t2\ta.cpp.obj\tabc",&mut new);
+    assert_eq!(object_delta(&old,&new),0);
+    collect_objects(dir,"1\t3\t9\ta.cpp.obj\tabc\n3\t5\t8\tb.cpp.obj\tdef",&mut new);
+    assert_eq!(object_delta(&old,&new),2);
+}
+
 fn decode_output(bytes:&[u8])->String{
     let trimmed=|s:&str|s.trim_end().to_string();
     match std::str::from_utf8(bytes){
@@ -2282,10 +2348,27 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     if !result.status.success(){return Err("Native Doctor: ninja --version failed".into())}
                     report("info",format!("Native Doctor: Ninja {} at {}; CMake {}",decode_output(&result.stdout).trim(),ninja.display(),cmake.display()),i+1);
                 }
-                let mut cmd=Command::new(&executable);
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
                 let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
-                cmd.args(args).current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
+                let native=step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL");
+                let target=step.env.get("CARGO_TARGET_DIR").filter(|_|native).map(|p|cwd.join(p));
+                let before=target.as_deref().and_then(ninja_objects);
+                if let Some(old)=&before{
+                    report("info",format!("Ninja · записей объектов до запуска: {}",old.len()),i+1);
+                }
+                let mut args=args;
+                if native{args.push("-vv".to_string());}
+                let direct=||{let mut c=Command::new(&executable);c.args(&args);c};
+                #[cfg(windows)]
+                let mut cmd=if native{
+                    if let Some(c)=utf8_native_command(&executable,&args){
+                        report("info","MSVC · консоль UTF-8 до запуска Cargo".into(),i+1);
+                        c
+                    }else{direct()}
+                }else{direct()};
+                #[cfg(not(windows))]
+                let mut cmd=direct();
+                cmd.current_dir(external_path(&cwd)).stdout(Stdio::piped()).stderr(Stdio::piped());
                 // Scope the watchdog to dependency installation; never time-limit Rust builds.
                 let npm_ci=step.executable=="npm" && step.args.first().map(String::as_str)==Some("ci");
                 if npm_ci{
@@ -2320,7 +2403,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     #[cfg(windows)]
                     cmd.env("VSLANG","1033");
                     cmd.env("CARGO_TERM_COLOR","never");
-                    cmd.arg("-vv"); // Cargo otherwise hides failing native build-script stdout.
+
                     cmd.env("CARGO_BUILD_JOBS",&jobs).env("NUM_JOBS",&jobs).env("CMAKE_BUILD_PARALLEL_LEVEL",&jobs).env("CMAKE_BUILD_VERBOSE","1");
                     cmd.env_remove("CARGO_MAKEFLAGS").env_remove("MAKEFLAGS").env_remove("MFLAGS");
                     report("info",format!("Native build: Cargo / CMake jobs={jobs}"),i+1);
@@ -2416,6 +2499,13 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 #[cfg(windows)]
                 drop(job);
                 let _=out_thread.join();let _=err_thread.join();
+                if let Some(path)=target.as_deref(){
+                    let message=match (before,ninja_objects(path)){
+                        (Some(old),Some(new)) if !new.is_empty()=>format!("Ninja · новых или обновлённых объектов: {} · записей после сборки: {}",object_delta(&old,&new),new.len()),
+                        _=>"Ninja · нет полных данных .ninja_log для сравнения".to_string()
+                    };
+                    report("info",message,i+1);
+                }
                 if !status.success(){
                     if step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
                         report("info","Native build failed; Cargo build-script diagnostics follow (cache preserved).".into(),i+1);
