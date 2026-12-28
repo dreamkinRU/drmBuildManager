@@ -70,13 +70,14 @@ class RebindTests(unittest.TestCase):
             a=pub.rows(self.restored)[n];a['id']+=100;a['created_at']='rollback';a['updated_at']='rollback'
         marker=f'protected-stable-run:{pub.RESTORE_RUN}:1;plan:{pub.PLAN_RUN};source:{p.SOURCE}'
         self.rollback={'pass':True,'planRun':pub.PLAN_RUN,'backupArtifact':pub.BACKUP_ID,'transaction':marker,'sha256':{n:pub.digest(b) for n,b in self.baseline.items()}}
-        self.failure={'pass':False,'mode':'actual-button','sourceSha':p.SOURCE,'from':'0.1.27','to':'0.1.29','error':'actual update confirmation or process exit timed out: '+c.MESSAGE+' Установить обновление Отмена обновления'}
+        self.log=('Stable confirmation contract PASS: 1 exact logged dialog, 8 rejected variants\n'
+                  'ERR_MODULE_NOT_FOUND: Cannot find module update-e2e-env.mjs\n').encode()
         self.steps=[{'name':n,'status':'completed','conclusion':'success'} for n in ('Restore interrupted transaction if runner remains available','Run actions/upload-artifact@v4')]
         self.job={'name':'protected-publish','id':pub.RESTORE_JOB,'steps':self.steps}
     def evidence(self,extra=False):
         b=io.BytesIO()
         with zipfile.ZipFile(b,'w') as z:
-            z.writestr('rollback.json',json.dumps(self.rollback));z.writestr('stable-update-evidence.json',json.dumps(self.failure))
+            z.writestr('rollback.json',json.dumps(self.rollback))
             if extra:z.writestr('transaction.json','{}')
         return b.getvalue()
     def verify(self,*,check_live=True,live=None,extra=False,pinned=None,run_snapshot=None,artifact_change=None):
@@ -88,8 +89,8 @@ class RebindTests(unittest.TestCase):
         if live is not None:d['releases/tags/latest']=live
         elif check_live:d['releases/tags/latest']=self.restored
         snap=self.restored if run_snapshot is None else run_snapshot
-        with patch.object(pub,'verify_failed_run',return_value=pub.RESTORE_HEAD),patch.object(pub,'read_restored_snapshot',return_value=snap),patch.object(pub,'RESTORE_SHA',pub.digest(payload)),patch.object(pub,'RESTORE_SIZE',len(payload)),patch.object(pub,'RESTORED_SNAPSHOT_SHA',pinned or pub.snapshot_sha(snap)):
-            return pub.verify_restored_baseline(d.__getitem__,lambda _:payload,self.old,self.baseline,check_live=check_live)
+        with patch.object(pub,'verify_failed_run',return_value=pub.RESTORE_HEAD),patch.object(pub,'read_restored_snapshot',return_value=snap),patch.object(pub,'RESTORE_SHA',pub.digest(payload)),patch.object(pub,'RESTORE_SIZE',len(payload)),patch.object(pub,'RESTORE_LOG_SHA',pub.digest(self.log)),patch.object(pub,'RESTORE_LOG_SIZE',len(self.log)),patch.object(pub,'RESTORED_SNAPSHOT_SHA',pinned or pub.snapshot_sha(snap)):
+            return pub.verify_restored_baseline(d.__getitem__,lambda _:payload,lambda _:self.log,self.old,self.baseline,check_live=check_live)
     def test_rebind_exact_and_rollback_without_live_baseline(self):
         self.assertEqual(self.verify(),self.restored)
         # Mid-transaction recovery must bind the same original proof, not current mixed assets.
@@ -119,8 +120,12 @@ class RebindTests(unittest.TestCase):
     def test_missing_successful_restore_step_rejected(self):
         self.steps[0]['conclusion']='failure'
         with self.assertRaisesRegex(ValueError,'Missing rollback step'):self.verify()
+    def test_missing_module_log_required(self):
+        self.log=b'Stable confirmation contract PASS; different failure'
+        with self.assertRaisesRegex(ValueError,'Unexpected rollback failure log'):self.verify()
     def test_original_request_cannot_publish_again(self):
-        with self.assertRaises(ValueError):pub.validate_request(pub.ORIGINAL_PUBLISH_REQUEST)
+        for q in (pub.ORIGINAL_PUBLISH_REQUEST,pub.RESTORE_REQUEST):
+            with self.subTest(request=q['evidence'].get('restoredRun')),self.assertRaises(ValueError):pub.validate_request(q)
         pub.validate_request(pub.PUBLISH_REQUEST)
         q={**pub.PUBLISH_REQUEST,'publish':False,'evidence':{**pub.PUBLISH_REQUEST['evidence'],'mode':pub.RECOVERY_MODE,'failedRun':pub.RESTORE_RUN}}
         with self.assertRaises(ValueError):pub.recovery_request(q)

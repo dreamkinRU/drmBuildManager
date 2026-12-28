@@ -142,6 +142,13 @@ class RequestTests(unittest.TestCase):
         for q in (p.REQUEST,{**pub.PUBLISH_REQUEST,'publish':False},{**pub.PUBLISH_REQUEST,'publish':1}):
             with self.assertRaises(ValueError):pub.validate_request(q)
         pub.validate_request(pub.PUBLISH_REQUEST)
+    def test_prepared_request_is_inactive(self):
+        path=Path(__file__).resolve().parents[2]/'release/stable-protected-publish.example.json'
+        q=pub.json_read(path.read_bytes())
+        self.assertEqual(q,{**pub.PUBLISH_REQUEST,'publish':False})
+        with self.assertRaises(ValueError):pub.validate_request(q)
+        active=pub.json_read((path.parent/'stable-request.json').read_bytes())
+        self.assertIs(active['publish'],False);self.assertNotEqual(active,q)
     def test_owner_guard(self):
         env={'GITHUB_REPOSITORY':p.REPO,'GITHUB_ACTOR':'dreamkinRU','GITHUB_TRIGGERING_ACTOR':'dreamkinRU','GITHUB_REF':'refs/heads/'+pub.BRANCH,'GITHUB_EVENT_NAME':'push','GITHUB_RUN_ATTEMPT':'1','GITHUB_SHA':'a'*40,'GITHUB_RUN_ID':'123'}
         pub.owner(env)
@@ -150,7 +157,7 @@ class RequestTests(unittest.TestCase):
     def test_recovery_requires_specific_failed_run(self):
         q={**pub.PUBLISH_REQUEST,'publish':False,'evidence':{**pub.PUBLISH_REQUEST['evidence'],'mode':pub.RECOVERY_MODE,'failedRun':123}}
         self.assertEqual(pub.recovery_request(q),123)
-        for run in (pub.PLAN_RUN,0,True,'123'):
+        for run in (pub.PLAN_RUN,pub.PREVIOUS_RESTORE_RUN,pub.RESTORE_RUN,0,True,'123'):
             with self.assertRaises(ValueError):pub.recovery_request({**q,'evidence':{**q['evidence'],'failedRun':run}})
         with self.assertRaises(ValueError):pub.recovery_request({**q,'publish':True})
     def test_failed_run_validation(self):
@@ -164,6 +171,16 @@ class RequestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Publication step did not fail'):pub.verify_failed_run(completed.__getitem__,123)
         for result in ('success','skipped','neutral'):
             with self.subTest(result=result),self.assertRaises(ValueError):pub.verify_failed_run(lambda path:{**run,'conclusion':result} if path=='actions/runs/123' else data[path],123)
+    def test_restore_run_requires_historical_request(self):
+        repo={'id':p.REPO_ID,'full_name':p.REPO};who={'login':'dreamkinRU'}
+        run={'id':pub.RESTORE_RUN,'head_sha':pub.RESTORE_HEAD,'head_branch':pub.BRANCH,'event':'push','path':'.github/workflows/stable-promotion.yml','workflow_id':467389486,'run_attempt':1,'status':'completed','conclusion':'failure','repository':repo,'head_repository':repo,'actor':who,'triggering_actor':who}
+        job={'total_count':1,'jobs':[{'name':'protected-publish','run_id':pub.RESTORE_RUN,'run_attempt':1,'head_sha':pub.RESTORE_HEAD,'conclusion':'failure','steps':[{'name':'Publish exact accepted Stable bytes and verify real update','conclusion':'failure'}]}]}
+        def data(request):
+            raw=json.dumps(request).encode();content={'encoding':'base64','size':len(raw),'content':base64.b64encode(raw).decode()}
+            return {f'actions/runs/{pub.RESTORE_RUN}':run,f'contents/release/stable-request.json?ref={pub.RESTORE_HEAD}':content,f'actions/runs/{pub.RESTORE_RUN}/jobs?per_page=100':job}
+        self.assertEqual(pub.verify_failed_run(data(pub.RESTORE_REQUEST).__getitem__,pub.RESTORE_RUN),pub.RESTORE_HEAD)
+        with self.assertRaisesRegex(ValueError,'Wrong original publication request'):
+            pub.verify_failed_run(data(pub.PUBLISH_REQUEST).__getitem__,pub.RESTORE_RUN)
     def test_plan_provenance(self):
         repo={'id':p.REPO_ID,'full_name':p.REPO};who={'login':'dreamkinRU'}
         run={'id':pub.PLAN_RUN,'head_sha':pub.PLAN_SHA,'head_branch':pub.BRANCH,'event':'push','path':'.github/workflows/stable-promotion.yml','workflow_id':467389486,'run_attempt':1,'status':'completed','conclusion':'success','repository':repo,'head_repository':repo,'actor':who,'triggering_actor':who}
@@ -178,6 +195,7 @@ class RequestTests(unittest.TestCase):
                 with self.assertRaises(ValueError):pub.verify_plan(bad.__getitem__,lambda i:b'zip')
     def test_transport_refuses_foreign_asset_and_profile(self):
         fake=FakeRemote();remote=pub.Remote('test-token')
+        with self.assertRaisesRegex(ValueError,'Unapproved job log'):remote.job_logs(123)
         with patch.object(remote,'get',side_effect=fake.get),patch.object(remote,'_request') as request:
             foreign=pub.rows(fake.preview)['drmbuildmanager.exe']
             with self.assertRaisesRegex(ValueError,'CAS'):remote.delete(foreign)

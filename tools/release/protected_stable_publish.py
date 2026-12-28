@@ -28,14 +28,23 @@ BACKUP_ID = 18040125335
 BACKUP_SHA = '71706b6bb1c8bbbb22233dfce22f878bb89b1a4784be0408b47cf2381564cb7d'
 BACKUP_SIZE = 2962823
 BACKUP_NAME = 'stable-backup-52269132379-1'
-RESTORE_RUN = 52271923949
-RESTORE_HEAD = '042bc03b498b09c10aa454036bfdc7706982b9be'
-RESTORE_JOB = 161650907694
-RESTORE_ARTIFACT = 18039808896
-RESTORE_SHA = '552bfc1db98d69d6fa92d53247b602fdaa2cc8fa7b96161f7bea328c249630d7'
-RESTORE_SIZE = 1509
-RESTORE_NAME = 'protected-stable-publication-evidence-52271923949-1'
-RESTORED_SNAPSHOT_SHA = '6d3494568b5d981edbf832901d5d5f6197bed054acbdc6c78e7fdace0b2a8181'
+RESTORE_RUN = 52280667336
+RESTORE_HEAD = '8aacf92c8a45a5a9859376660b3ba4959ee4e052'
+RESTORE_JOB = 161680014300
+RESTORE_ARTIFACT = 18043283908
+RESTORE_SHA = '07f3227ef6d85c3c54dc9673643f7d28460ad91b5c38ca4bc7d6dc6ff8916d75'
+RESTORE_SIZE = 501
+RESTORE_NAME = 'protected-stable-publication-evidence-52280667336-1'
+RESTORE_ARTIFACT_FILES = {'rollback.json'}
+RESTORE_LOG_SHA = '8860df947c49be93d28d939369894a37d18c848c37de1c177764f47f94b60add'
+RESTORE_LOG_SIZE = 28710
+RESTORE_LOG_SIGNATURES = ('Stable confirmation contract PASS: 1 exact logged dialog, 8 rejected variants',
+                          'ERR_MODULE_NOT_FOUND','Cannot find module','update-e2e-env.mjs')
+RESTORED_SNAPSHOT_SHA = '970fa31655376013672473c53d4ad3bf4197c06f5bbc9037c52cbf2dde997b44'
+PREVIOUS_RESTORE_RUN = 52271923949
+PREVIOUS_RESTORE_ARTIFACT = 18039808896
+PREVIOUS_RESTORE_SHA = '552bfc1db98d69d6fa92d53247b602fdaa2cc8fa7b96161f7bea328c249630d7'
+PREVIOUS_RESTORED_SNAPSHOT_SHA = '6d3494568b5d981edbf832901d5d5f6197bed054acbdc6c78e7fdace0b2a8181'
 STABLE = p.REQUEST['stableId']
 PREVIEW = p.REQUEST['previewId']
 CHANGED = ('drmbuildmanager.exe', 'update.json')  # manifest LAST
@@ -46,9 +55,13 @@ UPLOAD = f'https://uploads.github.com/repos/{p.REPO}/releases/{STABLE}/assets'
 BRANCH = 'release/stable-promotion'
 ORIGINAL_PUBLISH_REQUEST = {**p.REQUEST, 'publish': True, 'evidence': {**p.REQUEST['evidence'], 'mode': MODE,
                    'preflightRun': PLAN_RUN, 'backupArtifact': BACKUP_ID, 'backupSha256': BACKUP_SHA}}
-PUBLISH_REQUEST = {**ORIGINAL_PUBLISH_REQUEST, 'evidence': {**ORIGINAL_PUBLISH_REQUEST['evidence'],
+RESTORE_REQUEST = {**ORIGINAL_PUBLISH_REQUEST, 'evidence': {**ORIGINAL_PUBLISH_REQUEST['evidence'],
+                   'restoredRun': PREVIOUS_RESTORE_RUN, 'rollbackArtifact': PREVIOUS_RESTORE_ARTIFACT,
+                   'rollbackSha256': PREVIOUS_RESTORE_SHA,
+                   'restoredSnapshotSha256': PREVIOUS_RESTORED_SNAPSHOT_SHA}}
+PUBLISH_REQUEST = {**RESTORE_REQUEST, 'evidence': {**RESTORE_REQUEST['evidence'],
                    'restoredRun': RESTORE_RUN, 'rollbackArtifact': RESTORE_ARTIFACT, 'rollbackSha256': RESTORE_SHA,
-                   'restoredSnapshotSha256': RESTORED_SNAPSHOT_SHA}}
+                   'rollbackLogSha256': RESTORE_LOG_SHA, 'restoredSnapshotSha256': RESTORED_SNAPSHOT_SHA}}
 PLAN_JOBS = {
     'preflight': (161641444867, 'success', ('Parse promotion script before any remote release access', 'Run ./tools/release/promote-stable.ps1', 'Run actions/upload-artifact@v4')),
     'verify-backup': (161641753066, 'success', ('Run actions/download-artifact@v4', 'Run ./tests/packaging/verify-update-manifest.ps1 -Destination durable-backup/baseline-channel', 'Isolated rollback regression')),
@@ -190,6 +203,13 @@ class Remote:
     def artifact(self,aid):
         require(aid in (BACKUP_ID,p.PRODUCER_ARTIFACT,p.DELIVERY_ARTIFACT,RESTORE_ARTIFACT),'Unapproved archive')
         return p.gh_get(f'actions/artifacts/{aid}/zip')
+
+    def job_logs(self,jid):
+        require(jid==RESTORE_JOB,'Unapproved job log')
+        result=subprocess.run(['gh','api','--allow-escape-sequences','--method','GET',f'repos/{p.REPO}/actions/jobs/{jid}/logs'],
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90,check=False)
+        require(result.returncode==0,'GitHub GET failed: job logs')
+        return result.stdout
 
     def download(self,a):
         require(a['name'] in NAMES and type(a['id']) is int and a['id']>0,'Invalid download')
@@ -338,7 +358,7 @@ class Transaction:
 def load_transaction(remote,env,root):
     j=json_read((root/'transaction.json').read_bytes())
     old,baseline=verify_plan(remote.get,remote.artifact)
-    old=verify_restored_baseline(remote.get,remote.artifact,old,baseline,check_live=False)
+    old=verify_restored_baseline(remote.get,remote.artifact,remote.job_logs,old,baseline,check_live=False)
     candidate={n:(root/'candidate'/n).read_bytes() for n in NAMES}
     t=Transaction(remote,env,old,baseline,j['preview'],candidate,root)
     require(j['head']==env['GITHUB_SHA'] and j['marker']==t.marker and j['old']==old,'Recovery journal identity mismatch')
@@ -347,7 +367,7 @@ def load_transaction(remote,env,root):
 
 def recovery_request(q):
     failed=q.get('evidence',{}).get('failedRun')
-    require(type(failed) is int and failed>0 and failed not in (PLAN_RUN,RESTORE_RUN),'Explicit new failed publication run required')
+    require(type(failed) is int and failed>0 and failed not in (PLAN_RUN,PREVIOUS_RESTORE_RUN,RESTORE_RUN),'Explicit new failed publication run required')
     expected={**PUBLISH_REQUEST,'publish':False,'evidence':{**PUBLISH_REQUEST['evidence'],'mode':RECOVERY_MODE,'failedRun':failed}}
     require(p.same(q,expected),'Exact owner recovery request required')
     return failed
@@ -367,7 +387,7 @@ def verify_failed_run(api,run_id):
     require(req.get('encoding')=='base64' and 0<req.get('size',0)<=65536,'Missing failed publication request')
     request=json_read(base64.b64decode(req['content']))
     if run_id==RESTORE_RUN:
-        require(sha==RESTORE_HEAD and p.same(request,ORIGINAL_PUBLISH_REQUEST),'Wrong original publication request')
+        require(sha==RESTORE_HEAD and p.same(request,RESTORE_REQUEST),'Wrong original publication request')
     else:
         validate_request(request)
     d=api(f'actions/runs/{run_id}/jobs?per_page=100')
@@ -388,7 +408,7 @@ def read_restored_snapshot():
     return json_read(Path(__file__).with_name('stable-restored-baseline.json').read_bytes())
 
 
-def verify_restored_baseline(api,archive,old,baseline,*,check_live):
+def verify_restored_baseline(api,archive,logs,old,baseline,*,check_live):
     """Treat only the proven rollback as a rebind, not as evidence of a new build.
 
     Original durable backup remains the source of restore bytes. The two asset
@@ -413,14 +433,15 @@ def verify_restored_baseline(api,archive,old,baseline,*,check_live):
     require(len(payload)==RESTORE_SIZE and digest(payload)==RESTORE_SHA,'Rollback ZIP bytes mismatch')
     with zipfile.ZipFile(io.BytesIO(payload)) as z:
         entries=z.infolist()
-        require(len(entries)==2 and set(z.namelist())=={'rollback.json','stable-update-evidence.json'} and all(0<e.file_size<=65536 for e in entries),'Incomplete or unresolved rollback evidence')
-        rollback=json_read(z.read('rollback.json'));e=json_read(z.read('stable-update-evidence.json'))
+        require(len(entries)==len(RESTORE_ARTIFACT_FILES) and set(z.namelist())==RESTORE_ARTIFACT_FILES and all(0<e.file_size<=65536 for e in entries),'Incomplete or unresolved rollback evidence')
+        rollback=json_read(z.read('rollback.json'))
     marker=f'protected-stable-run:{RESTORE_RUN}:1;plan:{PLAN_RUN};source:{p.SOURCE}'
     require(rollback.get('pass') is True and p.same([rollback.get(k) for k in ('planRun','backupArtifact','transaction','sha256')],
             [PLAN_RUN,BACKUP_ID,marker,{n:digest(b) for n,b in baseline.items()}]),'Rollback proof mismatch')
-    require(e.get('pass') is False and p.same([e.get(k) for k in ('mode','sourceSha','from','to')],
-            ['actual-button',p.SOURCE,'0.1.27','0.1.29']) and 'actual update confirmation or process exit timed out' in e.get('error','')
-            and confirmation.MESSAGE in e['error'] and 'Установить обновление' in e['error'] and 'Отмена обновления' in e['error'],'Unexpected failed acceptance evidence')
+    log=logs(RESTORE_JOB)
+    require(len(log)==RESTORE_LOG_SIZE and digest(log)==RESTORE_LOG_SHA,'Rollback log bytes mismatch')
+    text=log.decode('utf-8-sig')
+    require(all(signature in text for signature in RESTORE_LOG_SIGNATURES),'Unexpected rollback failure log')
     restored=read_restored_snapshot()
     require(snapshot_sha(restored)==RESTORED_SNAPSHOT_SHA,'Restored fingerprint pin mismatch')
     require({k:v for k,v in restored.items() if k not in ('assets','updated_at')}=={k:v for k,v in old.items() if k not in ('assets','updated_at')},'Restored release metadata differs')
@@ -442,7 +463,7 @@ def recover_remote(r,env,q,root):
     sha=verify_failed_run(r.get,failed)
     require(r.get('git/ref/heads/'+BRANCH)['object']['sha']==env['GITHUB_SHA'],'Recovery branch moved')
     old,baseline=verify_plan(r.get,r.artifact)
-    old=verify_restored_baseline(r.get,r.artifact,old,baseline,check_live=False)
+    old=verify_restored_baseline(r.get,r.artifact,r.job_logs,old,baseline,check_live=False)
     # Recovery uses the signed-off candidate fingerprints only to identify the
     # failed Stable transaction; neither reads nor writes the public Preview.
     failed_env={**env,'GITHUB_RUN_ID':str(failed),'GITHUB_RUN_ATTEMPT':'1','GITHUB_SHA':sha}
@@ -469,7 +490,7 @@ def main():
     require(not (args.root/'transaction.json').exists(),'Unresolved transaction')
     confirmation.check_contract()
     old,baseline=verify_plan(r.get,r.artifact)
-    old=verify_restored_baseline(r.get,r.artifact,old,baseline,check_live=True)
+    old=verify_restored_baseline(r.get,r.artifact,r.job_logs,old,baseline,check_live=True)
     prev=r.get('releases/tags/preview');candidate=download_payload(r,prev)
     candidate_check(candidate,baseline)
     require(subprocess.check_output(['git','-C',str(args.source),'rev-parse','HEAD'],text=True).strip()==p.SOURCE,'Wrong acceptance source')
