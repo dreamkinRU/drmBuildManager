@@ -129,8 +129,12 @@ try {
     Copy-Item (Join-Path $successRoot 'drmbuildmanager.exe') (Join-Path $partialRoot 'drmbuildmanager.exe') -Force
     Remove-Item (Join-Path $partialStage 'new/drmbuildmanager.exe'),(Join-Path $partialStage 'new/profiles/drmbuildmanager/profile.json') -Force
     Set-HelperEnvironment $partialRoot $partialStage 'profiles/drmllmstudio/profile.json'
+    $env:DBM_CI_JOURNAL_EVIDENCE = Join-Path $temp 'partial-journal.json'
     & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw)
-    Assert-Contract ($LASTEXITCODE -eq 0) 'Profile-only update failed'
+    $partialExit = $LASTEXITCODE
+    [IO.File]::WriteAllText((Join-Path $temp 'partial-journal.release'), 'done')
+    Remove-Item Env:DBM_CI_JOURNAL_EVIDENCE -ErrorAction SilentlyContinue
+    Assert-Contract ($partialExit -eq 0) 'Profile-only update failed'
     Assert-Contract ((Get-FileHash (Join-Path $partialRoot 'drmbuildmanager.exe')).Hash -eq $expectedHash) 'Unchanged EXE changed'
     Assert-Contract ((Get-Content (Join-Path $partialRoot 'profiles/drmbuildmanager/profile.json') -Raw) -eq 'old-self-partial') 'Unchanged self profile changed'
     Assert-Contract ((Get-Content (Join-Path $partialRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'new-studio-partial') 'Changed Studio profile not replaced'
