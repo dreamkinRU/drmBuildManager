@@ -14,6 +14,26 @@ try {
     $env:CI = 'true'
     $env:DBM_CI_VERSION_CASE = 'false'
     $env:DBM_CI_CAPTURE = $null
+    # Проверяем реальное раскрытие панели до публикации, без установки обновлений.
+    $env:DBM_CONFIG_DIR = Join-Path $out 'uia-panel-config'
+    New-Item -ItemType Directory -Path $env:DBM_CONFIG_DIR -Force | Out-Null
+    $panelProcess = Start-Process -FilePath $app -WorkingDirectory (Split-Path $app) -PassThru
+    try {
+        $limit = [DateTime]::UtcNow.AddSeconds(60)
+        do {
+            Start-Sleep -Milliseconds 500
+            if ($panelProcess.HasExited) { throw 'Builder exited before panel acceptance' }
+            $raw = & powershell.exe -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'preview-uia.ps1') -Action ready -AppPid $panelProcess.Id
+            if ($LASTEXITCODE -ne 0) { throw 'Windows UIA panel check failed' }
+            $view = $raw | ConvertFrom-Json
+            if ($view.updateEnabled) { break }
+        } while ([DateTime]::UtcNow -lt $limit)
+        if (!$view.updateEnabled) { throw "Update panel unavailable: $raw" }
+        Write-Host 'PASS Windows PowerShell UIA update panel ready'
+    } finally {
+        if (!$panelProcess.HasExited) { $panelProcess.Kill(); $panelProcess.WaitForExit() }
+        $panelProcess.Dispose()
+    }
     foreach ($case in 'compiler','missing-output') {
         $dir = Join-Path $out "gui-negative-$case"
         $project = Join-Path $dir 'source'
