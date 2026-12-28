@@ -113,7 +113,11 @@ class GitHub:
         req = Request(url, data=data, method=method)
         # Do not forward the bearer token to a redirected CDN.
         req.add_unredirected_header("Authorization", "Bearer " + self.token)
-        req.add_header("Accept", "application/octet-stream" if raw else "application/vnd.github+json")
+        # Actions ZIP uses the REST media type to obtain a signed redirect.
+        # Release asset GET instead requires octet-stream to select binary bytes.
+        # "raw" controls response decoding, not the Actions endpoint's API media type.
+        action_zip = re.fullmatch(re.escape(API) + r"/actions/artifacts/[1-9][0-9]*/zip", url)
+        req.add_header("Accept", "application/octet-stream" if raw and not action_zip else "application/vnd.github+json")
         req.add_header("X-GitHub-Api-Version", "2022-11-28")
         req.add_header("User-Agent", "drmBuildManager-protected-preview")
         if data is not None:

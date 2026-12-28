@@ -119,7 +119,7 @@ class Response(io.BytesIO):
 
 class HttpTests(unittest.TestCase):
     def test_errors_propagate_without_retry_or_mutation(self):
-        for status in (401,403,404,429,500,502,503):
+        for status in (401,403,404,415,429,500,502,503):
             with self.subTest(status=status):
                 error = HTTPError(m.API+"/actions/artifacts/1/zip",status,"injected",{},None)
                 with patch.object(m,"build_opener") as opener:
@@ -137,10 +137,33 @@ class HttpTests(unittest.TestCase):
                     self.assertEqual(m.GitHub("fake",True).request("/actions/artifacts/1/zip",raw=True),b"zip")
                     req = opener.return_value.open.call_args.args[0]
                     self.assertEqual(req.get_header("Authorization"),"Bearer fake")
+                    self.assertEqual(req.get_header("Accept"),"application/vnd.github+json")
                     dest = m.SecureRedirect().redirect_request(req,None,status,"redirect",{},"https://cdn.example.invalid/blob")
                     self.assertIsNone(dest.get_header("Authorization"))
                     self.assertEqual(dest.get_method(),"GET")
-                    self.assertEqual(dest.get_header("Accept"),"application/octet-stream")
+                    self.assertEqual(dest.get_header("Accept"),"application/vnd.github+json")
+
+    def test_api_download_media_types_are_endpoint_specific(self):
+        # Reproduce the live 415: the Actions API rejects octet-stream on
+        # /zip, whereas binary release assets need precisely octet-stream.
+        rows = [
+            ("/actions/artifacts/18027391566/zip",True,"application/vnd.github+json",b"zip"),
+            (m.API+"/actions/artifacts/18027391566/zip",True,"application/vnd.github+json",b"zip"),
+            ("/releases/assets/957022707",True,"application/octet-stream",b"exe"),
+            ("/actions/artifacts/18027391566",False,"application/vnd.github+json",b'{"id":18027391566}'),
+            ("/releases/assets/957022707",False,"application/vnd.github+json",b'{"id":957022707}'),
+        ]
+        for path,raw,accept,body in rows:
+            with self.subTest(path=path,raw=raw):
+                def endpoint(req,**kwargs):
+                    if req.get_header("Accept") != accept:
+                        raise HTTPError(req.full_url,415,"Unsupported Media Type",{},None)
+                    return Response(body,length=len(body))
+                with patch.object(m,"build_opener") as opener:
+                    opener.return_value.open.side_effect=endpoint
+                    result=m.GitHub("fake",True).request(path,raw=raw)
+                    self.assertEqual(result,body if raw else json.loads(body))
+                    self.assertEqual(opener.return_value.open.call_count,1)
 
     def test_insecure_or_mutating_redirect_refused(self):
         handler=m.SecureRedirect()
