@@ -1287,7 +1287,7 @@ fn utf8_native_command(exe:&Path,args:&[String])->Option<Command>{
     }
     let system=PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
     let mut cmd=Command::new(system.join("cmd.exe"));
-    cmd.env("DBM_NATIVE_PROGRAM",exe).env("DBM_CHCP",system.join("chcp.com"));
+    cmd.env("DBM_NATIVE_PROGRAM",exe.to_str()?.replace('/',r"\")).env("DBM_CHCP",system.join("chcp.com"));
     // Отдельная скрытая консоль Job. Смена страницы до Cargo и захвата вывода cc-rs.
     cmd.args(["/d","/v:off","/s","/c"]).raw_arg(format!(
         r#"""%DBM_CHCP%" 65001 >nul && "%DBM_NATIVE_PROGRAM%" {}""#,args.join(" ")));
@@ -1298,7 +1298,7 @@ fn utf8_native_command(exe:&Path,args:&[String])->Option<Command>{
 #[test]
 fn native_console_utf8_before_capture(){
     use std::os::windows::process::CommandExt;
-    let exe=PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/chcp.com");
+    let exe=PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("chcp.com");
     assert!(utf8_native_command(&exe,&["a&b".into()]).is_none());
     let out=utf8_native_command(&exe,&[]).unwrap().creation_flags(0x08000000).output().unwrap();
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("65001"),"{out:?}");
