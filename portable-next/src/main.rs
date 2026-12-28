@@ -1280,6 +1280,15 @@ fn decode_output(bytes:&[u8])->String{
     let trimmed=|s:&str|s.trim_end().to_string();
     match std::str::from_utf8(bytes){
         Ok(s)=>trimmed(s),
+        // OEM 866 использует 80..AF для русских букв, Windows-1251 — C0..FF.
+        // Сначала проверяем UTF-8, включая корректные пути и сообщения Cargo.
+        Err(_) if bytes.iter().filter(|&&b| (0x80..=0xaf).contains(&b) && b!=0xa8).count()
+            > bytes.iter().filter(|&&b| (0xc0..=0xdf).contains(&b) || b>=0xf2).count() => {
+            const OEM866: &str = "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмноп░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀рстуфхцчшщъыьэюяЁёЄєЇїЎў°∙·√№¤■ ";
+            trimmed(&bytes.iter().map(|&b| if b<128 { b as char } else {
+                OEM866.chars().nth((b-128) as usize).unwrap()
+            }).collect::<String>())
+        },
         Err(_)=>trimmed(&bytes.iter().map(|&b|match b{
             0xC0..=0xDF=>char::from_u32(0x0410+(b-0xC0)as u32).unwrap_or('\u{FFFD}'),
             0xE0..=0xFF=>char::from_u32(0x0430+(b-0xE0)as u32).unwrap_or('\u{FFFD}'),
@@ -1287,6 +1296,12 @@ fn decode_output(bytes:&[u8])->String{
             _=> b as char
         }).collect::<String>())
     }
+}
+#[test]
+fn compiler_log_encodings(){
+    assert_eq!(decode_output("Путь к файлу.cpp".as_bytes()),"Путь к файлу.cpp");
+    assert_eq!(decode_output(b"\x8e\xe8\xa8\xa1\xaa\xa0\r\n"),"Ошибка");
+    assert_eq!(decode_output(b"\xce\xf8\xe8\xe1\xea\xe0\r\n"),"Ошибка");
 }
 fn log_lines<R:std::io::Read>(reader:R,report:Reporter,step:usize,activity:Option<Arc<Mutex<std::time::Instant>>>){
     let mut buffered=BufReader::new(reader);
@@ -2300,6 +2315,11 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                         cmd.env("CARGO_TARGET_DIR",&absolute);
                         report("info",format!("Native Cargo target override: {}",absolute.display()),i+1);
                     }
+                    // cc-rs может необратимо заменить локальные байты на U+FFFD ещё до Cargo.
+                    // Запрашиваем ASCII-совместимые сообщения MSVC до запуска build scripts.
+                    #[cfg(windows)]
+                    cmd.env("VSLANG","1033");
+                    cmd.env("CARGO_TERM_COLOR","never");
                     cmd.arg("-vv"); // Cargo otherwise hides failing native build-script stdout.
                     cmd.env("CARGO_BUILD_JOBS",&jobs).env("NUM_JOBS",&jobs).env("CMAKE_BUILD_PARALLEL_LEVEL",&jobs).env("CMAKE_BUILD_VERBOSE","1");
                     cmd.env_remove("CARGO_MAKEFLAGS").env_remove("MAKEFLAGS").env_remove("MFLAGS");

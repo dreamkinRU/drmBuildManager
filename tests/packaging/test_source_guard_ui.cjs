@@ -205,3 +205,12 @@ test('Checking new revisions exposes the fetched SHA and does not change the loc
  assert.equal(h.calls.some(c=>c.name==='update_project'||c.name==='start_build'),false);
  assert.equal(h.confirmations.length,0);
 });
+
+test('Compiler display drops Cargo bookkeeping and keeps C++ diagnostics and progress',()=>{
+ const clean=vm.runInNewContext(source.slice(source.indexOf('function cleanCompilerOutput'),source.indexOf('function log(message)'))+';cleanCompilerOutput');
+ const prefix='[llama-cpp-sys-2 0.1.161] ';
+ assert.equal(clean(prefix+'cargo:rerun-if-changed=common.cpp'),'');
+ assert.equal(clean(prefix+'PATH = Some(C:\\tools)'),'');
+ assert.equal(clean(prefix+'\x1b[33mwrapper.cpp(28): warning C4530: Ошибка\x1b[0m'),'wrapper.cpp(28): warning C4530: Ошибка');
+ assert.equal(clean(prefix+'[36/461] Generate vulkan shaders'),'[36/461] Generate vulkan shaders');
+});
