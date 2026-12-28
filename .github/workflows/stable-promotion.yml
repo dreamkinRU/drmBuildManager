@@ -160,6 +160,7 @@ jobs:
             stable-transaction/publication.json
             stable-transaction/rollback.json
             stable-transaction/stable-update-evidence.json
+            stable-transaction/stable-confirmation.json
             stable-transaction/transaction.json
           if-no-files-found: warn
   protected-recover:

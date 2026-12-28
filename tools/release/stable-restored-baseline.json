@@ -1,0 +1,46 @@
+{
+  "id": 489324751,
+  "tag_name": "latest",
+  "name": "drmBuildManager Stable v0.1.27",
+  "body": "Accepted source: e2b09bab9088652eb4bd564cb64941ec91a543ca. Zero rebuild. CI: 52128448539, 52132939586, 52133262413.",
+  "draft": false,
+  "prerelease": false,
+  "target_commitish": "b4ad2c839ef4c41fb99625547f15a510fc2fb49d",
+  "created_at": "2026-12-19T17:48:20Z",
+  "published_at": "2026-12-19T18:10:26Z",
+  "updated_at": "2026-12-28T10:07:50Z",
+  "assets": [
+    {
+      "id": 957658688,
+      "name": "drmbuildmanager.exe",
+      "size": 8898048,
+      "digest": "sha256:107742bddaeec57ea0a44e30c915d3ffa2404c77207d8a44a4d9f82b19a50cc2",
+      "created_at": "2026-12-28T10:07:28Z",
+      "updated_at": "2026-12-28T10:07:42Z"
+    },
+    {
+      "id": 953115025,
+      "name": "profile-drmbuildmanager.json",
+      "size": 821,
+      "digest": "sha256:f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda",
+      "created_at": "2026-12-27T16:03:53Z",
+      "updated_at": "2026-12-27T16:03:53Z"
+    },
+    {
+      "id": 953115142,
+      "name": "profile-drmllmstudio.json",
+      "size": 7232,
+      "digest": "sha256:6223f31204a651bf1f92e835176e95ce6c83fd61c21a621a3669869161b2e60d",
+      "created_at": "2026-12-27T16:03:54Z",
+      "updated_at": "2026-12-27T16:03:55Z"
+    },
+    {
+      "id": 957660325,
+      "name": "update.json",
+      "size": 773,
+      "digest": "sha256:042c494d711420ac0677af86944b96264ebefa6679406ba02e33a2f00b667e88",
+      "created_at": "2026-12-28T10:07:45Z",
+      "updated_at": "2026-12-28T10:07:46Z"
+    }
+  ]
+}
