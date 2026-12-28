@@ -5,7 +5,15 @@ let buildCacheEvidence={cached:0,skipped:0};const recentBuildOutcomes=[];
 const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0,productionBuild:false,previewUpdates:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false,gitStatusError='';
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
 function stamp(){return new Date().toLocaleTimeString('ru-RU');}
-function log(message){const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
+function cleanCompilerOutput(message){
+ return String(message).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'').split(/\r?\n/).map(line=>{
+  const text=line.replace(/^\s*\[llama-cpp-sys-2\s+[^\]]+\]\s*/,'');
+  if(/^cargo::?rerun-if-(?:env-)?changed=/.test(text))return '';
+  if(text!==line && /^[A-Z0-9_]+ = (?:Some\(.*\)|None)\s*$/.test(text))return '';
+  return text;
+ }).filter(Boolean).join('\n');
+}
+function log(message){message=cleanCompilerOutput(message);if(!message)return;const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
 function refreshBuildClock(){if(building&&buildStartedAt){const seconds=Math.floor((Date.now()-buildStartedAt)/1000);$('buildElapsed').textContent=Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else if(buildStartedAt){const seconds=Math.floor(((buildFinishedAt||Date.now())-buildStartedAt)/1000);$('buildElapsed').textContent=Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else $('buildElapsed').textContent='—';}
 setInterval(refreshBuildClock,1000);
 function hint(message){$('hint').textContent=message;}
@@ -168,11 +176,23 @@ async function refreshEnvironmentDoctor(){
    item.append(heading,description);root.append(item);
   }
   const attention=checks.filter(check=>check.status!=='OK'&&!(check.tool==='nsis'&&check.status==='MISSING'));
+  const toggle=$('doctorToggle');
+  toggle.setAttribute?.('data-health',attention.length?'warning':'ok');
+  toggle.setAttribute?.('data-tooltip',attention.length?'Требуют внимания: '+attention.map(x=>x.tool).join(', '):'Все инструменты проверены');
   summary.textContent=attention.length?checks.length+' инструментов проверено; '+attention.length+' требуют внимания. Это диагностика без установки и изменения кэшей.':checks.length+' инструментов проверено: все OK. Это проверка среды, не гарантия успешной сборки.';
- }catch(error){summary.textContent='Ошибка диагностики: '+String(error);}
+ }catch(error){$('doctorToggle').setAttribute?.('data-health','warning');summary.textContent='Ошибка диагностики: '+String(error);}
  finally{button.disabled=false;}
 }
+function showDoctor(open){
+ $('doctorPanel').hidden=!open;
+ $('doctorToggle').setAttribute?.('aria-expanded',String(open));
+ if(open)$('updatesClose').onclick();
+}
+$('doctorToggle').onclick=()=>showDoctor($('doctorPanel').hidden);
 $('doctorRefresh').onclick=refreshEnvironmentDoctor;
+$('doctorRefresh').addEventListener?.('click',()=>showDoctor(true));
+document.addEventListener('keydown',e=>{if(e.key==='Escape')showDoctor(false);});
+document.addEventListener('click',e=>{if(!e.target.closest?.('#environmentDoctor'))showDoctor(false);});
 
 function formatCommitDate(value){if(!value)return 'Дата неизвестна';const date=new Date(value);return Number.isNaN(date.getTime())?'Дата неизвестна':date.toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});}
 function renderVersions(){
@@ -225,7 +245,7 @@ function render(){renderVersions();
  
  $('projectBuild').disabled=!active;
  $('runBuild').disabled=!active||!selectedProfile||!!profileError||busy||building;
- $('stopBuild').disabled=!building||stopRequested;
+
  $('buildStatus').textContent=building?(stopRequested?'Остановка…':'Выполняется'):active?(lastResult==='Ожидание'?'Готов к запуску':lastResult):'Проект не выбран';
  $('buildSummary').textContent=building?'Выполняется':lastResult;
  $('buildHint').textContent=profileError||(active?'Выберите профиль, совместимый с SHA проекта.':'Сначала подключите Git-проект.');
@@ -328,7 +348,7 @@ function closeRepoPicker(){$('repoOptions').hidden=true;$('repoTrigger').setAttr
 function renderRepoPicker(){const list=$('repoOptions'),trigger=$('repoTrigger');trigger.textContent=(active?name(active.workspace):'Выберите проект')+' ▾';trigger.disabled=busy||building||updating||appUpdating||appRunning;if(trigger.disabled)closeRepoPicker();list.replaceChildren();for(const p of profiles){const row=document.createElement('div');row.className='repo-row';const choose=document.createElement('button');choose.className='secondary repo-select';choose.textContent=name(p.workspace);choose.dataset.tooltip=p.workspace;choose.onclick=()=>{closeRepoPicker();loadProject(p.workspace);};const remove=document.createElement('button');remove.className='repo-delete';remove.textContent='';remove.className+=' trash-icon';remove.dataset.tooltip='Удалить из списка (файлы останутся)';remove.setAttribute?.('aria-label','Удалить '+name(p.workspace)+' из списка');remove.onclick=()=>removeListedProject(p.workspace);row.append(choose,remove);list.append(row);}const add=document.createElement('button');add.className='secondary';add.textContent='＋ Новый проект';add.onclick=()=>{closeRepoPicker();browse();};list.append(add);}
 $('repoTrigger').onclick=()=>{const panel=$('repoOptions');panel.hidden=!panel.hidden;$('repoTrigger').setAttribute?.('aria-expanded',String(!panel.hidden));if(!panel.hidden){const box=$('repoTrigger').getBoundingClientRect();panel.style.left=box.left+'px';panel.style.top=box.bottom+4+'px';}};
 
-$('runBuild').onclick=()=>buildWithUpdate(true);$('stopBuild').onclick=stopBuild;$('showLogs').onclick=()=>navigate('journal');
+$('runBuild').onclick=()=>buildWithUpdate(true);$('showLogs').onclick=()=>navigate('journal');
 $('openResult').onclick=async()=>{if(!active)return;try{const path=await invoke('output_location',{workspace:active.workspace,profileId:selectedProfile});await invoke('open_output',{path});}catch(e){log(String(e));navigate('journal');}};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('details').textContent);}catch(e){log('Ошибка копирования: '+e);}};
 $('clear').onclick=()=>{$('details').textContent='';$('overviewEvents').textContent='';$('buildLiveLog').textContent='';};
@@ -382,8 +402,9 @@ async function refreshOutput(){const workspace=active?.workspace;if(!workspace)r
 $('launchOnly').onclick=async()=>{if(!active||busy||building||updating||appUpdating||appRunning)return;lock(true);try{await invoke('launch_existing',{workspace:active.workspace,profileId:selectedProfile});appRunning=true;log('Приложение запущено');lastResult='Запущено';}catch(e){log(String(e));lastResult='Ошибка запуска';navigate('journal');}finally{lock(false);}};
 
 async function persistSettings(patch){const next={...settings,...patch};settings=next;applyTheme();syncInlineControls();settingsWrite=settingsWrite.catch(()=>{}).then(async()=>{try{await invoke('save_settings',{settings:next});}catch(e){log('Настройки не сохранены: '+String(e));}});return settingsWrite;}
-function syncInlineControls(){const locked=busy||building||updating||appUpdating;for(const prefix of ['top','local']){const jobs=$(prefix+'Jobs'),production=$(prefix+'Production'),launch=$(prefix+'Launch'),build=$(prefix+'Build'),stop=$(prefix+'Stop');jobs.value=String(settings.nativeJobs||2);production.classList.toggle('selected',!!settings.productionBuild);production.setAttribute?.('aria-pressed',String(!!settings.productionBuild));jobs.disabled=production.disabled=locked;launch.disabled=locked||appRunning||!active||!selectedProfile||!!profileError||outputInfo?.bytes==null;build.disabled=locked||appRunning||!active||(!selectedProfile&&!updateCandidate());stop.hidden=!building&&!appRunning;stop.disabled=stopRequested;}$('localOnly').disabled=locked||appRunning||!active||(!selectedProfile&&!updateCandidate());$('channelChoice').value=settings.previewUpdates?'preview':'stable';$('channelChoice').disabled=appUpdating;}
-for(const prefix of ['top','local']){$(prefix+'Jobs').onchange=e=>persistSettings({nativeJobs:Number(e.target.value)});$(prefix+'Production').onclick=()=>persistSettings({productionBuild:!settings.productionBuild});$(prefix+'Launch').onclick=()=>$('launchOnly').onclick();$(prefix+'Build').onclick=async()=>{await settingsWrite;buildWithUpdate(true);};$(prefix+'Stop').onclick=stopBuild;}
+function syncInlineControls(){const locked=busy||building||updating||appUpdating;for(const prefix of ['top','local']){const jobs=$(prefix+'Jobs'),production=$(prefix+'Production'),launch=$(prefix+'Launch'),build=$(prefix+'Build');jobs.value=String(settings.nativeJobs||2);production.classList.toggle('selected',!!settings.productionBuild);production.setAttribute?.('aria-pressed',String(!!settings.productionBuild));jobs.disabled=production.disabled=locked;launch.disabled=locked||appRunning||!active||!selectedProfile||!!profileError||outputInfo?.bytes==null;build.disabled=locked||appRunning||!active||(!selectedProfile&&!updateCandidate());}const stop=$('topStop');stop.hidden=!building&&!appRunning;stop.disabled=stopRequested;$('localOnly').disabled=locked||appRunning||!active||(!selectedProfile&&!updateCandidate());$('channelChoice').value=settings.previewUpdates?'preview':'stable';$('channelChoice').disabled=appUpdating;}
+for(const prefix of ['top','local']){$(prefix+'Jobs').onchange=e=>persistSettings({nativeJobs:Number(e.target.value)});$(prefix+'Production').onclick=()=>persistSettings({productionBuild:!settings.productionBuild});$(prefix+'Launch').onclick=()=>$('launchOnly').onclick();$(prefix+'Build').onclick=async()=>{await settingsWrite;buildWithUpdate(true);};}
+$('topStop').onclick=stopBuild;
 $('localOnly').onclick=async()=>{await settingsWrite;buildWithUpdate(false);};
 $('channelChoice').onchange=async e=>{await persistSettings({previewUpdates:e.target.value==='preview'});refreshReleaseChannels();};
 $('updatesToggle').onclick=()=>{const panel=$('releaseControlCenter');panel.hidden=!panel.hidden;$('updatesToggle').setAttribute?.('aria-expanded',String(!panel.hidden));if(!panel.hidden)refreshReleaseChannels();};
