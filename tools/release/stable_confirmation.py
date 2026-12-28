@@ -50,11 +50,7 @@ def prepare(source, root, read=exact_source):
         (overlay/target_name).write_bytes((ROOT/'tests/native'/source_name).read_bytes())
     receipt = root/'stable-confirmation.json'
     require(not receipt.exists(), 'Stale Stable confirmation receipt')
-    return overlay/'stable-update-e2e.mjs', {
-        'DBM_STABLE_CONFIRM_VERSION': VERSION,
-        'DBM_STABLE_CONFIRM_SOURCE': SOURCE,
-        'DBM_STABLE_CONFIRM_RECEIPT': str(receipt),
-    }
+    return overlay/'stable-update-e2e.mjs', {}
 
 
 def verify_receipt(path):

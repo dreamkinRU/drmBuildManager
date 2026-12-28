@@ -28,23 +28,28 @@ BACKUP_ID = 18040125335
 BACKUP_SHA = '71706b6bb1c8bbbb22233dfce22f878bb89b1a4784be0408b47cf2381564cb7d'
 BACKUP_SIZE = 2962823
 BACKUP_NAME = 'stable-backup-52269132379-1'
-RESTORE_RUN = 52280667336
-RESTORE_HEAD = '8aacf92c8a45a5a9859376660b3ba4959ee4e052'
-RESTORE_JOB = 161680014300
-RESTORE_ARTIFACT = 18043283908
-RESTORE_SHA = '07f3227ef6d85c3c54dc9673643f7d28460ad91b5c38ca4bc7d6dc6ff8916d75'
-RESTORE_SIZE = 501
-RESTORE_NAME = 'protected-stable-publication-evidence-52280667336-1'
-RESTORE_ARTIFACT_FILES = {'rollback.json'}
-RESTORE_LOG_SHA = '8860df947c49be93d28d939369894a37d18c848c37de1c177764f47f94b60add'
-RESTORE_LOG_SIZE = 28710
+RESTORE_RUN = 52304184263
+RESTORE_HEAD = '3b9ea3b4dde53a61954ec6f0673f4714c1f04e62'
+RESTORE_JOB = 161758370652
+RESTORE_ARTIFACT = 18055130140
+RESTORE_SHA = '1dee7508016a706936ac63c31af3c8fdee328049078f20386d617d0d13f4bd1c'
+RESTORE_SIZE = 1450
+RESTORE_NAME = 'protected-stable-publication-evidence-52304184263-1'
+RESTORE_ARTIFACT_FILES = {'rollback.json','stable-update-evidence.json'}
+RESTORE_LOG_SHA = 'cf4c33287d66caa283fc1e1d89c432bd611647d23684e79b6f0a17235af64fa6'
+RESTORE_LOG_SIZE = 98661
 RESTORE_LOG_SIGNATURES = ('Stable confirmation contract PASS: 1 exact logged dialog, 8 rejected variants',
-                          'ERR_MODULE_NOT_FOUND','Cannot find module','update-e2e-env.mjs')
-RESTORED_SNAPSHOT_SHA = '970fa31655376013672473c53d4ad3bf4197c06f5bbc9037c52cbf2dde997b44'
-PREVIOUS_RESTORE_RUN = 52271923949
-PREVIOUS_RESTORE_ARTIFACT = 18039808896
-PREVIOUS_RESTORE_SHA = '552bfc1db98d69d6fa92d53247b602fdaa2cc8fa7b96161f7bea328c249630d7'
-PREVIOUS_RESTORED_SNAPSHOT_SHA = '6d3494568b5d981edbf832901d5d5f6197bed054acbdc6c78e7fdace0b2a8181'
+                          'Missing absolute Stable confirmation receipt path',
+                          'actual update confirmation or process exit timed out')
+RESTORE_ERROR_SIGNATURES = ('actual update confirmation or process exit timed out',
+                            'Missing absolute Stable confirmation receipt path')
+RESTORED_SNAPSHOT_SHA = '8441e0dc4ca39e328a8d5b96d67290232948cfc1f8a37aca76a8b32f27dd99d5'
+FIRST_RESTORE_RUN = 52271923949
+PREVIOUS_RESTORE_RUN = 52280667336
+PREVIOUS_RESTORE_ARTIFACT = 18043283908
+PREVIOUS_RESTORE_SHA = '07f3227ef6d85c3c54dc9673643f7d28460ad91b5c38ca4bc7d6dc6ff8916d75'
+PREVIOUS_RESTORE_LOG_SHA = '8860df947c49be93d28d939369894a37d18c848c37de1c177764f47f94b60add'
+PREVIOUS_RESTORED_SNAPSHOT_SHA = '970fa31655376013672473c53d4ad3bf4197c06f5bbc9037c52cbf2dde997b44'
 STABLE = p.REQUEST['stableId']
 PREVIEW = p.REQUEST['previewId']
 CHANGED = ('drmbuildmanager.exe', 'update.json')  # manifest LAST
@@ -57,7 +62,7 @@ ORIGINAL_PUBLISH_REQUEST = {**p.REQUEST, 'publish': True, 'evidence': {**p.REQUE
                    'preflightRun': PLAN_RUN, 'backupArtifact': BACKUP_ID, 'backupSha256': BACKUP_SHA}}
 RESTORE_REQUEST = {**ORIGINAL_PUBLISH_REQUEST, 'evidence': {**ORIGINAL_PUBLISH_REQUEST['evidence'],
                    'restoredRun': PREVIOUS_RESTORE_RUN, 'rollbackArtifact': PREVIOUS_RESTORE_ARTIFACT,
-                   'rollbackSha256': PREVIOUS_RESTORE_SHA,
+                   'rollbackSha256': PREVIOUS_RESTORE_SHA, 'rollbackLogSha256': PREVIOUS_RESTORE_LOG_SHA,
                    'restoredSnapshotSha256': PREVIOUS_RESTORED_SNAPSHOT_SHA}}
 PUBLISH_REQUEST = {**RESTORE_REQUEST, 'evidence': {**RESTORE_REQUEST['evidence'],
                    'restoredRun': RESTORE_RUN, 'rollbackArtifact': RESTORE_ARTIFACT, 'rollbackSha256': RESTORE_SHA,
@@ -367,7 +372,7 @@ def load_transaction(remote,env,root):
 
 def recovery_request(q):
     failed=q.get('evidence',{}).get('failedRun')
-    require(type(failed) is int and failed>0 and failed not in (PLAN_RUN,PREVIOUS_RESTORE_RUN,RESTORE_RUN),'Explicit new failed publication run required')
+    require(type(failed) is int and failed>0 and failed not in (PLAN_RUN,FIRST_RESTORE_RUN,PREVIOUS_RESTORE_RUN,RESTORE_RUN),'Explicit new failed publication run required')
     expected={**PUBLISH_REQUEST,'publish':False,'evidence':{**PUBLISH_REQUEST['evidence'],'mode':RECOVERY_MODE,'failedRun':failed}}
     require(p.same(q,expected),'Exact owner recovery request required')
     return failed
@@ -434,10 +439,13 @@ def verify_restored_baseline(api,archive,logs,old,baseline,*,check_live):
     with zipfile.ZipFile(io.BytesIO(payload)) as z:
         entries=z.infolist()
         require(len(entries)==len(RESTORE_ARTIFACT_FILES) and set(z.namelist())==RESTORE_ARTIFACT_FILES and all(0<e.file_size<=65536 for e in entries),'Incomplete or unresolved rollback evidence')
-        rollback=json_read(z.read('rollback.json'))
+        rollback=json_read(z.read('rollback.json'));e=json_read(z.read('stable-update-evidence.json'))
     marker=f'protected-stable-run:{RESTORE_RUN}:1;plan:{PLAN_RUN};source:{p.SOURCE}'
     require(rollback.get('pass') is True and p.same([rollback.get(k) for k in ('planRun','backupArtifact','transaction','sha256')],
             [PLAN_RUN,BACKUP_ID,marker,{n:digest(b) for n,b in baseline.items()}]),'Rollback proof mismatch')
+    require(e.get('pass') is False and p.same([e.get(k) for k in ('mode','sourceSha','from','to')],
+            ['actual-button',p.SOURCE,'0.1.27','0.1.29'])
+            and all(signature in e.get('error','') for signature in RESTORE_ERROR_SIGNATURES),'Unexpected failed acceptance evidence')
     log=logs(RESTORE_JOB)
     require(len(log)==RESTORE_LOG_SIZE and digest(log)==RESTORE_LOG_SHA,'Rollback log bytes mismatch')
     text=log.decode('utf-8-sig')

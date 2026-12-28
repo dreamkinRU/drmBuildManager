@@ -157,7 +157,7 @@ class RequestTests(unittest.TestCase):
     def test_recovery_requires_specific_failed_run(self):
         q={**pub.PUBLISH_REQUEST,'publish':False,'evidence':{**pub.PUBLISH_REQUEST['evidence'],'mode':pub.RECOVERY_MODE,'failedRun':123}}
         self.assertEqual(pub.recovery_request(q),123)
-        for run in (pub.PLAN_RUN,pub.PREVIOUS_RESTORE_RUN,pub.RESTORE_RUN,0,True,'123'):
+        for run in (pub.PLAN_RUN,pub.FIRST_RESTORE_RUN,pub.PREVIOUS_RESTORE_RUN,pub.RESTORE_RUN,0,True,'123'):
             with self.assertRaises(ValueError):pub.recovery_request({**q,'evidence':{**q['evidence'],'failedRun':run}})
         with self.assertRaises(ValueError):pub.recovery_request({**q,'publish':True})
     def test_failed_run_validation(self):

@@ -7,9 +7,8 @@ if($Action -ne 'confirm'){
     return
 }
 . (Join-Path $PSScriptRoot 'stable-confirmation-contract.ps1')
-$version=$env:DBM_STABLE_CONFIRM_VERSION; $source=$env:DBM_STABLE_CONFIRM_SOURCE
-$receipt=$env:DBM_STABLE_CONFIRM_RECEIPT
-if(!$receipt -or !([IO.Path]::IsPathRooted($receipt))){throw 'Missing absolute Stable confirmation receipt path'}
+$version='0.1.29'; $source='d70c12f704375a051e7c41ffad03bc6a6e75d248'
+$receipt=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../stable-confirmation.json'))
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $root=[System.Windows.Automation.AutomationElement]::RootElement

@@ -1,7 +1,11 @@
 ﻿$ErrorActionPreference='Stop'
+$uiaPath=Join-Path $PSScriptRoot '../native/stable-confirmation-uia.ps1'
 $tokens=$null; $errors=$null
-[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../native/stable-confirmation-uia.ps1'),[ref]$tokens,[ref]$errors) | Out-Null
+[System.Management.Automation.Language.Parser]::ParseFile($uiaPath,[ref]$tokens,[ref]$errors) | Out-Null
 if($errors.Count -ne 0){throw 'Stable UIA syntax invalid'}
+$uia=[IO.File]::ReadAllText($uiaPath)
+if($uia.Contains('DBM_STABLE_CONFIRM_')){throw 'Stable confirmation must not depend on filtered DBM environment'}
+if(!$uia.Contains('../../../stable-confirmation.json')){throw 'Stable confirmation receipt must be script-relative'}
 . (Join-Path $PSScriptRoot '../native/stable-confirmation-contract.ps1')
 $source='d70c12f704375a051e7c41ffad03bc6a6e75d248';$version='0.1.29';$pidFixture=6684
 $message='Канал Stable. Скачать и установить drmBuildManager 0.1.29 (d70c12f70437)? Приложение перезапустится. Настройки, проекты и журналы сохранятся. ZIP не требуется.'
