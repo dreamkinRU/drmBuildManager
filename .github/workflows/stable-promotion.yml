@@ -36,6 +36,8 @@ jobs:
     outputs:
       publish: ${{ steps.request.outputs.publish }}
       active: ${{ steps.request.outputs.active }}
+      protected_publish: ${{ steps.request.outputs.protected_publish }}
+      protected_recover: ${{ steps.request.outputs.protected_recover }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,11 +45,17 @@ jobs:
         shell: pwsh
         run: |
           $q=Get-Content release/stable-request.json -Raw | ConvertFrom-Json
-          $active=($null -ne $q.evidence -and $null -ne $q.evidence.candidateFast -and $null -ne $q.evidence.mainFast -and $null -ne $q.evidence.delivery -and $null -ne $q.evidence.deliverySha)
-          if ($q.publish -eq $true -and !$active) { throw 'Publishing requested without complete release evidence' }
-          "publish=$($q.publish -eq $true)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+          $protectedPublish=($q.evidence.mode -ceq 'protected-stable-0129-publish')
+          $protectedRecover=($q.evidence.mode -ceq 'protected-stable-0129-recover')
+          if ($protectedPublish -and $q.publish -ne $true) { throw 'Protected publication requires explicit publish approval' }
+          if ($protectedRecover -and $q.publish -ne $false) { throw 'Recovery must not request publication' }
+          $active=(!$protectedPublish -and !$protectedRecover -and $null -ne $q.evidence -and $null -ne $q.evidence.candidateFast -and $null -ne $q.evidence.mainFast -and $null -ne $q.evidence.delivery -and $null -ne $q.evidence.deliverySha)
+          if ($q.publish -eq $true -and !$active -and !$protectedPublish) { throw 'Publishing requested without complete release evidence' }
+          "publish=$($q.publish -eq $true -and !$protectedPublish -and !$protectedRecover)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+          "protected_publish=$protectedPublish".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+          "protected_recover=$protectedRecover".ToLowerInvariant() >> $env:GITHUB_OUTPUT
           "active=$active".ToLowerInvariant() >> $env:GITHUB_OUTPUT
-          if (!$active) { Write-Output 'Promotion IDLE: no new approved candidate; no release read/write' }
+          if (!$active -and !$protectedPublish -and !$protectedRecover) { Write-Output 'Promotion IDLE: no new approved candidate; no release read/write' }
       - name: Parse promotion script before any remote release access
         shell: pwsh
         run: |
@@ -114,4 +122,65 @@ jobs:
             stable-update-evidence.json
             zero-rebuild-evidence.json
             rollback-channel/
+          if-no-files-found: warn
+  protected-publish:
+    needs: preflight
+    if: needs.preflight.outputs.protected_publish == 'true' && github.actor == 'dreamkinRU' && github.ref == 'refs/heads/release/stable-promotion' && github.event_name == 'push'
+    permissions:
+      contents: write
+      actions: read
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: d70c12f704375a051e7c41ffad03bc6a6e75d248
+          path: accepted-source
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+      - name: Publish exact accepted Stable bytes and verify real update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/release/protected_stable_publish.py publish --request release/stable-request.json --source accepted-source --root stable-transaction
+      - name: Restore interrupted transaction if runner remains available
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/release/protected_stable_publish.py recover-local --request release/stable-request.json --source accepted-source --root stable-transaction
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protected-stable-publication-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            stable-transaction/publication.json
+            stable-transaction/rollback.json
+            stable-transaction/stable-update-evidence.json
+            stable-transaction/transaction.json
+          if-no-files-found: warn
+  protected-recover:
+    needs: preflight
+    if: needs.preflight.outputs.protected_recover == 'true' && github.actor == 'dreamkinRU' && github.ref == 'refs/heads/release/stable-promotion' && github.event_name == 'push'
+    permissions:
+      contents: write
+      actions: read
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Recover only the separately authorized failed Stable transaction
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/release/protected_stable_publish.py recover-remote --request release/stable-request.json --source . --root stable-recovery
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protected-stable-recovery-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: stable-recovery/rollback.json
           if-no-files-found: warn
