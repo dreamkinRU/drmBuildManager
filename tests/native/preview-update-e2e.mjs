@@ -55,7 +55,7 @@ function livePids(){
   return output?[JSON.parse(output)].flat().filter(Number.isInteger):[];
 }
 function ready(pid,version){
-  const data=uia("snapshot",pid);
+  const data=uia("ready",pid);
   if(!data.names.some(n=>n.includes("v"+version)) || !data.updateEnabled)throw Error("Window accessibility: "+JSON.stringify(data));
   return true;
 }

@@ -1,4 +1,4 @@
-﻿param([ValidateSet('snapshot','click','confirm','cancel-preview','cancel-repair')][string]$Action,[int]$AppPid,[string]$ConsentReceipt,[string]$ExpectedVersion)
+﻿param([ValidateSet('snapshot','ready','click','confirm','cancel-preview','cancel-repair')][string]$Action,[int]$AppPid,[string]$ConsentReceipt,[string]$ExpectedVersion)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient
@@ -24,9 +24,24 @@ function InvokeButton($element){
     throw "Accessible button has no invoke pattern: $(Name $element)"
 }
 $update=@($elements | Where-Object { (Button $_) -and (Name $_) -eq 'Обновить приложение' -and (Enabled $_) })
-if($Action -eq 'snapshot'){
+# В новой панели кнопка доступна только после раскрытия меню внизу окна.
+# Обычный snapshot не меняет интерфейс. Старый Builder доступен напрямую.
+if($Action -in @('ready','click') -and $update.Count -eq 0){
+    $toggle=@($elements | Where-Object { (Button $_) -and (Name $_) -eq 'Обновления' -and (Enabled $_) })
+    $visible=@($elements | Where-Object { (Name $_) -in @('Обновления Builder','Обновить приложение','Обновление…') })
+    if($toggle.Count -eq 1 -and $visible.Count -eq 0){
+        InvokeButton $toggle[0]
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 150
+            $elements=@(foreach($window in $owned){ Nodes $window })
+            $update=@($elements | Where-Object { (Button $_) -and (Name $_) -eq 'Обновить приложение' -and (Enabled $_) })
+        } while($update.Count -eq 0 -and $timer.ElapsedMilliseconds -lt 5000)
+    }
+}
+if($Action -in @('snapshot','ready')){
     $names=@($elements | ForEach-Object { Name $_ } | Where-Object { $_ })
-    @{names=$names;updateEnabled=($update.Count -gt 0);windows=@($owned|ForEach-Object { Name $_ })} | ConvertTo-Json -Compress
+    @{names=$names;updateEnabled=($update.Count -eq 1);windows=@($owned|ForEach-Object { Name $_ })} | ConvertTo-Json -Compress
     exit
 }
 if($Action -eq 'click'){

@@ -85,14 +85,29 @@ try {
     $successStage = Join-Path $temp 'helper-success-stage'
     New-HelperPayload $successRoot $successStage 'success'
     $fixtureSource = Join-Path $temp 'fixture.rs'
-    [IO.File]::WriteAllText($fixtureSource, 'fn main() { if let Some(p)=std::env::var_os("DBM_UPDATE_HEALTH_FILE"){ if let Some(e)=std::env::var_os("DBM_CI_JOURNAL_EVIDENCE"){ let stage=std::path::Path::new(&p).parent().unwrap().to_path_buf(); let _=std::fs::copy(stage.join("journal.json"),e); } std::fs::write(p,b"ready").unwrap(); } }')
+    # Имитируем живое приложение до возврата helper, публикуем ready атомарно.
+    [IO.File]::WriteAllText($fixtureSource, 'fn main() {
+    use std::{env,fs,path::PathBuf,thread,time::Duration};
+    let marker=PathBuf::from(env::var_os("DBM_UPDATE_HEALTH_FILE").unwrap());
+    let evidence=PathBuf::from(env::var_os("DBM_CI_JOURNAL_EVIDENCE").unwrap());
+    fs::copy(marker.parent().unwrap().join("journal.json"),&evidence).unwrap();
+    let tmp=marker.with_extension("pending");
+    fs::write(&tmp,b"ready").unwrap();
+    fs::rename(tmp,marker).unwrap();
+    for _ in 0..600 {
+        if evidence.with_extension("release").exists() { return; }
+        thread::sleep(Duration::from_millis(100));
+    }
+}')
     & rustc $fixtureSource -o (Join-Path $successStage 'new/drmbuildmanager.exe')
     Assert-Contract ($LASTEXITCODE -eq 0) 'Could not compile helper fixture'
     $expectedHash = (Get-FileHash -LiteralPath (Join-Path $successStage 'new/drmbuildmanager.exe') -Algorithm SHA256).Hash
     Set-HelperEnvironment $successRoot $successStage
     $env:DBM_CI_JOURNAL_EVIDENCE = Join-Path $temp 'journal-evidence.json'
     & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw)
-    Assert-Contract ($LASTEXITCODE -eq 0) 'Helper success scenario failed'
+    $helperExit = $LASTEXITCODE
+    [IO.File]::WriteAllText((Join-Path $temp 'journal-evidence.release'), 'done')
+    Assert-Contract ($helperExit -eq 0) 'Helper success scenario failed'
     Assert-Contract ((Get-FileHash -LiteralPath (Join-Path $successRoot 'drmbuildmanager.exe') -Algorithm SHA256).Hash -eq $expectedHash) 'Helper did not install the new EXE'
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $successRoot 'profiles/drmbuildmanager/profile.json') -Raw) -eq 'new-self-success') 'Self profile was not updated'
     Assert-Contract ((Get-Content -LiteralPath (Join-Path $successRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'new-studio-success') 'Studio profile was not updated'
@@ -114,8 +129,12 @@ try {
     Copy-Item (Join-Path $successRoot 'drmbuildmanager.exe') (Join-Path $partialRoot 'drmbuildmanager.exe') -Force
     Remove-Item (Join-Path $partialStage 'new/drmbuildmanager.exe'),(Join-Path $partialStage 'new/profiles/drmbuildmanager/profile.json') -Force
     Set-HelperEnvironment $partialRoot $partialStage 'profiles/drmllmstudio/profile.json'
+    $env:DBM_CI_JOURNAL_EVIDENCE = Join-Path $temp 'partial-journal.json'
     & powershell.exe -NoProfile -NonInteractive -Command (Get-Content -LiteralPath $helper -Raw)
-    Assert-Contract ($LASTEXITCODE -eq 0) 'Profile-only update failed'
+    $partialExit = $LASTEXITCODE
+    [IO.File]::WriteAllText((Join-Path $temp 'partial-journal.release'), 'done')
+    Remove-Item Env:DBM_CI_JOURNAL_EVIDENCE -ErrorAction SilentlyContinue
+    Assert-Contract ($partialExit -eq 0) 'Profile-only update failed'
     Assert-Contract ((Get-FileHash (Join-Path $partialRoot 'drmbuildmanager.exe')).Hash -eq $expectedHash) 'Unchanged EXE changed'
     Assert-Contract ((Get-Content (Join-Path $partialRoot 'profiles/drmbuildmanager/profile.json') -Raw) -eq 'old-self-partial') 'Unchanged self profile changed'
     Assert-Contract ((Get-Content (Join-Path $partialRoot 'profiles/drmllmstudio/profile.json') -Raw) -eq 'new-studio-partial') 'Changed Studio profile not replaced'
