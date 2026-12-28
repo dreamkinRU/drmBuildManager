@@ -2571,12 +2571,11 @@ fn probe_version_with_timeout(executable:&str,args:&[&str],timeout:Duration)->Pr
     // retain the write handle after the direct child exits and block read_to_end.
     // Redirect output to a unique file, then read it only after the child exits.
     let output=std::env::temp_dir().join(format!(
-        "drm-doctor-{}-{}-{}.txt",std::process::id(),
-        std::thread::current().name().unwrap_or("probe"),
+        "drm-doctor-{}-{}.txt",std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_nanos()
     ));
-    let file=match std::fs::File::create(&output){
+    let file=match std::fs::OpenOptions::new().write(true).create_new(true).open(&output){
         Ok(file)=>file,
         Err(error)=>return ProbeResult::Failed(format!("Не удалось создать временный файл версии: {error}")),
     };
@@ -2594,7 +2593,8 @@ fn probe_version_with_timeout(executable:&str,args:&[&str],timeout:Duration)->Pr
         match child.try_wait(){
             Ok(Some(status))=>{
                 if !status.success(){break ProbeResult::Failed(format!("Код завершения: {status}"))}
-                let version=std::fs::read_to_string(&output)
+                let version=std::fs::read(&output)
+                    .map(|bytes|String::from_utf8_lossy(&bytes).into_owned())
                     .map_err(|error|format!("Не удалось прочитать версию: {error}"));
                 break match version {
                     Ok(version)=>{
