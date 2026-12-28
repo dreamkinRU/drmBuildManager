@@ -8,11 +8,11 @@ on:
         options: [plan, publish, recover]
         default: plan
       source_sha:
-        description: 'Exact full source commit (current main for plan/publish; failed source for recover)'
+        description: 'Exact source commit (published source or main for plan; main for publish; failed source for recover)'
         required: true
         type: string
       approved_version:
-        description: 'Exact x.y.z candidate version (failed version for recover)'
+        description: 'Exact x.y.z (current Preview for audit plan; newer for publish; failed version for recover)'
         required: true
         type: string
       accepted_fast_run:
@@ -63,21 +63,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: source
+          fetch-depth: 0
           persist-credentials: false
-      - name: Validate owner, source and accepted Fast artifact
-        id: provenance
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python source/tools/release/protected_preview.py resolve
       - name: Targeted transaction regressions (offline)
         run: python source/tests/packaging/test_protected_preview.py
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.accepted_fast_run }}
-          name: ${{ steps.provenance.outputs.artifact_name }}
-          path: builder-output
-      - name: Stage exact candidate and verify public channel backups
+      - name: Verify exact Fast ZIP, stage payload and verify public channel backups
         env:
           GH_TOKEN: ${{ github.token }}
         run: python source/tools/release/protected_preview.py prepare

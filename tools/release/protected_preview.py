@@ -8,14 +8,22 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 REPO = "dreamkinRU/drmBuildManager"
 API = f"https://api.github.com/repos/{REPO}"
 WORKFLOW = ".github/workflows/protected-preview.yml"
 FAST_WORKFLOW = ".github/workflows/portable-next.yml"
+# Historical acceptance is usable ONLY for a read-only audit of the already
+# published payload, and ONLY across this exact release-delivery scope.
+DELIVERY_ONLY = {
+    WORKFLOW, ".github/workflows/studio-production.yml",
+    "docs/protected-preview-delivery.md", "tests/packaging/test_protected_preview.py",
+    "tools/release/protected_preview.py",
+}
 BUNDLE_NAME = "protected-preview-recovery-bundle"
 NAMES = ("drmbuildmanager.exe", "profile-drmbuildmanager.json", "profile-drmllmstudio.json", "update.json")
 PATHS = dict(zip(NAMES[:-1], ("drmbuildmanager.exe", "profiles/drmbuildmanager/profile.json", "profiles/drmllmstudio/profile.json")))
@@ -41,6 +49,7 @@ def sha(value, digits=64):
 
 
 def artifact_digest(value):
+    require(isinstance(value, str), "Missing artifact digest")
     return sha(value.removeprefix("sha256:"))
 
 
@@ -83,6 +92,15 @@ def manifest(folder, expected=None, source=None):
     return m
 
 
+class SecureRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        require(req.get_method() == "GET" and target.scheme == "https"
+                and target.hostname and target.username is None and target.password is None,
+                "Unsafe HTTP redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class GitHub:
     def __init__(self, token, read_only=False):
         self.token, self.read_only = token, read_only
@@ -100,8 +118,14 @@ class GitHub:
         req.add_header("User-Agent", "drmBuildManager-protected-preview")
         if data is not None:
             req.add_header("Content-Type", mime)
-        with urlopen(req, timeout=90) as response:
+        with build_opener(SecureRedirect()).open(req, timeout=90) as response:
+            require(not raw or response.status == 200, "Incomplete binary HTTP response")
+            length = response.headers.get("Content-Length")
+            if length is not None:
+                require(re.fullmatch(r"[0-9]+", length), "Invalid HTTP Content-Length")
+                require(int(length) <= max_bytes, "API response too large")
             payload = response.read(max_bytes + 1)
+            require(length is None or len(payload) == int(length), "Incomplete HTTP response")
         require(len(payload) <= max_bytes, "API response too large")
         return payload if raw else (json.loads(payload) if payload else None)
 
@@ -147,7 +171,7 @@ class Gate:
         src = sha(self.input("source_sha"), 40)
         v = self.input("approved_version")
         version(v)
-        require(src == self.env["GITHUB_SHA"], "Source SHA must equal dispatched main")
+        require(src == self.env["GITHUB_SHA"] or self.input("operation") == "plan", "Source SHA must equal dispatched main")
         return {"sourceSha": src, "version": v, "fastRun": positive(self.input("accepted_fast_run")),
                 "mainFastRun": positive(self.input("main_fast_run")), "artifactId": positive(self.input("accepted_artifact_id")),
                 "exeSha": sha(self.input("expected_exe_sha256")), "previousManifest": sha(self.input("previous_manifest_sha256"))}
@@ -172,8 +196,15 @@ class Gate:
 
     def provenance(self, c):
         self.owner()
-        self.live_main(c["sourceSha"])
-        tree = sha(self.git("rev-parse", "HEAD:portable-next"), 40)
+        dispatch = self.env["GITHUB_SHA"]
+        self.live_main(dispatch)
+        if c["sourceSha"] != dispatch:
+            require(self.input("operation") == "plan", "Historical source is plan-only")
+            self.git("merge-base", "--is-ancestor", c["sourceSha"], dispatch)
+            changed = set(self.git("diff", "--name-only", "--no-renames", c["sourceSha"], dispatch, "--").splitlines())
+            require(changed and changed.issubset(DELIVERY_ONLY), "Historical source differs outside delivery-only scope")
+        tree = sha(self.git("rev-parse", c["sourceSha"] + ":portable-next"), 40)
+        require(self.git("rev-parse", "HEAD:portable-next") == tree, "Builder tree changed")
         name = "builder-release-exe-" + tree
         r = self.run(c["fastRun"], FAST_WORKFLOW, c["sourceSha"])
         require(r["event"] in ("pull_request", "push", "workflow_dispatch"), "Invalid Fast event")
@@ -185,6 +216,38 @@ class Gate:
         rows = self.call(f"/actions/runs/{c['fastRun']}/artifacts?name={quote(name)}&per_page=100")["artifacts"]
         require([x["id"] for x in rows if x["name"] == name and not x["expired"]] == [a["id"]], "Ambiguous Fast artifact")
         return tree, name
+
+    def download_zip(self, artifact, expected_digest, dest, expected, max_bytes):
+        require(not dest.exists(), "Download directory already exists")
+        aid = positive(artifact["id"])
+        size = positive(artifact["size_in_bytes"])
+        require(size <= max_bytes, "Artifact archive too large")
+        b = self.call(f"/actions/artifacts/{aid}/zip", raw=True, max_bytes=max_bytes)
+        require(len(b) == size and digest(b) == artifact_digest(expected_digest), "Downloaded archive SHA-256 mismatch")
+        allowed_dirs = {n.rsplit("/", 1)[0] + "/" for n in expected if "/" in n}
+        # Extract to a temporary sibling: even a CRC or filesystem failure must
+        # not leave a partial directory that a subsequent attempt might trust.
+        with zipfile.ZipFile(io.BytesIO(b)) as z:
+            files = [x for x in z.infolist() if not x.is_dir()]
+            dirs = [x.filename for x in z.infolist() if x.is_dir()]
+            require(set(dirs).issubset(allowed_dirs), "Unexpected archive directory")
+            require(len(files) == len(expected) and {x.filename for x in files} == set(expected), "Unexpected archive entries")
+            for x in files:
+                require(not stat.S_ISLNK(x.external_attr >> 16) and 0 < x.file_size <= expected[x.filename], "Unsafe ZIP entry")
+            with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+                staging = Path(tmp) / "verified"
+                staging.mkdir()
+                for x in files:
+                    output = staging / x.filename
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    output.write_bytes(z.read(x))
+                staging.rename(dest)
+
+    def download_fast(self, c, name):
+        a = self.artifact(c["artifactId"], c["fastRun"], name)
+        self.download_zip(a, a["digest"], self.root / "builder-output",
+                          {NAMES[0]: LIMITS[NAMES[0]], "sha256.txt": 1024}, 25_000_000)
+        return a["digest"]
 
     def read_release(self, rid):
         return self.call(f"/releases/{positive(rid)}")
@@ -270,13 +333,20 @@ class Gate:
         old = manifest(self.bundle/"previous")
         stable = manifest(self.bundle/"stable")
         manifest(self.bundle/"candidate", c["version"], c["sourceSha"])
-        require(version(c["version"]) > max(version(old["version"]), version(stable["version"])), "Candidate not newer")
+        if s.get("auditExisting"):
+            require(s["operation"] == "plan" and c["version"] == old["version"]
+                    and version(c["version"]) > version(stable["version"])
+                    and s["candidateHashes"] == self.hashes_of(s["previewAssets"]),
+                    "Existing audit must exactly match public Preview")
+        else:
+            require(version(c["version"]) > max(version(old["version"]), version(stable["version"])), "Candidate not newer")
 
     def prepare(self):
         c = self.candidate_inputs()
-        tree, _ = self.provenance(c)
+        tree, name = self.provenance(c)
         require(not self.bundle.exists(), "Recovery directory already exists")
         candidate = self.bundle / "candidate"
+        artifact_sha = self.download_fast(c, name)
         b = self.root / "builder-output"
         require(digest(read_file(b, NAMES[0])) == c["exeSha"] == (b/"sha256.txt").read_text(encoding="utf-8-sig").strip().lower(), "Exact EXE SHA mismatch")
         local_version = json.loads((self.source/"portable-next/tauri.conf.json").read_text(encoding="utf-8-sig"))["version"]
@@ -299,6 +369,22 @@ class Gate:
              "stableAssets":self.fingerprint(stable["id"]),"candidateHashes":file_hashes(candidate)}
         self.snapshot(previous["id"],self.bundle/"previous",self.hashes_of(s["previewAssets"]))
         self.snapshot(stable["id"],self.bundle/"stable",self.hashes_of(s["stableAssets"]))
+        old = manifest(self.bundle/"previous")
+        historical = c["sourceSha"] != self.env["GITHUB_SHA"]
+        audit = self.input("operation") == "plan" and c["version"] == old["version"]
+        require(not historical or audit, "Historical source cannot plan a new release")
+        staged_manifest_sha = s["candidateHashes"]["update.json"]
+        if audit:
+            # PowerShell Hashtable JSON property ordering may differ between
+            # invocations. Verify semantic equality and all three payload hashes;
+            # keep the exact accepted public manifest bytes, not a new encoding.
+            require(manifest(candidate, c["version"], c["sourceSha"]) == old
+                    and all(s["candidateHashes"][n] == s["previewAssets"][n]["sha256"] for n in NAMES[:-1]),
+                    "Staged payload differs from accepted Preview")
+            (candidate/"update.json").write_bytes(read_file(self.bundle/"previous","update.json"))
+            s["candidateHashes"] = file_hashes(candidate)
+            s["auditExisting"] = True
+        s["dispatchSha"] = self.env["GITHUB_SHA"]
         self.verify_bundle(s)
         # Never start a new transaction over a previously interrupted one.
         body=previous["body"] or ""
@@ -308,9 +394,9 @@ class Gate:
             oldrun=self.run(positive(marker[1]),WORKFLOW,manifest(self.bundle/"previous")["sourceSha"])
             require(oldrun["run_attempt"]==positive(marker[2]),"Previous release run attempt changed")
         self.check_unchanged(s)
-        self.live_main(c["sourceSha"])
+        self.live_main(self.env["GITHUB_SHA"])
         self.state_path.write_text(json.dumps(s,indent=2),encoding="utf-8")
-        self.save("preflight.json",{"pass":True,"mode":self.input("operation"),"candidate":c,"candidateHashes":s["candidateHashes"],"previewAssets":s["previewAssets"],"stableAssets":s["stableAssets"],"builderCompilations":0,"studioCompilations":0})
+        self.save("preflight.json",{"pass":True,"mode":self.input("operation"),"auditExisting":audit,"dispatchSha":s["dispatchSha"],"fastArchiveDigest":artifact_sha,"stagedManifestSha256":staged_manifest_sha,"candidate":c,"candidateHashes":s["candidateHashes"],"previewAssets":s["previewAssets"],"stableAssets":s["stableAssets"],"builderCompilations":0,"studioCompilations":0})
         print("READ-ONLY PREFLIGHT PASS",flush=True)
 
     def write_payload(self, s, rid, folder, probe_tag=None):
@@ -345,7 +431,7 @@ class Gate:
         self.save("rollback-probe.json",{"pass":True,"draftReleaseId":rid,"sha256":self.hashes_of(s["previewAssets"])})
         print("REMOTE DRAFT ROLLBACK PASS 4/4",flush=True)
         final = self.read_release(rid)
-        require(final["draft"] and final["tag_name"]==tag,"Probe identity changed")
+        require(final["draft"] and final["prerelease"] and final["tag_name"]==tag,"Probe identity changed")
         self.call(f"/releases/{rid}","DELETE")
 
     def recovery_state(self,s):
@@ -368,20 +454,24 @@ class Gate:
         for n,a in rows.items():
             if a.get("state")=="starter" and a["size"]==0 and not a.get("digest"):
                 continue
-            require(artifact_digest(a.get("digest","")) in (prior[n],s["candidateHashes"][n]), f"Unrelated Preview asset: {n}")
+            require(artifact_digest(a.get("digest")) in (prior[n],s["candidateHashes"][n]), f"Unrelated Preview asset: {n}")
         self.check_stable(s)
         return True
 
     def rollback(self,s):
         self.verify_bundle(s)
+        require(s["operation"] == "publish", "Only publication transactions can be recovered")
         mutated = self.recovery_state(s)
         rid = s["preview"]["id"]
         if mutated:
             self.write_payload(s,rid,self.bundle/"previous")
-            self.call(f"/releases/{rid}","PATCH",self.metadata(s["preview"]))
         self.snapshot(rid,self.root/"restored-preview",self.hashes_of(s["previewAssets"]))
         manifest(self.root/"restored-preview")
         self.check_stable(s,download=True)
+        if mutated:
+            require(self.recovery_state(s), "Transaction marker lost before rollback verification")
+            self.call(f"/releases/{rid}","PATCH",self.metadata(s["preview"]))
+        require(not self.recovery_state(s), "Rollback metadata still pending")
         self.save("rollback.json",{"pass":True,"sha256":self.hashes_of(s["previewAssets"]),"producerRun":s["producerRun"]})
         self.marker.unlink(missing_ok=True)
         print("SERVER ROLLBACK PASS 4/4",flush=True)
@@ -397,30 +487,11 @@ class Gate:
         return a,r
 
     def download_bundle(self, artifact, expected_digest):
-        # The actual ZIP bytes must match the pinned API digest. Do not rely on
-        # download-artifact's warning-only digest check or extract unknown paths.
-        require(not self.bundle.exists(), "Recovery directory already exists")
-        aid = positive(artifact["id"])
-        size = positive(artifact["size_in_bytes"])
-        require(size <= 70_000_000, "Recovery archive too large")
-        b = self.call(f"/actions/artifacts/{aid}/zip",raw=True,max_bytes=70_000_000)
-        require(len(b)==size and digest(b)==artifact_digest(expected_digest), "Downloaded recovery archive SHA-256 mismatch")
         expected = {"state.json":1_000_000}
         for folder in ("previous","stable","candidate"):
             expected.update({f"{folder}/{n}":LIMITS[n] for n in NAMES})
-        with zipfile.ZipFile(io.BytesIO(b)) as z:
-            files = [x for x in z.infolist() if not x.is_dir()]
-            dirs = [x.filename for x in z.infolist() if x.is_dir()]
-            require(set(dirs).issubset({"previous/","stable/","candidate/"}), "Unexpected archive directory")
-            require(len(files)==len(expected) and {x.filename for x in files}==set(expected), "Unexpected recovery archive entries")
-            for x in files:
-                require(not stat.S_ISLNK(x.external_attr>>16) and 0 < x.file_size <= expected[x.filename], "Unsafe recovery ZIP entry")
-            self.bundle.mkdir()
-            for x in files:
-                dest=self.bundle/x.filename
-                dest.parent.mkdir(parents=True,exist_ok=True)
-                dest.write_bytes(z.read(x))
-        print(f"Durable recovery ZIP verified: artifact {aid}",flush=True)
+        self.download_zip(artifact, expected_digest, self.bundle, expected, 70_000_000)
+        print(f"Durable recovery ZIP verified: artifact {artifact['id']}",flush=True)
 
     def load_bundle(self):
         s = json.loads(self.state_path.read_text(encoding="utf-8"))

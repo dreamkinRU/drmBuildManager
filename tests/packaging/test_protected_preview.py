@@ -1,12 +1,16 @@
 """Air-gapped targeted release transaction regressions; no GitHub writes."""
 import importlib.util
 import io
+import shutil
+from http.client import IncompleteRead
+from email.message import Message
+from urllib.error import HTTPError, URLError
 import zipfile
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import urllib.parse
 
 path = Path(__file__).resolve().parents[2] / "tools/release/protected_preview.py"
@@ -43,6 +47,8 @@ class FakeApi:
         self.seq = 100
         self.writes = []
         self.fail_upload = None
+        self.starter_upload = None
+        self.truncate_asset = None
 
     def add_release(self,rid,tag,folder=None,draft=False):
         self.releases[rid] = {"id":rid,"tag_name":tag,"target_commitish":SRC,"name":tag,"body":"baseline", "updated_at":"T", "draft":draft,"prerelease":tag!="latest","immutable":False,
@@ -60,7 +66,7 @@ class FakeApi:
         self.ids[self.seq] = (rid,n,b)
         return a.copy()
 
-    def request(self,path,method="GET",body=None,raw=False,mime="application/json"):
+    def request(self,path,method="GET",body=None,raw=False,mime="application/json",max_bytes=25_000_000):
         if method!="GET":
             self.writes.append((method,path))
         if path.startswith("https://uploads.github.com"):
@@ -69,6 +75,11 @@ class FakeApi:
             if self.fail_upload==(rid,n):
                 self.fail_upload=None
                 raise RuntimeError("injected partial upload failure")
+            if self.starter_upload == (rid,n):
+                self.starter_upload = None
+                a = self.add_asset(rid,n,b"")
+                self.tables[rid][n].update(state="starter",digest=None)
+                raise HTTPError(path,502,"Bad Gateway",{},None)
             return self.add_asset(rid,n,body)
         if path=="/releases/latest":
             return self.releases[2].copy()
@@ -80,6 +91,9 @@ class FakeApi:
             aid = int(path.split("/")[-1]); rid,n,b = self.ids[aid]
             if method=="DELETE":
                 del self.tables[rid][n];del self.ids[aid];return None
+            if self.truncate_asset == (rid,n):
+                self.truncate_asset = None
+                return b[:-1]
             return b
         if path.endswith("/assets?per_page=100"):
             rid=int(path.split("/")[2])
@@ -92,6 +106,76 @@ class FakeApi:
                 del self.releases[rid];del self.tables[rid];return None
             return self.releases[rid].copy()
         raise AssertionError(path)
+
+
+class Response(io.BytesIO):
+    def __init__(self, data, status=200, length=None):
+        super().__init__(data)
+        self.status = status
+        self.headers = Message()
+        if length is not None:
+            self.headers["Content-Length"] = str(length)
+
+
+class HttpTests(unittest.TestCase):
+    def test_errors_propagate_without_retry_or_mutation(self):
+        for status in (401,403,404,429,500,502,503):
+            with self.subTest(status=status):
+                error = HTTPError(m.API+"/actions/artifacts/1/zip",status,"injected",{},None)
+                with patch.object(m,"build_opener") as opener:
+                    opener.return_value.open.side_effect = error
+                    with self.assertRaises(HTTPError) as caught:
+                        m.GitHub("fake",read_only=True).request("/actions/artifacts/1/zip",raw=True)
+                    self.assertEqual(caught.exception.code,status)
+                    self.assertEqual(opener.return_value.open.call_count,1)
+
+    def test_redirect_does_not_forward_authorization(self):
+        for status in (301,302,303,307,308):
+            with self.subTest(status=status):
+                with patch.object(m,"build_opener") as opener:
+                    opener.return_value.open.return_value = Response(b"zip",length=3)
+                    self.assertEqual(m.GitHub("fake",True).request("/actions/artifacts/1/zip",raw=True),b"zip")
+                    req = opener.return_value.open.call_args.args[0]
+                    self.assertEqual(req.get_header("Authorization"),"Bearer fake")
+                    dest = m.SecureRedirect().redirect_request(req,None,status,"redirect",{},"https://cdn.example.invalid/blob")
+                    self.assertIsNone(dest.get_header("Authorization"))
+                    self.assertEqual(dest.get_method(),"GET")
+                    self.assertEqual(dest.get_header("Accept"),"application/octet-stream")
+
+    def test_insecure_or_mutating_redirect_refused(self):
+        handler=m.SecureRedirect()
+        for url in ("http://cdn.example.invalid/zip","https://user:pass@cdn.example.invalid/zip"):
+            with self.assertRaisesRegex(RuntimeError,"Unsafe HTTP redirect"):
+                handler.redirect_request(m.Request(m.API+"/asset"),None,302,"redirect",{},url)
+        for method in ("POST","PATCH","DELETE"):
+            with self.assertRaisesRegex(RuntimeError,"Unsafe HTTP redirect"):
+                handler.redirect_request(m.Request(m.API+"/asset",method=method),None,302,"redirect",{},"https://cdn.example.invalid/blob")
+
+    def test_partial_or_oversized_http_body_refused(self):
+        cases = [(Response(b"part",length=8),"Incomplete HTTP"),(Response(b"part",status=206,length=4),"Incomplete binary"),
+                 (Response(b"part",length=8),"too large"),(Response(b"012345"),"too large"),
+                 (Response(b"part",length="bad"),"Invalid HTTP")]
+        for i,(response,message) in enumerate(cases):
+            with self.subTest(case=i),patch.object(m,"build_opener") as opener:
+                opener.return_value.open.return_value=response
+                with self.assertRaisesRegex(RuntimeError,message):
+                    m.GitHub("fake",True).request("/asset",raw=True,max_bytes=5 if i>=2 else 20)
+
+    def test_transport_interruption_then_fresh_get(self):
+        with patch.object(m,"build_opener") as opener:
+            opener.return_value.open.side_effect=[URLError("timeout"),Response(b"whole",length=5)]
+            api=m.GitHub("fake",True)
+            with self.assertRaises(URLError):
+                api.request("/asset",raw=True)
+            self.assertEqual(api.request("/asset",raw=True),b"whole")
+        with patch.object(m,"build_opener") as opener:
+            response=Mock(status=200,headers={})
+            response.__enter__=Mock(return_value=response)
+            response.__exit__=Mock(return_value=False)
+            response.read.side_effect=IncompleteRead(b"part",8)
+            opener.return_value.open.return_value=response
+            with self.assertRaises(IncompleteRead):
+                api.request("/asset",raw=True)
 
 
 class ProtectedPreviewTests(unittest.TestCase):
@@ -172,6 +256,40 @@ class ProtectedPreviewTests(unittest.TestCase):
         # New instance models the original runner being gone.
         g=m.Gate(self.api,self.root,dict(ENV))
         g.rollback(g.load_bundle())
+        self.assert_restored()
+
+    def test_http_502_starter_asset_recovery(self):
+        self.api.request("/releases/1","PATCH",self.g.pending_meta(self.s))
+        self.api.starter_upload=(1,m.NAMES[1])
+        with self.assertRaises(HTTPError) as caught:
+            self.g.write_payload(self.s,1,self.g.bundle/"candidate")
+        self.assertEqual(caught.exception.code,502)
+        self.assertEqual(self.api.tables[1][m.NAMES[1]]["state"],"starter")
+        self.g.rollback(self.s)
+        self.assert_restored()
+        self.assertFalse(any("/releases/2" in path for _,path in self.api.writes))
+
+    def test_rollback_retains_marker_until_verified_download(self):
+        self.api.request("/releases/1","PATCH",self.g.pending_meta(self.s))
+        self.g.write_payload(self.s,1,self.g.bundle/"candidate")
+        self.api.truncate_asset=(1,m.NAMES[0])
+        with self.assertRaisesRegex(RuntimeError,"Downloaded digest mismatch"):
+            self.g.rollback(self.s)
+        self.assertEqual(self.api.releases[1]["body"],self.g.pending_meta(self.s)["body"])
+        self.assertTrue(self.g.recovery_state(self.s))
+        before=len(self.api.writes)
+        self.g.rollback(self.s)
+        self.assert_restored()
+        self.assertEqual(self.api.writes[before:],[("PATCH","/releases/1")])
+
+    def test_rollback_retains_marker_if_stable_download_fails(self):
+        self.api.request("/releases/1","PATCH",self.g.pending_meta(self.s))
+        self.g.write_payload(self.s,1,self.g.bundle/"candidate")
+        self.api.truncate_asset=(2,m.NAMES[0])
+        with self.assertRaisesRegex(RuntimeError,"Downloaded digest mismatch"):
+            self.g.rollback(self.s)
+        self.assertTrue(self.g.recovery_state(self.s))
+        self.g.rollback(self.s)
         self.assert_restored()
 
     def test_foreign_transaction_refused(self):
@@ -270,13 +388,89 @@ class ProtectedPreviewTests(unittest.TestCase):
                 dest.download_bundle({"id":200,"size_in_bytes":len(good)},"0"*64)
             self.assertFalse(dest.bundle.exists())
         with patch.object(dest,"call",return_value=bad):
-            with self.assertRaisesRegex(RuntimeError,"Unexpected recovery archive entries"):
+            with self.assertRaisesRegex(RuntimeError,"Unexpected archive entries"):
                 dest.download_bundle({"id":200,"size_in_bytes":len(bad)},m.digest(bad))
             self.assertFalse(dest.bundle.exists())
         with patch.object(dest,"call",return_value=good):
             dest.download_bundle({"id":200,"size_in_bytes":len(good)},m.digest(good))
         dest.verify_bundle(dest.load_bundle())
 
+
+    def test_partial_zip_and_crc_error_leave_no_output_then_retry(self):
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_STORED) as z:
+            z.writestr("sha256.txt",b"unique-checksum")
+            z.writestr(m.NAMES[0],b"exe")
+        good=buf.getvalue()
+        bad=good.replace(b"unique-checksum",b"broken-checksum",1)
+        dest=self.root/"fast"
+        expected={"sha256.txt":1024,m.NAMES[0]:100}
+        a={"id":200,"size_in_bytes":len(good)}
+        with patch.object(self.g,"call",return_value=good[:-10]):
+            with self.assertRaisesRegex(RuntimeError,"archive SHA-256 mismatch"):
+                self.g.download_zip(a,m.digest(good),dest,expected,10000)
+        self.assertFalse(dest.exists())
+        with patch.object(self.g,"call",return_value=bad):
+            with self.assertRaises(zipfile.BadZipFile):
+                self.g.download_zip(a,m.digest(bad),dest,expected,10000)
+        self.assertFalse(dest.exists())
+        with patch.object(self.g,"call",return_value=good):
+            self.g.download_zip(a,m.digest(good),dest,expected,10000)
+        self.assertEqual((dest/m.NAMES[0]).read_bytes(),b"exe")
+
+    def test_historical_plan_scope_and_publish_rejection(self):
+        self.g.env["INPUT_OPERATION"]="plan"
+        self.c["sourceSha"]=OLD_SRC
+        run={"event":"push","head_branch":"main"}
+        a={"id":200,"name":"builder-release-exe-"+"4"*40,"expired":False}
+        jobs={"jobs":[{"conclusion":"success","steps":[{"name":n,"conclusion":"success"} for n in m.REQUIRED_FAST]}]}
+        def git(*args):
+            if args[0]=="merge-base":
+                return ""
+            if args[0]=="diff":
+                return m.WORKFLOW+"\nservices/product.rs"
+            return "4"*40
+        with patch.object(self.g,"owner"),patch.object(self.g,"live_main"),patch.object(self.g,"git",side_effect=git):
+            with self.assertRaisesRegex(RuntimeError,"outside delivery-only"):
+                self.g.provenance(self.c)
+        with patch.object(self.g,"owner"),patch.object(self.g,"live_main"),patch.object(self.g,"git",side_effect=lambda *a: m.WORKFLOW if a[0]=="diff" else git(*a)),patch.object(self.g,"run",return_value=run),patch.object(self.g,"artifact",return_value=a),patch.object(self.g,"call",side_effect=[jobs,{"artifacts":[a]}]):
+            self.assertEqual(self.g.provenance(self.c)[0],"4"*40)
+        self.g.env["INPUT_OPERATION"]="publish"
+        with patch.object(self.g,"owner"),patch.object(self.g,"live_main"):
+            with self.assertRaisesRegex(RuntimeError,"plan-only"):
+                self.g.provenance(self.c)
+
+    def test_existing_preview_plan_stages_identical_payload_only(self):
+        # Use the old release as an exact accepted candidate, but preserve public
+        # JSON bytes when JSON key ordering in freshly staged manifest differs.
+        self.g.env["INPUT_OPERATION"]="plan"
+        self.g.env["GITHUB_SHA"]=SRC
+        self.c.update(sourceSha=OLD_SRC,version="2.3.0",exeSha=self.old[m.NAMES[0]])
+        baseline=self.root/"baseline"
+        shutil.copytree(self.g.bundle/"previous",baseline)
+        shutil.rmtree(self.g.bundle)
+        b=self.root/"builder-output";b.mkdir()
+        shutil.copyfile(baseline/m.NAMES[0],b/m.NAMES[0])
+        (b/"sha256.txt").write_text(self.c["exeSha"])
+        (self.g.source/"portable-next").mkdir(parents=True)
+        (self.g.source/"portable-next"/"tauri.conf.json").write_text('{"version":"2.3.0"}')
+        def ps(args,**kwargs):
+            if args[3].endswith("stage-update.ps1"):
+                candidate=self.g.bundle/"candidate"
+                shutil.copytree(baseline,candidate)
+                p=candidate/"update.json"
+                p.write_text(json.dumps(json.loads(p.read_text()),sort_keys=True,indent=2))
+        with patch.object(self.g,"candidate_inputs",return_value=self.c),patch.object(self.g,"provenance",return_value=("4"*40,"artifact")),patch.object(self.g,"download_fast",return_value="sha256:"+"5"*64),patch.object(m.subprocess,"run",side_effect=ps),patch.object(self.g,"live_main"):
+            self.g.prepare()
+        s=self.g.load_bundle()
+        self.assertTrue(s["auditExisting"])
+        self.assertEqual(s["candidateHashes"],self.old)
+        self.assertEqual(self.api.writes,[])
+        with self.assertRaisesRegex(RuntimeError,"Only publication"):
+            self.g.rollback(s)
+        s["operation"]="publish"
+        with self.assertRaisesRegex(RuntimeError,"Existing audit"):
+            self.g.verify_bundle(s)
 
     def test_recovery_requires_failed_run(self):
         r={"status":"completed","conclusion":"success","event":"workflow_dispatch","head_branch":"main","actor":{"login":"dreamkinRU"}}
