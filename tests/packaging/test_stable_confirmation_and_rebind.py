@@ -4,6 +4,8 @@ import copy
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,7 +23,7 @@ class ConfirmationTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name)
-        self.scripts={c.E2E_PATH:b'// exact E2E\n',c.UIA_PATH:b'// exact accepted UIA\n'}
+        self.scripts={c.E2E_PATH:b'// exact E2E\n',c.ENV_PATH:b'// exact accepted environment\n',c.UIA_PATH:b'// exact accepted UIA\n'}
         self.blobs={n:c.git_blob(b) for n,b in self.scripts.items()}
         self.receipt={'attempted':True,'ownedWindow':True,'exactText':True,'controlledDom':True,
                       'appPid':6684,'dialogPid':6684,'cancelCount':1,'expectedVersion':c.VERSION,
@@ -30,13 +32,23 @@ class ConfirmationTests(unittest.TestCase):
     def test_exact_overlay_copies_unchanged_accepted_files(self):
         with patch.object(c,'BLOBS',self.blobs):
             script,env=c.prepare(Path('accepted-source'),self.root,read=lambda _,n:self.scripts[n])
-        self.assertEqual(script.read_bytes(),self.scripts[c.E2E_PATH]);self.assertEqual(script.with_name('preview-uia-original.ps1').read_bytes(),self.scripts[c.UIA_PATH])
+        self.assertEqual(script.read_bytes(),self.scripts[c.E2E_PATH]);self.assertEqual(script.with_name('update-e2e-env.mjs').read_bytes(),self.scripts[c.ENV_PATH]);self.assertEqual(script.with_name('preview-uia-original.ps1').read_bytes(),self.scripts[c.UIA_PATH])
         self.assertEqual(script.with_name('preview-uia.ps1').read_bytes(),(c.ROOT/'tests/native/stable-confirmation-uia.ps1').read_bytes())
         self.assertEqual(env['DBM_STABLE_CONFIRM_VERSION'],'0.1.29');self.assertEqual(env['DBM_STABLE_CONFIRM_SOURCE'],p.SOURCE)
         self.assertEqual(Path(env['DBM_STABLE_CONFIRM_RECEIPT']),self.root/'stable-confirmation.json')
     def test_tampered_accepted_harness_is_refused(self):
-        with patch.object(c,'BLOBS',self.blobs),self.assertRaisesRegex(ValueError,'blob mismatch'):
-            c.prepare(Path('accepted-source'),self.root,read=lambda _,n:b'changed')
+        for path in self.scripts:
+            with self.subTest(path=path),patch.object(c,'BLOBS',self.blobs),self.assertRaisesRegex(ValueError,'blob mismatch'):
+                c.prepare(Path('accepted-source'),self.root,read=lambda _,n,p=path:b'changed' if n==p else self.scripts[n])
+    @unittest.skipUnless(shutil.which('node'),'Node.js is required')
+    def test_overlay_resolves_e2e_imports(self):
+        scripts={**self.scripts,
+                 c.E2E_PATH:b'import {updateTestEnvironment} from "./update-e2e-env.mjs";\nif (!updateTestEnvironment()) process.exit(1);\n',
+                 c.ENV_PATH:b'export function updateTestEnvironment() { return true; }\n'}
+        blobs={n:c.git_blob(b) for n,b in scripts.items()}
+        with patch.object(c,'BLOBS',blobs):
+            script,_=c.prepare(Path('accepted-source'),self.root,read=lambda _,n:scripts[n])
+        subprocess.run(['node',str(script)],check=True,timeout=10)
     def test_valid_receipt(self):
         f=self.root/'stable-confirmation.json';f.write_text(json.dumps(self.receipt),encoding='utf-8')
         self.assertEqual(c.verify_receipt(f),self.receipt)

@@ -8,8 +8,10 @@ from protected_delivery_receipt import require, unique_object
 from protected_stable_preflight import SOURCE
 
 E2E_PATH = 'tests/native/stable-update-e2e.mjs'
+ENV_PATH = 'tests/native/update-e2e-env.mjs'
 UIA_PATH = 'tests/native/preview-uia.ps1'
 BLOBS = {E2E_PATH: 'bceaed24298e39c86f87b08406a45c3c9e8f8378',
+         ENV_PATH: 'd5a917bec6666d93ad6ba1961720a19fb5885557',
          UIA_PATH: '487f3de53363963b6afc4897d6e7414035e73236'}
 VERSION = '0.1.29'
 MESSAGE = (f'Канал Stable. Скачать и установить drmBuildManager {VERSION} ({SOURCE[:12]})? '
@@ -37,7 +39,9 @@ def prepare(source, root, read=exact_source):
     root = Path(root).resolve()
     overlay = root / 'acceptance' / 'tests' / 'native'
     overlay.mkdir(parents=True, exist_ok=True)
-    for path, target in ((E2E_PATH, 'stable-update-e2e.mjs'), (UIA_PATH, 'preview-uia-original.ps1')):
+    for path, target in ((E2E_PATH, 'stable-update-e2e.mjs'),
+                         (ENV_PATH, 'update-e2e-env.mjs'),
+                         (UIA_PATH, 'preview-uia-original.ps1')):
         data = read(source, path)
         require(git_blob(data) == BLOBS[path], 'Accepted test blob mismatch: '+path)
         (overlay/target).write_bytes(data)
