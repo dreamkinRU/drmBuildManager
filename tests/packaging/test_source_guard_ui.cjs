@@ -27,8 +27,8 @@ function harness({current=project, confirm=false, startError, inspectError, upda
       core:{async invoke(name,args){calls.push({name,args});
         switch(name){
           case 'inspect_project': if(inspectError)throw Error(inspectError);return {...current};
-          case 'resolve_project_revision': return sha;
-          case 'check_build_remote_main': if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return sha;
+          case 'resolve_project_revision': if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return sha;
+          case 'check_build_remote_main': throw Error('Network calls forbidden in local build');
           case 'start_build': if(startError)throw Error(startError);return;
           case 'update_project': if(updateError)throw Error(updateError);return {...current,workspace:'G:\\worktrees\\studio',dirty:false};
           case 'list_projects': return [];
@@ -133,19 +133,25 @@ test('Active app update blocks build, source sync and revision changes',async()=
  assert.equal(h.get('overviewBuildOnly').disabled,true);
 });
 
-test('Pending Git fetch is visible before a compiler request and cancellation is explicit',async()=>{
+test('Compatible pinned Studio builds offline, with a bound SHA and no network calls',async()=>{
+  const h=harness({resolveError:'Offline: no GitHub connection'});h.seed();
+  await h.run('buildWithUpdate(false)');
+  assert.deepEqual(h.calls.map(c=>c.name),['inspect_project','start_build']);
+  assert.equal(h.calls[1].args.expectedSha,sha);
+  assert.equal(h.confirmations.length,0);
+  assert.match(h.get('details').textContent,/Local First/);
+});
+test('Explicit update route still resolves the remote target and shows failures',async()=>{
   let finish;
   const resolveWait=new Promise(resolve=>{finish=resolve;});
-  const h=harness({resolveWait,resolveError:'Git ls-remote: превышено 90 с'});h.seed();
+  const h=harness({current:{...project,dirty:true},resolveWait,resolveError:'Git fetch: превышено 90 с'});h.seed();
   const task=h.run('buildWithUpdate(false)');
-  for(let i=0;i<20&&!h.calls.some(c=>c.name==='check_build_remote_main');i++)await new Promise(resolve=>setImmediate(resolve));
-  assert.match(h.get('buildCurrentOperation').textContent,/Git ls-remote origin/);
-  assert.match(h.get('details').textContent,/проверка актуального main/);
+  for(let i=0;i<20&&!h.calls.some(c=>c.name==='resolve_project_revision');i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.match(h.get('buildCurrentOperation').textContent,/Разрешение ревизии профиля/);
   assert.equal(h.run('busy'),true);
   assert.equal(h.calls.some(c=>c.name==='start_build'),false);
   finish();await task;
   assert.match(h.get('details').textContent,/превышено 90 с/);
-  assert.match(h.get('buildCurrentOperation').textContent,/не подтверждена/);
   assert.equal(h.run('busy'),false);
-  assert.equal(h.calls.some(c=>c.name==='start_build'),false);
+  assert.equal(h.calls.some(c=>c.name==='start_build'||c.name==='update_project'),false);
 });

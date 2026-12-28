@@ -360,29 +360,6 @@ fn resolve_revision(root:&Path,target:&str,is_sha:bool)->Result<String,String>{
     if is_sha&&git(root,&["cat-file","-e",&format!("{target}^{{commit}}")]).is_err(){git(root,&["fetch","origin",target])?;}
     git(root,&["rev-parse","--verify","--end-of-options",&format!("{target}^{{commit}}")])
 }
-// For the historical-build confirmation, query the live main SHA without downloading objects.
-#[tauri::command]
-async fn check_build_remote_main(workspace:String)->Result<String,String>{
-    tauri::async_runtime::spawn_blocking(move||{
-        let project=inspect(workspace)?;
-        let result=network_git(Path::new(&project.workspace),&["ls-remote","--exit-code","origin","refs/heads/main"],||false,|_|{})?;
-        parse_remote_main(&result)
-    }).await.map_err(|e|e.to_string())?
-}
-fn parse_remote_main(result:&str)->Result<String,String>{
-    let mut matches=result.lines().filter_map(|line|line.split_once('\t')).filter(|(_,name)|*name=="refs/heads/main");
-    let (sha,_)=matches.next().ok_or("Удалённый main не найден")?;
-    if matches.next().is_some()||sha.len()!=40||!sha.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Некорректный SHA удалённого main".into())}
-    Ok(sha.to_owned())
-}
-#[test]
-fn remote_main_requires_exact_ref_and_full_sha(){
-    let sha="a".repeat(40);
-    assert_eq!(parse_remote_main(&format!("{sha}\trefs/heads/main")).unwrap(),sha);
-    assert!(parse_remote_main("abc\trefs/heads/main").is_err());
-    assert!(parse_remote_main(&format!("{sha}\trefs/heads/other")).is_err());
-    assert!(parse_remote_main(&format!("{sha}\trefs/heads/main\n{sha}\trefs/heads/main")).is_err());
-}
 #[tauri::command]
 async fn resolve_project_revision(workspace:String,target:String)->Result<String,String>{
     tauri::async_runtime::spawn_blocking(move||{
@@ -1051,13 +1028,18 @@ mod native_tests {
     }
 }
 
-fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
+fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool,selected_sha:String)->Result<(),String>{
     let notify=Arc::new(move|kind:&str,message:String,step:usize|emit(&app,kind,message,step));
-    run_profile_with_notify(notify,workspace,profile_id,state,launch)
+    run_profile_with_notify(notify,workspace,profile_id,state,launch,&selected_sha)
 }
-fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool)->Result<(),String>{
-    notify("info",format!("Проверка рабочей копии: {}",workspace),0);
+fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool,selected_sha:&str)->Result<(),String>{
+    let preflight_started=std::time::Instant::now();
+    notify("info",format!("Локальная подготовка (без обновления исходников): {}",workspace),0);
     let project=inspect(workspace)?;
+    if selected_sha.len()!=40||!selected_sha.bytes().all(|b|b.is_ascii_hexdigit())||!selected_sha.eq_ignore_ascii_case(&project.sha){
+        return Err("SHA изменился после выбора ревизии или не был выбран; повторите проверку проекта".into())
+    }
+    if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Подготовка остановлена пользователем".into())}
     let root=PathBuf::from(&project.workspace);
     notify("info",format!("Чтение профиля: {}",profile_id),0);
     let profile_path=profile_file(&profile_id)?;
@@ -1091,6 +1073,10 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     }
     let expected_sha=build.resolve_source_sha(&root)?;
     if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",expected_sha,project.sha))}
+    // A compatible local pin is the build target, not a claim that origin/main is current.
+    // The profile, source tree, toolchain and output receipts are still checked as before.
+    if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Подготовка остановлена пользователем".into())}
+    let preflight_ms=preflight_started.elapsed().as_millis();
     let log_dir=config_file("logs")?;
     std::fs::create_dir_all(&log_dir).map_err(|e|format!("Создание папки журналов: {e}"))?;
     let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
@@ -1125,6 +1111,8 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     let sha=BUILDER_SHA.get_or_init(||std::env::current_exe().ok()
         .and_then(|path|file_sha256(&path).ok()).unwrap_or_else(||"unavailable".into()));
     reporter("info",format!("Builder v{} · PID {} · EXE SHA-256 {sha}",env!("CARGO_PKG_VERSION"),std::process::id()),0);
+    reporter("info",format!("Local First: SHA {} проверен локально; актуальность origin не проверялась. Для синхронизации используйте «Обновить исходники».",project.sha),0);
+    reporter("timing",format!("Performance: local build preflight {preflight_ms} ms"),0);
     // Previous local output without a matching verified receipt is never accepted
     // merely because the file exists. Keep it in a per-run backup, not delete it.
     let mut result=(||->Result<(),String>{
@@ -1150,7 +1138,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     }
     if result.is_ok(){
         match inspect(project.workspace.clone()){
-            Ok(current) if current.sha==project.sha && (build.repository.is_none() || !current.dirty)=>{},
+            Ok(current) if current.sha==project.sha && current.origin==project.origin && (build.repository.is_none() || !current.dirty)=>{},
             Ok(current)=>{let changes=source_changes(&root,&current.origin).map(|v|v.join("; ")).unwrap_or_else(|e|format!("git status: {e}"));result=Err(format!("Исходники изменились во время сборки; результат не принят; SHA {} -> {}; origin {}; unexpected changes: {}",project.sha,current.sha,current.origin,changes));},
             Err(error)=>result=Err(error)
         }
@@ -2435,22 +2423,8 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     report("timing",format!("Performance: complete profile {} ms",profile_started.elapsed().as_millis()),total);
     Ok(())
 }
-fn revision_guard(local:&str, expected:Option<&str>, remote:Option<&str>, historical:bool)->Result<(),String>{
-    if expected!=Some(local){return Err("SHA изменился после выбора ревизии".into())}
-    if remote!=Some(local)&&!historical{return Err("Историческая или непроверенная ревизия: требуется явное подтверждение".into())}
-    Ok(())
-}
-#[cfg(test)]
-#[test]
-fn smart_revision_guard_regression(){
-    assert!(revision_guard("old",Some("old"),Some("new"),false).is_err());
-    assert!(revision_guard("old",Some("old"),Some("new"),true).is_ok());
-    assert!(revision_guard("new",Some("old"),Some("new"),true).is_err());
-    assert!(revision_guard("new",Some("new"),Some("new"),false).is_ok());
-    assert!(revision_guard("old",Some("old"),None,false).is_err());
-}
 #[tauri::command]
-async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool,expected_sha:Option<String>,historical:Option<bool>)->Result<(),String>{
+async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool,expected_sha:String)->Result<(),String>{
     {
         let mut job=state.0.lock().map_err(|e|e.to_string())?;
         if job.running||job.updating{return Err("Сборка или обновление приложения уже выполняется".into())}
@@ -2459,26 +2433,8 @@ async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,worksp
     let current=state.0.clone();
     tauri::async_runtime::spawn(async move{
         let clone=current.clone();let handle=app.clone();
-        let result=tauri::async_runtime::spawn_blocking(move||{
-            emit(&handle,"info","Подготовка: проверка рабочей копии и Source Guard".into(),0);
-            let project=inspect(workspace.clone())?;
-            let cancelled=||clone.lock().map(|job|job.cancel).unwrap_or(true);
-            if cancelled(){return Err("Подготовка остановлена пользователем".into())}
-            if project.origin.to_ascii_lowercase().contains("dreamkinru/drmllmstudio") {
-                let root=Path::new(&project.workspace);
-                let profile=read_profile(&profile_id)?;
-                emit(&handle,"info","Подготовка: git fetch --tags origin (проверка происхождения SHA, максимум 90 с)".into(),0);
-                let remote=network_git(root,&["fetch","--tags","origin"],||cancelled(),|seconds|
-                    emit(&handle,"heartbeat",format!("Подготовка: Git fetch выполняется {seconds} сек (Stop доступен)"),0))
-                    .and_then(|_|{let reference=profile.release_tag.as_ref().map(|tag|format!("refs/tags/{tag}^{{commit}}")).unwrap_or_else(||"refs/remotes/origin/main".into());git(root,&["rev-parse","--verify","--end-of-options",&reference])});
-                if cancelled(){return Err("Подготовка остановлена пользователем".into())}
-                if let Err(ref error)=remote{emit(&handle,"info",format!("Проверка удалённой ревизии: {error}"),0);}
-                revision_guard(&project.sha,expected_sha.as_deref(),remote.as_ref().ok().map(String::as_str),historical.unwrap_or(false))?;
-                emit(&handle,"info","Подготовка: проверка ревизии завершена".into(),0);
-            }
-            if cancelled(){return Err("Подготовка остановлена пользователем".into())}
-            run_profile(handle,workspace,profile_id,clone,launch)
-        }).await;
+        let result=tauri::async_runtime::spawn_blocking(move||
+            run_profile(handle,workspace,profile_id,clone,launch,expected_sha)).await;
         let message=match result{
             Ok(Ok(()))=>("done","Сборка завершена успешно".to_string()),
             Ok(Err(e))=>("error",e),
@@ -2986,7 +2942,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,check_build_remote_main,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
@@ -3026,7 +2982,7 @@ mod failure_injection_tests {
     fn run(f: &Fixture, id: &str) -> (Result<(), String>, PathBuf) {
         std::env::set_var("DBM_CONFIG_DIR", &f.config);
         let state = Arc::new(Mutex::new(JobState { running: true, cancel: false, updating: false }));
-        let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), id.to_string(), state, false);
+        let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), id.to_string(), state, false, &f.sha);
         std::env::remove_var("DBM_CONFIG_DIR");
         (result, f.config.join("logs"))
     }
@@ -3061,6 +3017,48 @@ mod failure_injection_tests {
 
     fn cleanup(f: &Fixture) {
         let _ = std::fs::remove_dir_all(&f.base);
+    }
+
+    #[test]
+    fn fi_local_first_builds_pinned_fixture_with_git_transport_disabled() {
+        let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let mut f=fixture("local-first-offline");
+        // Production-like origin identity, but Git itself refuses HTTPS transport.
+        git(&f.root,&["remote","add","origin","https://github.com/dreamkinRU/drmLLMstudio.git"]).unwrap();
+        git(&f.root,&["config","--local","protocol.https.allow","never"]).unwrap();
+        std::fs::write(f.root.join("main.rs"),"fn main(){println!(\"offline fixture\");}").unwrap();
+        std::fs::write(f.root.join(".gitignore"),"fixture.exe\nfixture.pdb\n").unwrap();
+        git(&f.root,&["add","main.rs",".gitignore"]).unwrap();
+        git(&f.root,&["commit","-m","offline fixture"]).unwrap();
+        f.sha=git(&f.root,&["rev-parse","HEAD"]).unwrap();
+        assert!(git(&f.root,&["fetch","origin"]).is_err(),"Git transport must be disabled");
+        let id="offline";
+        write_profile(&f,id,serde_json::json!([
+            {"operation":"process","cwd":".","executable":"rustc","args":["main.rs","-o","fixture.exe"]}
+        ]),serde_json::json!([{"kind":"desktop","path":"fixture.exe"}]));
+        let (result,logs)=run(&f,id);
+        assert!(result.is_ok(),"offline pinned source must build: {result:?}");
+        assert_eq!(manifest(&logs)["status"],"PASS");
+        assert!(journal_contains(&logs,"Local First:"));
+        assert!(f.root.join("fixture.exe").is_file());
+        let before=file_sha256(&f.root.join("fixture.exe")).unwrap();
+        // Use the real Studio repository policy for rejection checks. The minimal
+        // compile fixture intentionally has no toolchain provisioning requirement.
+        let p=f.config.join("profiles").join(id).join("profile.json");
+        let mut doc:serde_json::Value=serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        doc["repository"]=serde_json::json!("dreamkinru/drmllmstudio");
+        std::fs::write(&p,serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        // Reject stale selection and dirty checkout before touching accepted output.
+        std::env::set_var("DBM_CONFIG_DIR",&f.config);
+        let state=Arc::new(Mutex::new(JobState{running:true,cancel:false,updating:false}));
+        let stale=run_profile_with_notify(notify_sink(),f.root.to_string_lossy().into_owned(),id.into(),state.clone(),false,&"0".repeat(40)).unwrap_err();
+        assert!(stale.contains("SHA изменился"),"{stale}");
+        std::fs::write(f.root.join("main.rs"),"fn main(){panic!(\"dirty\");}").unwrap();
+        let dirty=run_profile_with_notify(notify_sink(),f.root.to_string_lossy().into_owned(),id.into(),state,false,&f.sha).unwrap_err();
+        assert!(dirty.contains("локальные изменения"),"{dirty}");
+        assert_eq!(file_sha256(&f.root.join("fixture.exe")).unwrap(),before);
+        std::env::remove_var("DBM_CONFIG_DIR");
+        cleanup(&f);
     }
 
     #[test]
@@ -3231,7 +3229,7 @@ mod failure_injection_tests {
             }
         });
         let state = Arc::new(Mutex::new(JobState { running: true, cancel: false, updating: false }));
-        let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), "fi-tamper".to_string(), state, false);
+        let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), "fi-tamper".to_string(), state, false, &f.sha);
         tamper.join().unwrap();
         std::env::remove_var("DBM_CONFIG_DIR");
         let error = result.expect_err("tampered profile must fail the run");
@@ -3266,7 +3264,7 @@ mod failure_injection_tests {
             }
         });
         let started = std::time::Instant::now();
-        let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), "fi-cancel".to_string(), state, false);
+        let result = run_profile_with_notify(notify_sink(), f.root.to_string_lossy().into_owned(), "fi-cancel".to_string(), state, false, &f.sha);
         canceller.join().unwrap();
         std::env::remove_var("DBM_CONFIG_DIR");
         assert!(started.elapsed() < Duration::from_secs(30), "cancellation must be prompt");
