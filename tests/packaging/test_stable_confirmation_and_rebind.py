@@ -34,8 +34,15 @@ class ConfirmationTests(unittest.TestCase):
             script,env=c.prepare(Path('accepted-source'),self.root,read=lambda _,n:self.scripts[n])
         self.assertEqual(script.read_bytes(),self.scripts[c.E2E_PATH]);self.assertEqual(script.with_name('update-e2e-env.mjs').read_bytes(),self.scripts[c.ENV_PATH]);self.assertEqual(script.with_name('preview-uia-original.ps1').read_bytes(),self.scripts[c.UIA_PATH])
         self.assertEqual(script.with_name('preview-uia.ps1').read_bytes(),(c.ROOT/'tests/native/stable-confirmation-uia.ps1').read_bytes())
-        self.assertEqual(env['DBM_STABLE_CONFIRM_VERSION'],'0.1.29');self.assertEqual(env['DBM_STABLE_CONFIRM_SOURCE'],p.SOURCE)
-        self.assertEqual(Path(env['DBM_STABLE_CONFIRM_RECEIPT']),self.root/'stable-confirmation.json')
+        self.assertEqual(env,{})
+    def test_confirmation_uses_script_relative_receipt_without_filtered_env(self):
+        with patch.object(c,'BLOBS',self.blobs):
+            script,_=c.prepare(Path('accepted-source'),self.root,read=lambda _,n:self.scripts[n])
+        uia=script.with_name('preview-uia.ps1').read_text(encoding='utf-8-sig')
+        self.assertNotIn('DBM_STABLE_CONFIRM_',uia)
+        self.assertIn('../../../stable-confirmation.json',uia)
+        self.assertIn(f"$version='{c.VERSION}'; $source='{p.SOURCE}'",uia)
+        self.assertEqual((script.parent/'../../../stable-confirmation.json').resolve(),self.root/'stable-confirmation.json')
     def test_tampered_accepted_harness_is_refused(self):
         for path in self.scripts:
             with self.subTest(path=path),patch.object(c,'BLOBS',self.blobs),self.assertRaisesRegex(ValueError,'blob mismatch'):
@@ -70,14 +77,17 @@ class RebindTests(unittest.TestCase):
             a=pub.rows(self.restored)[n];a['id']+=100;a['created_at']='rollback';a['updated_at']='rollback'
         marker=f'protected-stable-run:{pub.RESTORE_RUN}:1;plan:{pub.PLAN_RUN};source:{p.SOURCE}'
         self.rollback={'pass':True,'planRun':pub.PLAN_RUN,'backupArtifact':pub.BACKUP_ID,'transaction':marker,'sha256':{n:pub.digest(b) for n,b in self.baseline.items()}}
+        self.failure={'pass':False,'mode':'actual-button','sourceSha':p.SOURCE,'from':'0.1.27','to':'0.1.29',
+                      'error':'actual update confirmation or process exit timed out: Missing absolute Stable confirmation receipt path'}
         self.log=('Stable confirmation contract PASS: 1 exact logged dialog, 8 rejected variants\n'
-                  'ERR_MODULE_NOT_FOUND: Cannot find module update-e2e-env.mjs\n').encode()
+                  'Missing absolute Stable confirmation receipt path\n'
+                  'actual update confirmation or process exit timed out\n').encode()
         self.steps=[{'name':n,'status':'completed','conclusion':'success'} for n in ('Restore interrupted transaction if runner remains available','Run actions/upload-artifact@v4')]
         self.job={'name':'protected-publish','id':pub.RESTORE_JOB,'steps':self.steps}
     def evidence(self,extra=False):
         b=io.BytesIO()
         with zipfile.ZipFile(b,'w') as z:
-            z.writestr('rollback.json',json.dumps(self.rollback))
+            z.writestr('rollback.json',json.dumps(self.rollback));z.writestr('stable-update-evidence.json',json.dumps(self.failure))
             if extra:z.writestr('transaction.json','{}')
         return b.getvalue()
     def verify(self,*,check_live=True,live=None,extra=False,pinned=None,run_snapshot=None,artifact_change=None):
@@ -120,9 +130,12 @@ class RebindTests(unittest.TestCase):
     def test_missing_successful_restore_step_rejected(self):
         self.steps[0]['conclusion']='failure'
         with self.assertRaisesRegex(ValueError,'Missing rollback step'):self.verify()
-    def test_missing_module_log_required(self):
+    def test_failed_receipt_log_required(self):
         self.log=b'Stable confirmation contract PASS; different failure'
         with self.assertRaisesRegex(ValueError,'Unexpected rollback failure log'):self.verify()
+    def test_failed_acceptance_signature_required(self):
+        self.failure['error']='different failure'
+        with self.assertRaisesRegex(ValueError,'Unexpected failed acceptance evidence'):self.verify()
     def test_original_request_cannot_publish_again(self):
         for q in (pub.ORIGINAL_PUBLISH_REQUEST,pub.RESTORE_REQUEST):
             with self.subTest(request=q['evidence'].get('restoredRun')),self.assertRaises(ValueError):pub.validate_request(q)

@@ -26,10 +26,10 @@
     "preflightRun": 52269132379,
     "backupArtifact": 18040125335,
     "backupSha256": "71706b6bb1c8bbbb22233dfce22f878bb89b1a4784be0408b47cf2381564cb7d",
-    "restoredRun": 52280667336,
-    "rollbackArtifact": 18043283908,
-    "rollbackSha256": "07f3227ef6d85c3c54dc9673643f7d28460ad91b5c38ca4bc7d6dc6ff8916d75",
-    "rollbackLogSha256": "8860df947c49be93d28d939369894a37d18c848c37de1c177764f47f94b60add",
-    "restoredSnapshotSha256": "970fa31655376013672473c53d4ad3bf4197c06f5bbc9037c52cbf2dde997b44"
+    "restoredRun": 52304184263,
+    "rollbackArtifact": 18055130140,
+    "rollbackSha256": "1dee7508016a706936ac63c31af3c8fdee328049078f20386d617d0d13f4bd1c",
+    "rollbackLogSha256": "cf4c33287d66caa283fc1e1d89c432bd611647d23684e79b6f0a17235af64fa6",
+    "restoredSnapshotSha256": "8441e0dc4ca39e328a8d5b96d67290232948cfc1f8a37aca76a8b32f27dd99d5"
   }
 }
