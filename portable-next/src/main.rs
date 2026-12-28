@@ -2554,36 +2554,66 @@ struct DoctorCheck {
     detail:String,
 }
 
-fn probe_version(executable:&str,args:&[&str])->Option<String>{
+#[derive(Debug,PartialEq,Eq)]
+enum ProbeResult {
+    Version(String),
+    Missing,
+    Failed(String),
+    TimedOut,
+}
+
+fn probe_version(executable:&str,args:&[&str])->ProbeResult{
+    probe_version_with_timeout(executable,args,Duration::from_secs(10))
+}
+
+fn probe_version_with_timeout(executable:&str,args:&[&str],timeout:Duration)->ProbeResult{
     // Doctor must never let a stalled tool block the UI indefinitely.
     // Probe processes inherit no shell and can be terminated on timeout.
-    let mut child=Command::new(executable).args(args)
-        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let deadline=std::time::Instant::now()+Duration::from_secs(10);
+    let mut child=match Command::new(executable).args(args)
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn(){
+        Ok(child)=>child,
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return ProbeResult::Missing,
+        Err(error)=>return ProbeResult::Failed(format!("Не удалось запустить: {error}")),
+    };
+    let deadline=std::time::Instant::now()+timeout;
     loop {
         match child.try_wait(){
             Ok(Some(status))=>{
-                if !status.success(){return None}
+                if !status.success(){return ProbeResult::Failed(format!("Код завершения: {status}"))}
                 let mut bytes=Vec::new();
-                child.stdout.take()?.read_to_end(&mut bytes).ok()?;
+                if let Err(error)=child.stdout.take().expect("piped stdout").read_to_end(&mut bytes){
+                    return ProbeResult::Failed(format!("Не удалось прочитать версию: {error}"))
+                }
                 let line=String::from_utf8_lossy(&bytes).lines().next().unwrap_or("").trim().to_string();
-                return if line.is_empty(){None}else{Some(line)}
+                return if line.is_empty(){ProbeResult::Failed("Команда не вернула версию".into())}
+                    else{ProbeResult::Version(line)}
             }
             Ok(None) if std::time::Instant::now()<deadline=>
                 std::thread::sleep(Duration::from_millis(25)),
-            _=>{
+            Ok(None)=>{
                 let _=child.kill();
                 let _=child.wait();
-                return None
+                return ProbeResult::TimedOut
+            }
+            Err(error)=>{
+                let _=child.kill();
+                let _=child.wait();
+                return ProbeResult::Failed(format!("Не удалось дождаться команды: {error}"))
             }
         }
     }
 }
 
 fn doctor_probe(tool:&str,executable:&str,args:&[&str])->DoctorCheck{
-    match probe_version(executable,args){
-        Some(version)=>DoctorCheck{tool:tool.into(),status:"OK".into(),version:Some(version),path:None,detail:String::new()},
-        None=>DoctorCheck{tool:tool.into(),status:"MISSING".into(),version:None,path:None,detail:format!("{executable}: команда версии отсутствует, завершилась ошибкой или превысила 10 с")}
+    doctor_probe_result(tool,executable,probe_version(executable,args))
+}
+
+fn doctor_probe_result(tool:&str,executable:&str,result:ProbeResult)->DoctorCheck{
+    match result{
+        ProbeResult::Version(version)=>DoctorCheck{tool:tool.into(),status:"OK".into(),version:Some(version),path:None,detail:String::new()},
+        ProbeResult::Missing=>DoctorCheck{tool:tool.into(),status:"MISSING".into(),version:None,path:None,detail:format!("{executable}: команда не найдена")},
+        ProbeResult::Failed(reason)=>DoctorCheck{tool:tool.into(),status:"ERROR".into(),version:None,path:None,detail:format!("{executable}: {reason}")},
+        ProbeResult::TimedOut=>DoctorCheck{tool:tool.into(),status:"TIMEOUT".into(),version:None,path:None,detail:format!("{executable}: время ожидания версии превысило 10 с")},
     }
 }
 
@@ -3284,7 +3314,7 @@ mod failure_injection_tests {
         for required in ["git","rustc","cargo","node","npm","python","cmake","ninja","nsis","msvc","windows-sdk","webview2","libclang","vulkan-sdk"] {
             assert!(tools.contains(&required), "doctor must report {required}");
         }
-        assert!(checks.iter().all(|c| c.status=="OK" || c.status=="MISSING"), "status must be OK or MISSING");
+        assert!(checks.iter().all(|c| matches!(c.status.as_str(),"OK"|"MISSING"|"ERROR"|"TIMEOUT")), "doctor status must be classified");
     }
 
     #[test]
@@ -3299,10 +3329,28 @@ mod failure_injection_tests {
 
     #[test]
     fn doctor_missing_probe_is_graceful() {
-        assert!(probe_version("definitely-missing-exe-xyz", &["--version"]).is_none());
+        assert_eq!(probe_version("definitely-missing-exe-xyz", &["--version"]),ProbeResult::Missing);
         let check = doctor_probe("phantom", "definitely-missing-exe-xyz", &["--version"]);
         assert_eq!(check.status, "MISSING");
         assert!(!check.detail.is_empty());
+    }
+
+    #[test]
+    fn doctor_classifies_failed_and_empty_version_probes(){
+        let failed=doctor_probe("fixture","python",&["-c","import sys; sys.exit(7)"]);
+        assert_eq!(failed.status,"ERROR","{}",failed.detail);
+        let empty=doctor_probe("fixture","python",&["-c","pass"]);
+        assert_eq!(empty.status,"ERROR","{}",empty.detail);
+    }
+
+    #[test]
+    fn doctor_classifies_timeout_probe(){
+        let started=std::time::Instant::now();
+        let result=probe_version_with_timeout("python",&["-c","import time; time.sleep(2)"],Duration::from_millis(50));
+        assert_eq!(result,ProbeResult::TimedOut);
+        let check=doctor_probe_result("fixture","python",ProbeResult::TimedOut);
+        assert_eq!(check.status,"TIMEOUT","{}",check.detail);
+        assert!(started.elapsed()<Duration::from_secs(5),"timeout must terminate the probe");
     }
 
     #[test]
