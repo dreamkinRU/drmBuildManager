@@ -20,7 +20,11 @@ function Enabled($element){ try { $element.Current.IsEnabled } catch { $false } 
 function InvokeButton($element){
     $pattern=$null
     if($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)){ $pattern.Invoke(); return }
-    if($element.TryGetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern,[ref]$pattern)){ $pattern.DoDefaultAction(); return }
+    # WebView2 представляет кнопку с aria-expanded как раскрываемый элемент.
+    if((Name $element) -eq 'Обновления' -and $element.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$pattern)){
+        if($pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed){ $pattern.Expand() }
+        return
+    }
     throw "Accessible button has no invoke pattern: $(Name $element)"
 }
 $update=@($elements | Where-Object { (Button $_) -and (Name $_) -eq 'Обновить приложение' -and (Enabled $_) })
