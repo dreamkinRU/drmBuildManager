@@ -418,16 +418,22 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   if(versionCase){
     navigate('projects');
     await until(()=>!busy&&active?.workspace&&availableProfiles.length>0,'version manager initial profile');
-    proof.before={sha:active.sha,branch:active.branch,dirty:active.dirty};
+    proof.before={sha:active.sha,branch:active.branch,dirty:active.dirty};proof.beforeWorkspace=active.workspace;
     proof.initialMismatch=!selectedProfile&&!!profileError;
     proof.initialCards=[...$('versionCards').querySelectorAll('.version-card strong')].map(e=>e.textContent);
-    proof.technicalRefsCollapsed=!$('advancedVersions').open;
-    proof.remote={status:'Локальный профиль: внешний GitHub API не используется'};
+    proof.technicalRefsExpanded=$('advancedVersions').open;
+    const before=active.sha;
+    proof.updateRequiresCheck=$('updateProject').disabled;
+    $('sourceSync').click(); // Actual visible source check button; local fixture origin only.
+    await until(()=>!busy&&remoteWorkspace===active?.workspace&&!!remoteTarget,'checked remote revision',70000);
+    proof.checkedReadOnly=active.sha===before&&active.workspace===proof.beforeWorkspace&&active.dirty===proof.before.dirty;
     const requestedTarget=profileTarget(availableProfiles[0]);
     const target=await invoke('resolve_project_revision',{workspace:active.workspace,target:requestedTarget});
+    proof.remote={ref:remoteTarget.ref,sha:remoteTarget.sha,date:remoteTarget.date,status:'Локальный Git origin: внешний GitHub API не используется'};
     proof.resolvedTarget=target;
-    if(!proof.initialMismatch||active.sha===target)throw new Error('Initial SHA mismatch required');
-    const before=active.sha;
+    const cards=[...$('versionCards').querySelectorAll('.version-card')];
+    proof.checkedTargetShown=cards.length===2&&cards[0].textContent.includes(target.slice(0,12))&&cards[1].textContent.includes(before.slice(0,12))&&!!remoteTarget.date&&!!active.commitDate;
+    if(!proof.initialMismatch||active.sha===target||remoteTarget.sha!==target||!proof.checkedReadOnly||!proof.checkedTargetShown||!proof.updateRequiresCheck)throw new Error('Remote/local comparison or read-only source check failed');
     let staleShaRejected=false;
     try{await invoke('update_project',{workspace,expectedSha:'0'.repeat(40),target,confirmed:true});}catch(e){staleShaRejected=String(e).includes('SHA устарел');}
     proof.staleShaRejected=staleShaRejected;
@@ -436,20 +442,24 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
     let confirms=0,cancelConfirmations=0;
     try{
       navigate('overview');
-      proof.oneClickEnabled=!$('quickUpdate').disabled;
-      proof.oneClickLabel=$('quickUpdate').textContent;
-      if(!proof.oneClickEnabled||proof.oneClickLabel!=='Обновить версию')throw new Error('Dashboard update-version button unavailable');
+      proof.oneClickEnabled=!$('updateProject').disabled;
+      proof.oneClickLabel=$('updateProject').textContent;
+      if(!proof.oneClickEnabled||proof.oneClickLabel!=='Обновить рабочую копию')throw new Error('Dashboard working-copy update button unavailable');
       window.confirm=()=>{cancelConfirmations++;return false;};
-      $('quickUpdate').click();
+      $('updateProject').click();
       await until(()=>cancelConfirmations===1&&!busy&&!updating&&active?.sha===before,'cancelled update completion',70000);
       proof.cancelledWithoutChanges=active.sha===before&&active.workspace===workspace&&!selectedProfile;
       window.confirm=()=>{confirms++;return true;};
-      $('quickUpdate').click();
+      $('updateProject').click();
       await until(()=>!busy&&!updating&&active?.sha===target&&selectedProfile,'confirmed Git revision change',70000);
       const settledSha=active.sha,settledWorkspace=active.workspace;
-      $('quickUpdate').click();
-      await until(()=>!busy&&!updating&&active?.sha===settledSha&&active?.workspace===settledWorkspace&&selectedProfile,'no-op update completion',70000);
-      proof.noOpWithoutConfirmation=confirms===1;
+      // Dirty updates switch to a new worktree; check its remote again through the visible UI.
+      $('sourceSync').click();
+      await until(()=>!busy&&remoteWorkspace===settledWorkspace&&remoteTarget?.sha===settledSha&&selectedProfile,'recheck updated working copy',70000);
+      proof.noOpDisabled=$('updateProject').disabled;
+      $('updateProject').click();
+      await new Promise(resolve=>setTimeout(resolve,250));
+      proof.noOpWithoutConfirmation=proof.noOpDisabled&&confirms===1&&!busy&&!updating&&active?.sha===settledSha&&active?.workspace===settledWorkspace;
     }finally{window.confirm=previousConfirm;}
     proof.confirmations=confirms;proof.cancelConfirmations=cancelConfirmations;
     proof.after={sha:active.sha,branch:active.branch,dirty:active.dirty};
@@ -476,7 +486,7 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   try{
    // A selected compatible profile is explicit local build intent. No remote freshness dialog.
    window.confirm=()=>{throw new Error('Unexpected confirmation during compatible local build');};
-   $('runBuild').click();
+   $('topBuild').click();
    await until(()=>building||['Готово','Ошибка','Ошибка запуска'].includes(lastResult),'GUI build start');
    await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
   }finally{window.confirm=previousConfirm;}
@@ -496,9 +506,9 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
    eventLog.includes('Результат:')&&(proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local'].includes(choice.id))&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&proof.appUpdateLabel==='Обновить приложение'&&
-   proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2));
+   proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия'));
   if(!proof.pass){
-   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents:proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local'].includes(choice.id),overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsCollapsed&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.length>=2&&proof.cardsAfter.length>=2)};
+   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents:proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local'].includes(choice.id),overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия')};
    proof.failedChecks=Object.keys(checks).filter(key=>!checks[key]);
    proof.error='GUI evidence assertions failed: '+proof.failedChecks.join(', ');
   }

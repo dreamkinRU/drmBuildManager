@@ -31,6 +31,9 @@ function harness({current=project, confirm=false, startError, inspectError, upda
           case 'check_build_remote_main': throw Error('Network calls forbidden in local build');
           case 'start_build': if(startError)throw Error(startError);return;
           case 'update_project': if(updateError)throw Error(updateError);return {...current,workspace:'G:\\worktrees\\studio',dirty:false};
+          case 'git_revisions': return ['refs/remotes/origin/main'];
+          case 'sync_release_profile': return 'fixture';
+          case 'latest_remote_revision': return {ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z'};
           case 'list_projects': return [];
           case 'remove_project': return [project];
           case 'save_settings': return args.settings;
@@ -187,4 +190,18 @@ test('Build settings synchronize both controls and save immediately',async()=>{
  await h.run('persistSettings({nativeJobs:4,productionBuild:true})');
  assert.equal(h.get('topJobs').value,'4');assert.equal(h.get('localJobs').value,'4');
  assert.equal(h.calls.find(c=>c.name==='save_settings').args.settings.productionBuild,true);
+});
+
+test('Checking new revisions exposes the fetched SHA and does not change the local checkout',async()=>{
+ const h=harness();h.seed();
+ h.get('advancedVersions').open=true;
+ assert.equal(h.get('updateProject').disabled,true);
+ await h.run('syncSources()');
+ assert.equal(h.run('remoteTarget.sha'),'b'.repeat(40));
+ assert.equal(h.run('active.sha'),sha);
+ assert.equal(h.get('revisionChoice').value,'refs/remotes/origin/main');
+ assert.equal(h.get('advancedVersions').open,true);
+ assert.equal(h.get('updateProject').disabled,false);
+ assert.equal(h.calls.some(c=>c.name==='update_project'||c.name==='start_build'),false);
+ assert.equal(h.confirmations.length,0);
 });
