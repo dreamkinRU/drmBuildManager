@@ -1,0 +1,155 @@
+name: Protected Preview delivery
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 'plan = read-only; publish = explicit delivery; recover = failed delivery rollback'
+        type: choice
+        options: [plan, publish, recover]
+        default: plan
+      source_sha:
+        description: 'Exact full source commit (current main for plan/publish; failed source for recover)'
+        required: true
+        type: string
+      approved_version:
+        description: 'Exact x.y.z candidate version (failed version for recover)'
+        required: true
+        type: string
+      accepted_fast_run:
+        description: 'Successful full Fast run ID, exact source'
+        type: string
+      main_fast_run:
+        description: 'Successful main push Fast run ID, exact source'
+        type: string
+      accepted_artifact_id:
+        description: 'Exact Builder EXE artifact ID from accepted Fast'
+        type: string
+      expected_exe_sha256:
+        description: 'Owner-accepted EXE SHA-256'
+        type: string
+      previous_manifest_sha256:
+        description: 'Current public Preview update.json SHA-256 (CAS)'
+        type: string
+      recovery_artifact:
+        description: 'Recover only: durable backup artifact ID:archive SHA256 (without sha256 prefix)'
+        type: string
+concurrency:
+  group: drm-protected-preview
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+env:
+  INPUT_OPERATION: ${{ inputs.operation }}
+  INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+  INPUT_APPROVED_VERSION: ${{ inputs.approved_version }}
+  INPUT_ACCEPTED_FAST_RUN: ${{ inputs.accepted_fast_run }}
+  INPUT_MAIN_FAST_RUN: ${{ inputs.main_fast_run }}
+  INPUT_ACCEPTED_ARTIFACT_ID: ${{ inputs.accepted_artifact_id }}
+  INPUT_EXPECTED_EXE_SHA256: ${{ inputs.expected_exe_sha256 }}
+  INPUT_PREVIOUS_MANIFEST_SHA256: ${{ inputs.previous_manifest_sha256 }}
+  INPUT_RECOVERY_ARTIFACT: ${{ inputs.recovery_artifact }}
+jobs:
+  prepare:
+    name: Read-only release preflight
+    if: inputs.operation == 'plan' || inputs.operation == 'publish'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    outputs:
+      backup_artifact_id: ${{ steps.backup.outputs.artifact-id }}
+      backup_artifact_digest: ${{ steps.backup.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - name: Validate owner, source and accepted Fast artifact
+        id: provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python source/tools/release/protected_preview.py resolve
+      - name: Targeted transaction regressions (offline)
+        run: python source/tests/packaging/test_protected_preview.py
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.accepted_fast_run }}
+          name: ${{ steps.provenance.outputs.artifact_name }}
+          path: builder-output
+      - name: Stage exact candidate and verify public channel backups
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python source/tools/release/protected_preview.py prepare
+      - name: Persist immutable recovery bundle before any public mutation
+        id: backup
+        uses: actions/upload-artifact@v6
+        with:
+          name: protected-preview-recovery-bundle
+          path: recovery-bundle/
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v6
+        with:
+          name: protected-preview-preflight-evidence
+          path: delivery-evidence/
+          if-no-files-found: error
+  publish:
+    name: Publish verified Preview
+    needs: prepare
+    if: inputs.operation == 'publish'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+      - name: Remote draft rollback, public Preview delivery and network acceptance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_ARTIFACT_ID: ${{ needs.prepare.outputs.backup_artifact_id }}
+          BACKUP_ARTIFACT_DIGEST: ${{ needs.prepare.outputs.backup_artifact_digest }}
+        run: python source/tools/release/protected_preview.py publish
+      - name: Recover interrupted mutation if the runner remains available
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python source/tools/release/protected_preview.py recover-local
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: protected-preview-delivery-evidence
+          path: delivery-evidence/
+          if-no-files-found: warn
+  recover:
+    name: Recover failed protected Preview delivery
+    if: inputs.operation == 'recover'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - name: Restore only the interrupted transaction
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python source/tools/release/protected_preview.py recover
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: protected-preview-recovery-evidence
+          path: delivery-evidence/
+          if-no-files-found: warn

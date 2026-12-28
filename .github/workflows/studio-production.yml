@@ -18,7 +18,7 @@ on:
         type: boolean
         default: false
       publish_update:
-        description: 'Publish the prerelease preview channel after acceptance (never stable)'
+        description: 'Retired publication flag: use Protected Preview delivery instead'
         type: boolean
         default: false
       accepted_fast_run:
@@ -33,10 +33,19 @@ concurrency:
   group: studio-production-${{ github.event.label.name == 'verify-preview-update' && 'verify' || 'build' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 jobs:
+  retired-preview-publication:
+    if: (github.event_name == 'workflow_dispatch' && inputs.publish_update) || (github.event_name == 'pull_request' && github.event.label.name == 'publish-preview-update')
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Refuse legacy unprotected release writes
+        run: |
+          echo 'Use Protected Preview delivery (plan/publish/recover). No release was changed.'
+          exit 1
   portable:
-    if: (github.event_name == 'workflow_dispatch' && !inputs.release_only) || (github.event_name == 'pull_request' && github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || contains(github.event.pull_request.labels.*.name, 'modular-acceptance') || github.event.label.name == 'native-regression'))
+    if: (github.event_name == 'workflow_dispatch' && !inputs.release_only && !inputs.publish_update) || (github.event_name == 'pull_request' && github.event.label.name != 'publish-preview-update' && github.event.label.name != 'verify-preview-update' && (contains(github.event.pull_request.labels.*.name, 'product-acceptance') || contains(github.event.pull_request.labels.*.name, 'modular-acceptance') || github.event.label.name == 'native-regression'))
     permissions:
-      contents: write
+      contents: read
       actions: read
     strategy:
       fail-fast: false
@@ -365,29 +374,6 @@ jobs:
           name: builder-preview-update-${{ github.event.pull_request.head.sha || github.sha }}${{ github.event.label.name == 'native-regression' && format('-j{0}', matrix.jobs) || '' }}
           path: update-channel/
           if-no-files-found: error
-      # Stable/latest is never touched by this workflow. Publication is explicit;
-      # normal labeled acceptance and synchronize events only produce artifacts.
-      - name: Publish prerelease preview direct update
-        if: success() && github.event_name == 'workflow_dispatch' && inputs.publish_update == true
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $sha='${{ github.event.pull_request.head.sha || github.sha }}'
-          $notes="Preview only. Source SHA: $sha. Physical Windows acceptance pending."
-          $view=gh release view preview --repo $env:GITHUB_REPOSITORY --json isPrerelease 2>&1
-          if ($LASTEXITCODE -eq 0) {
-            if (!(($view | ConvertFrom-Json).isPrerelease)) { throw 'Refusing to overwrite a non-prerelease preview tag' }
-          } elseif ($view -match 'release not found|Not Found|HTTP 404') {
-            gh release create preview --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $sha --title 'drmBuildManager Preview' --notes $notes
-            if ($LASTEXITCODE) { throw 'Could not create preview release' }
-          } else { throw "Could not inspect preview release: $view" }
-          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
-          if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
-          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
-          if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
-          gh release edit preview --repo $env:GITHUB_REPOSITORY --prerelease --latest=false --notes $notes
-          if ($LASTEXITCODE) { throw 'Could not update preview notes' }
       - name: Cache hit/miss report
         if: always()
         shell: pwsh
@@ -399,12 +385,12 @@ jobs:
           }
 
   publish-preview:
-    # Explicit label approval uses the already accepted artifact, never repeats a native build.
-    if: (github.event_name == 'workflow_dispatch' && inputs.release_only) || (github.event_name == 'pull_request' && (github.event.label.name == 'publish-preview-update' || github.event.label.name == 'verify-preview-update'))
+    # Legacy route is now read-only verification of the already published payload.
+    if: (github.event_name == 'workflow_dispatch' && inputs.release_only && !inputs.publish_update) || (github.event_name == 'pull_request' && github.event.label.name == 'verify-preview-update')
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
       actions: read
       pull-requests: read
     steps:
@@ -621,35 +607,6 @@ jobs:
             $pr=gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:PR" | ConvertFrom-Json
             if ($LASTEXITCODE -or !$pr.draft -or $pr.head.sha -ne $env:CURRENT_HEAD -or $env:LABEL -notin $pr.labels.name) { throw 'Release approval or HEAD changed' }
           }
-      - name: Publish accepted prerelease only
-        if: github.event.label.name == 'publish-preview-update' || (github.event_name == 'workflow_dispatch' && inputs.publish_update)
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ steps.accepted.outputs.sha }}
-        run: |
-          $version=(Get-Content update-channel/update.json -Raw | ConvertFrom-Json).version
-          $notes="Preview v$version only. Source SHA: $env:HEAD_SHA. Physical Windows 10 acceptance pending."
-          $view=gh release view preview --repo $env:GITHUB_REPOSITORY --json isPrerelease,isDraft 2>&1
-          if ($LASTEXITCODE -eq 0) {
-            if (!(($view | ConvertFrom-Json).isPrerelease)) { throw 'Refusing to overwrite a non-prerelease preview tag' }
-          } elseif ($view -match 'release not found|Not Found|HTTP 404') {
-            gh release create preview --draft --prerelease --latest=false --repo $env:GITHUB_REPOSITORY --target $env:HEAD_SHA --title "drmBuildManager Preview v$version" --notes $notes
-            if ($LASTEXITCODE) { throw 'Could not create preview draft' }
-          } else { throw "Could not inspect preview release: $view" }
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Preview version' }
-          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/drmbuildmanager.exe update-channel/profile-drmbuildmanager.json update-channel/profile-drmllmstudio.json --clobber
-          if ($LASTEXITCODE) { throw 'Could not upload preview payload' }
-          gh release upload preview --repo $env:GITHUB_REPOSITORY update-channel/update.json --clobber
-          if ($LASTEXITCODE) { throw 'Could not upload preview manifest' }
-          gh release edit preview --repo $env:GITHUB_REPOSITORY --draft=false --prerelease --latest=false --title "drmBuildManager Preview v$version" --notes $notes
-          if ($LASTEXITCODE) { throw 'Could not publish preview' }
-          gh release download preview --repo $env:GITHUB_REPOSITORY --dir published-channel --pattern '*'
-          if ($LASTEXITCODE) { throw 'Could not download published assets' }
-          ./tests/packaging/verify-update-manifest.ps1 -Destination published-channel
-          foreach ($file in Get-ChildItem update-channel -File | Where-Object Name -in @('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllmstudio.json','update.json')) {
-            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path published-channel $file.Name)).Hash) { throw "Published byte mismatch: $($file.Name)" }
-          }
       - name: Verify published release without uploading again
         if: github.event.label.name == 'verify-preview-update' || (github.event_name == 'workflow_dispatch' && !inputs.publish_update)
         shell: pwsh
@@ -690,3 +647,4 @@ jobs:
             preview-helper-evidence.json
             zero-rebuild-evidence.json
           if-no-files-found: warn
+
