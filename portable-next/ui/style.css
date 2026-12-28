@@ -108,3 +108,70 @@ body{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.
 
 /* Compact titlebar and single source synchronization action */
 .topbar{justify-content:flex-start;height:36px;padding:3px 6px;gap:6px;overflow:hidden}.topbar .brand{justify-content:flex-start;align-items:center;margin:0;flex:0 0 auto}.topbar select{height:24px;min-height:0;max-height:24px;line-height:18px;padding:1px 5px;margin:0;align-self:center;flex:1 1 0;min-width:0}.topbar .window-controls{margin-left:auto;align-self:center;align-items:center}.topbar .logo{width:26px;height:26px}.project-head #sourceSync{flex:none;width:40px;height:40px;padding:7px;display:grid;place-items:center;color:var(--green)}#changeFolder{padding:5px;display:grid;place-items:center}.operator-grid{margin-top:0}.unified-workspace{grid-template-columns:minmax(260px,1fr) minmax(0,1.5fr)}@media(max-width:900px){.unified-workspace{grid-template-columns:1fr}}
+
+/* Compact operator dashboard: project controls, shared build settings and release popover. */
+.topbar{overflow:visible;position:relative;z-index:5;gap:6px}
+.topbar .repository-picker{flex:1 1 0;min-width:85px;max-width:230px}
+.topbar #repoTrigger{width:100%;height:24px;padding:2px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.topbar #buildProfileSelect{max-width:185px;min-width:65px}
+.topbar .build-actions{flex:0 1 auto;display:flex;align-items:center;gap:5px;min-width:0}
+.inline-controls button,.inline-controls select{white-space:nowrap;font-size:11px;padding:4px 5px;min-width:0;margin:0}
+.topbar .inline-controls button,.topbar .inline-controls select{height:24px;min-height:24px;flex:none;width:auto}
+.topbar .inline-controls select{max-width:94px}
+.inline-controls .production-toggle.selected{background:var(--green);color:#15271f}
+.stop-icon{color:#ff6969!important;border:1px solid #ff6969!important;background:transparent!important;flex:none}
+.project-head{display:block!important}
+.project-head .project-name{display:flex;align-items:center;gap:8px;min-width:0}
+.project-head .project-name h1{margin:0;overflow-wrap:anywhere}
+.project-head .project-path{margin:5px 0 0;overflow-wrap:anywhere}
+.profile-mark{background:#34576b!important;color:#d9ecf8!important}
+.profile-mark.missing{background:#654346!important}
+#view-projects .inline-controls{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:10px 0}
+#view-projects .inline-controls button{flex:0 1 auto}
+#view-projects .inline-controls select{width:auto;flex:none}
+#view-projects #versionCards{grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+.revision-actions{display:grid!important;grid-template-columns:1fr 1fr}
+.revision-actions button{white-space:normal}
+#advancedVersions{padding:10px;border:1px solid var(--border);border-radius:8px}
+#advancedVersions .info-grid{margin-top:8px}
+#hint{font-size:11px;color:var(--muted)}
+#view-overview .operator-card>.panel-header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-start}
+#view-overview .operator-card>.panel-header h2{flex:none;font-size:15px;margin:0}
+#view-overview .operator-card>.panel-header .quick-actions{margin:0;gap:4px}
+#view-overview .operator-card>.panel-header .quick-actions button{font-size:11px;padding:4px 6px}
+#stepLabel{color:var(--green);font-size:24px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#buildCurrentOperation{min-width:0;flex:1 1 80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;margin:0}
+#buildElapsed{white-space:nowrap;font-size:12px;margin:0}
+#view-overview .journal-progress .build-live-log{height:clamp(240px,45vh,620px);max-height:none}
+#view-overview #buildIntelligence,#view-overview #environmentDoctor{margin-top:10px}
+.statusbar{display:flex;align-items:center;gap:0;min-height:34px}
+.statusbar>span:not([hidden]){padding:0 14px;border-right:1px solid var(--border)}
+#updatesToggle{margin-left:auto;white-space:nowrap;padding:5px 12px}
+#updatesToggle.has-update{background:var(--green);color:#10271e}
+.floating-panel{position:fixed;z-index:30;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px;box-shadow:0 14px 35px #0006}
+.repo-options{width:clamp(220px,25vw,360px);max-height:70vh;overflow:auto}
+.repo-row{display:flex;align-items:center;gap:5px;margin-bottom:4px}
+.repo-row .repo-select{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis}
+.repo-delete{color:#ff7777!important;background:transparent!important;border:1px solid transparent;padding:4px 9px}
+.repo-delete:hover{border-color:#ff7777}
+.release-popover{right:10px;bottom:42px;width:min(380px,calc(100vw - 20px))}
+.release-popover pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+.release-popover select{width:100%}
+.release-popover h2{font-size:17px}
+#removeDialog{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:10px;width:min(400px,95vw)}
+#removeDialog::backdrop{background:#0007}
+.custom-tooltip{position:fixed;z-index:10000;max-width:300px;pointer-events:none;background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 9px;font-size:12px;box-shadow:0 8px 18px #0004}
+@media(max-width:1050px){.topbar .brand strong{font-size:12px}.topbar .build-actions{gap:3px}.topbar .inline-controls button,.topbar .inline-controls select{font-size:10px;padding:2px 4px}.topbar #buildProfileSelect{min-width:55px}.topbar .repository-picker{min-width:65px}}
+.repo-delete.trash-icon{width:28px;height:28px;display:grid;place-items:center;position:relative}
+.repo-delete.trash-icon::before{content:"";width:9px;height:12px;border:1.5px solid currentColor;border-radius:0 0 2px 2px;box-shadow:inset 3px 0 transparent}
+.repo-delete.trash-icon::after{content:"";position:absolute;top:6px;width:13px;border-top:1.5px solid currentColor}
+#view-projects .inline-controls button,#view-projects .inline-controls select{font-size:10px;padding:4px 5px}
+#view-projects .inline-controls{gap:4px}
+#view-projects .project-head #changeFolder{padding:3px 8px}
+#view-projects .project-name .folder-status{position:static;flex:none}
+#view-projects .project-name h1{font-size:18px}
+#view-overview .operator-card>.panel-header{flex-wrap:nowrap}
+#view-overview .operator-card>.panel-header h2{font-size:14px;min-width:0}
+#view-overview .operator-card>.panel-header .quick-actions{flex-wrap:nowrap;flex:none}
+@media(max-width:1100px){#view-overview .operator-card>.panel-header{gap:5px}#view-overview .operator-card>.panel-header h2{font-size:12px}#stepLabel{font-size:18px}#buildElapsed,#buildCurrentOperation{font-size:11px}}
+@media(max-width:900px){#view-overview .operator-card>.panel-header{flex-wrap:wrap}}

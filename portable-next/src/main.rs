@@ -177,7 +177,7 @@ mod process_tree {
 
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
-struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool }
+struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool, #[serde(default)] commit_date:String }
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Settings { theme:String, output_directory:String, close_on_success:bool, #[serde(default)] native_jobs:u8,
@@ -192,6 +192,34 @@ struct BuildEvent { kind:String, message:String, step:usize }
 #[derive(Default)]
 struct JobState { running:bool, cancel:bool, updating:bool }
 struct AppState(Arc<Mutex<JobState>>);
+static LAUNCHED_APP: Mutex<Option<std::process::Child>> = Mutex::new(None);
+fn launch_tracked_app(exe:&Path)->Result<(),String>{
+    let mut slot=LAUNCHED_APP.lock().map_err(|e|e.to_string())?;
+    if let Some(child)=slot.as_mut(){
+        if child.try_wait().map_err(|e|e.to_string())?.is_none(){return Err("Приложение уже запущено Builder".into())}
+    }
+    *slot=Some(Command::new(exe).current_dir(exe.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|e.to_string())?);
+    Ok(())
+}
+#[tauri::command]
+fn launched_app_running()->Result<bool,String>{
+    let mut slot=LAUNCHED_APP.lock().map_err(|e|e.to_string())?;
+    if let Some(child)=slot.as_mut(){
+        if child.try_wait().map_err(|e|e.to_string())?.is_none(){return Ok(true)}
+    }
+    *slot=None;Ok(false)
+}
+#[tauri::command]
+fn stop_launched_app()->Result<(),String>{
+    let mut slot=LAUNCHED_APP.lock().map_err(|e|e.to_string())?;
+    if let Some(child)=slot.as_mut(){
+        if child.try_wait().map_err(|e|e.to_string())?.is_none(){
+            child.kill().map_err(|e|e.to_string())?;child.wait().map_err(|e|e.to_string())?;
+        }
+    }
+    *slot=None;Ok(())
+}
+
 
 // Read-only Git checks and fetches must not block a build behind a hidden credential prompt.
 const GIT_FETCH_TIMEOUT:Duration=Duration::from_secs(90);
@@ -276,7 +304,7 @@ fn inspect(workspace:String)->Result<Project,String> {
     if path!=root{return Err("Выберите корневую папку Git-репозитория".into())}
     let origin=git(&path,&["remote","get-url","origin"]).unwrap_or_else(|_|"Локальный репозиторий".into());
     let dirty=source_dirty(&path,&origin)?;
-    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty})
+    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty,commit_date:git(&path,&["show","-s","--format=%cI","HEAD"]).unwrap_or_default()})
 }
 // Generated Studio paths are not user edits. Tracked changes are NEVER ignored.
 fn unexpected_generated_paths(origin:&str,untracked:&str)->Vec<String>{
@@ -349,6 +377,32 @@ async fn git_revisions(workspace:String)->Result<Vec<String>,String>{
     tauri::async_runtime::spawn_blocking(move||{
         let p=inspect(workspace)?;let root=Path::new(&p.workspace);
         fetch_source_refs(root)
+    }).await.map_err(|e|e.to_string())?
+}
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct RevisionDetails { #[serde(rename="ref")] reference:String, sha:String, date:String }
+fn local_revision_details(root:&Path,target:&str)->Result<RevisionDetails,String>{
+    revision_is_sha(target)?;
+    let value=git(root,&["show","-s","--format=%H%x09%cI","--end-of-options",&format!("{target}^{{commit}}")])?;
+    let (sha,date)=value.split_once('\t').ok_or("Некорректные данные ревизии")?;
+    if !revision_is_sha(sha)?{return Err("Некорректный SHA".into())}
+    Ok(RevisionDetails{reference:target.into(),sha:sha.into(),date:date.into()})
+}
+#[tauri::command]
+async fn revision_details(workspace:String,target:String)->Result<RevisionDetails,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let p=inspect(workspace)?;
+        local_revision_details(Path::new(&p.workspace),&target)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn latest_remote_revision(workspace:String)->Result<Option<RevisionDetails>,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let p=inspect(workspace)?;
+        let root=Path::new(&p.workspace);
+        let refs=git(root,&["for-each-ref","--sort=-committerdate","--format=%(refname)","refs/remotes/origin"])?;
+        refs.lines().find(|r|!r.ends_with("/HEAD")).map(|r|local_revision_details(root,r)).transpose()
     }).await.map_err(|e|e.to_string())?
 }
 fn revision_is_sha(target:&str)->Result<bool,String>{
@@ -573,6 +627,8 @@ fn write_json<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
 fn runtime_info()->String { format!("{} / {}",std::env::consts::OS,std::env::consts::ARCH) }
 #[tauri::command]
 fn app_version(app:tauri::AppHandle)->String{app.package_info().version.to_string()}
+#[tauri::command]
+fn app_build_timestamp()->u64{option_env!("DBM_BUILD_TIMESTAMP").and_then(|v|v.parse().ok()).unwrap_or(0)}
 #[tauri::command]
 fn list_projects()->Result<Vec<Project>,String>{
     match std::fs::read_to_string(config_file("projects.json")?){
@@ -1201,7 +1257,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             let executable=safe_relative(&root,&output.path)?;
             if executable.extension().and_then(|v|v.to_str()).map(|v|!v.eq_ignore_ascii_case("exe")).unwrap_or(true){return Err("Результат не является EXE".into())}
             verify_release_tag(&executable,&build)?;
-            Command::new(&executable).current_dir(executable.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|format!("Ошибка запуска: {e}"))?;
+            launch_tracked_app(&executable).map_err(|e|format!("Ошибка запуска: {e}"))?;
             reporter("info",format!("Запущен {}",executable.display()),build.steps.len());
             Ok(())
         })();
@@ -2529,7 +2585,7 @@ async fn launch_existing(workspace:String,profile_id:String,state:tauri::State<'
   let (exe,build)=existing_output(workspace,profile_id)?;
  verify_release_tag(&exe,&build)?;
  if !exe.is_file()||!exe.extension().and_then(|v|v.to_str()).map(|v|v.eq_ignore_ascii_case("exe")).unwrap_or(false){return Err("EXE не найден".into())}
- Command::new(&exe).current_dir(exe.parent().ok_or("Нет папки EXE")?).spawn().map_err(|e|e.to_string())?;Ok(())
+ launch_tracked_app(&exe)?;Ok(())
  }).await.map_err(|e|e.to_string())?
 }
 // The evidence sink is usable only inside a dedicated Windows CI fixture run.
@@ -2991,7 +3047,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,update_project,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,update_project,launched_app_running,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
