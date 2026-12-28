@@ -2567,41 +2567,60 @@ fn probe_version(executable:&str,args:&[&str])->ProbeResult{
 }
 
 fn probe_version_with_timeout(executable:&str,args:&[&str],timeout:Duration)->ProbeResult{
-    // Doctor must never let a stalled tool block the UI indefinitely.
-    // Probe processes inherit no shell and can be terminated on timeout.
+    // Do not pipe stdout while polling the process: a child or descendant can
+    // retain the write handle after the direct child exits and block read_to_end.
+    // Redirect output to a unique file, then read it only after the child exits.
+    let output=std::env::temp_dir().join(format!(
+        "drm-doctor-{}-{}-{}.txt",std::process::id(),
+        std::thread::current().name().unwrap_or("probe"),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos()
+    ));
+    let file=match std::fs::File::create(&output){
+        Ok(file)=>file,
+        Err(error)=>return ProbeResult::Failed(format!("Не удалось создать временный файл версии: {error}")),
+    };
     let mut child=match Command::new(executable).args(args)
-        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn(){
+        .stdout(Stdio::from(file)).stderr(Stdio::null()).spawn(){
         Ok(child)=>child,
-        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return ProbeResult::Missing,
-        Err(error)=>return ProbeResult::Failed(format!("Не удалось запустить: {error}")),
+        Err(error)=>{
+            let _=std::fs::remove_file(&output);
+            return if error.kind()==std::io::ErrorKind::NotFound{ProbeResult::Missing}
+                else{ProbeResult::Failed(format!("Не удалось запустить: {error}"))}
+        }
     };
     let deadline=std::time::Instant::now()+timeout;
-    loop {
+    let result=loop {
         match child.try_wait(){
             Ok(Some(status))=>{
-                if !status.success(){return ProbeResult::Failed(format!("Код завершения: {status}"))}
-                let mut bytes=Vec::new();
-                if let Err(error)=child.stdout.take().expect("piped stdout").read_to_end(&mut bytes){
-                    return ProbeResult::Failed(format!("Не удалось прочитать версию: {error}"))
+                if !status.success(){break ProbeResult::Failed(format!("Код завершения: {status}"))}
+                let version=std::fs::read_to_string(&output)
+                    .map_err(|error|format!("Не удалось прочитать версию: {error}"));
+                break match version {
+                    Ok(version)=>{
+                        let line=version.lines().next().unwrap_or("").trim().to_string();
+                        if line.is_empty(){ProbeResult::Failed("Команда не вернула версию".into())}
+                        else{ProbeResult::Version(line)}
+                    }
+                    Err(error)=>ProbeResult::Failed(error),
                 }
-                let line=String::from_utf8_lossy(&bytes).lines().next().unwrap_or("").trim().to_string();
-                return if line.is_empty(){ProbeResult::Failed("Команда не вернула версию".into())}
-                    else{ProbeResult::Version(line)}
             }
             Ok(None) if std::time::Instant::now()<deadline=>
                 std::thread::sleep(Duration::from_millis(25)),
             Ok(None)=>{
                 let _=child.kill();
                 let _=child.wait();
-                return ProbeResult::TimedOut
+                break ProbeResult::TimedOut
             }
             Err(error)=>{
                 let _=child.kill();
                 let _=child.wait();
-                return ProbeResult::Failed(format!("Не удалось дождаться команды: {error}"))
+                break ProbeResult::Failed(format!("Не удалось дождаться команды: {error}"))
             }
         }
-    }
+    };
+    let _=std::fs::remove_file(&output);
+    result
 }
 
 fn doctor_probe(tool:&str,executable:&str,args:&[&str])->DoctorCheck{
