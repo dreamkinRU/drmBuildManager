@@ -1,0 +1,27 @@
+{
+  "version": "0.1.29",
+  "sourceSha": "d70c12f704375a051e7c41ffad03bc6a6e75d248",
+  "mainSha": "dbcf8f464552edbda4ff4a0e0d365970f96145e0",
+  "stableId": 489324751,
+  "baselineVersion": "0.1.27",
+  "baselineManifestSha256": "042c494d711420ac0677af86944b96264ebefa6679406ba02e33a2f00b667e88",
+  "exeSha256": "08b9e803945b7e20455e51cec56d73e381e51597c2b6cdd75682b98103472a7c",
+  "runs": [
+    52238688635,
+    52248908967,
+    52251048405
+  ],
+  "publish": false,
+  "previewManifestSha256": "37e26dfb1cd66443be8294fe0b86b1151eb89118908cf34907d315eae4313528",
+  "previewId": 491240609,
+  "evidence": {
+    "mode": "protected-preview-0129",
+    "candidateFast": 52238688635,
+    "mainFast": 52248908967,
+    "delivery": 52251048405,
+    "deliverySha": "152d5c781c7b1dbcf072175e17849629ed08e3c2",
+    "changedFiles": [
+      "drmbuildmanager.exe"
+    ]
+  }
+}

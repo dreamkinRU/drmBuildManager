@@ -5,6 +5,9 @@ $PSNativeCommandUseErrorActionPreference=$true
 $repo=$env:GITHUB_REPOSITORY
 if ($repo -ne 'dreamkinRU/drmBuildManager' -or $env:GITHUB_ACTOR -ne 'dreamkinRU') { throw 'Unauthorized promotion' }
 $q=Get-Content -LiteralPath $RequestPath -Raw | ConvertFrom-Json
+$protected = $q.evidence.mode -ceq 'protected-preview-0129'
+if ($null -ne $q.evidence.mode -and !$protected) { throw 'Unknown promotion evidence mode' }
+if ($protected -and ($Publish -or $q.publish -ne $false)) { throw 'Protected Preview mode is read-only; publication forbidden' }
 if ($Publish -and $q.publish -ne $true) { throw 'Explicit publish approval required' }
 function Api($path) { gh api "repos/$repo/$path" | ConvertFrom-Json }
 function Snapshot($tag) {
@@ -34,6 +37,7 @@ if ($q.version -notmatch '^\d+\.\d+\.\d+$' -or $q.sourceSha -notmatch '^[a-f0-9]
 $ids=@($q.evidence.candidateFast,$q.evidence.mainFast,$q.evidence.delivery)
 if (@($ids | Where-Object { $_ -is [long] -or $_ -is [int] }).Count -ne 3 -or @($ids | Select-Object -Unique).Count -ne 3 -or @($q.runs).Count -ne 3 -or @(Compare-Object @($ids | Sort-Object) @($q.runs | Sort-Object)).Count -ne 0) { throw 'Three distinct evidence roles required' }
 if ((Api 'git/ref/heads/main').object.sha -ne $q.mainSha) { throw 'Main moved' }
+if (!$protected) {
 function ProductEntries($sha) {
  $tree=Api "git/trees/${sha}?recursive=1"
  if ($tree.truncated -ne $false -or !$tree.tree) { throw "Incomplete tree $sha" }
@@ -76,6 +80,7 @@ $allowed=@('drmbuildmanager.exe','profile-drmbuildmanager.json','profile-drmllms
 $expectedChanged=@($q.evidence.changedFiles)
 if ($expectedChanged.Count -lt 1 -or $expectedChanged -notcontains 'drmbuildmanager.exe' -or @($expectedChanged | Where-Object { $_ -notin $allowed }).Count -ne 0 -or @($expectedChanged | Select-Object -Unique).Count -ne $expectedChanged.Count -or @(Compare-Object @($expectedChanged | Sort-Object) @($receipt.changed | Sort-Object)).Count -ne 0) { throw 'Unexpected changed payload files in actual Windows upgrade' }
 if ($zero.builderCompilations -ne 0 -or $zero.studioCompilations -ne 0 -or $zero.producerSha -ne $q.sourceSha -or $zero.deliverySha -ne $deliverySha -or $zero.exeSha256 -ne $q.exeSha256) { throw 'Zero rebuild receipt mismatch' }
+}
 $stable=Snapshot latest
 $preview=Snapshot preview
 $old=$stable | ConvertFrom-Json
@@ -84,6 +89,11 @@ Download latest baseline-channel
 Download preview candidate-channel
 $m=Get-Content candidate-channel/update.json -Raw | ConvertFrom-Json
 $b=Get-Content baseline-channel/update.json -Raw | ConvertFrom-Json
+if ($protected) {
+ & python (Join-Path $PSScriptRoot 'protected_stable_preflight.py') --request $RequestPath --candidate-dir candidate-channel --baseline-dir baseline-channel
+ if ($LASTEXITCODE -ne 0) { throw 'Protected Preview preflight failed' }
+ if ((Snapshot latest) -ne $stable -or (Snapshot preview) -ne $preview -or (Api 'git/ref/heads/main').object.sha -ne $q.mainSha) { throw 'Protected Preview preflight CAS mismatch' }
+}
 & {
  $previewMeta=$preview | ConvertFrom-Json
  if ($previewMeta.id -ne $q.previewId -or !$previewMeta.prerelease -or $previewMeta.draft -or $previewMeta.name -ne "drmBuildManager Preview v$($q.version)" -or (Hash candidate-channel/update.json) -ne $q.previewManifestSha256) { throw 'Public Preview identity or manifest drift' }
@@ -100,6 +110,7 @@ $stable | Set-Content stable-backup.json
 $preview | Set-Content preview-backup.json
 if([version]$m.version -le [version]$b.version) { throw 'Downgrade forbidden' }
 if(!$Publish) { Write-Output 'Preflight PASS; no release mutation'; exit 0 }
+if ($protected) { throw 'Protected Preview mode cannot publish' }
 if((Snapshot latest) -ne $stable -or (Snapshot preview) -ne $preview -or (Api 'branches/main').commit.sha -ne $q.mainSha -or (Api 'git/ref/heads/release/stable-promotion').object.sha -ne $env:GITHUB_SHA) { throw 'CAS mismatch' }
 if ($Publish) {
  Compare baseline-channel (Join-Path $BackupDirectory 'baseline-channel')
