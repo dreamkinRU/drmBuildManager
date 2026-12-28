@@ -1,5 +1,19 @@
 # drmBuildManager — Product First
 
+## Актуальное состояние — 28.12.2026 (Stable и Preview v0.1.29)
+
+**Stable Promotion — PASS, релизный этап CLOSED.** [Run 52308130269](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52308130269) завершён успешно; [итоговый отчёт issue #73](https://github.com/dreamkinRU/drmBuildManager/issues/73#issuecomment-8152469637) опубликован, issue закрыт как COMPLETED.
+
+- [Stable/latest](https://github.com/dreamkinRU/drmBuildManager/releases/tag/latest) и [Preview](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview) — v0.1.29. SHA-256 всех четырёх файлов совпадают между каналами. EXE `08b9e803945b7e20455e51cec56d73e381e51597c2b6cdd75682b98103472a7c`, `update.json` — `37e26dfb1cd66443be8294fe0b86b1151eb89118908cf34907d315eae4313528`.
+- Реальное кнопочное обновление Stable `0.1.27 → 0.1.29` на Windows runner — PASS: точный диалог и явное подтверждение, перезапуск, health ack, сохранение настроек, проектов, журналов и неизменных профилей, `noFurtherUpdate=true`. [Evidence 18055152462](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52308130269/artifacts/18055152462) — PASS, SHA-256 архива `7d05cd169d1ff56b20b08aabf01868402af17a97e3a29d523418f6e770ba2569`.
+- Zero Rebuild: `builderCompilations=0`, `studioCompilations=0`. Preview v0.1.29 и `main` `dbcf8f464552edbda4ff4a0e0d365970f96145e0` при финальной публикации не изменены.
+- Исправления delivery интегрированы в [PR #74](https://github.com/dreamkinRU/drmBuildManager/pull/74), [PR #75](https://github.com/dreamkinRU/drmBuildManager/pull/75) и [PR #76](https://github.com/dreamkinRU/drmBuildManager/pull/76). Активация — `fdc3edae3b9b2d8990636a420785069c575fe446`, деактивация запроса — `5044bd527bb5531ddeb88d2f3bb38db60be6d2d4` с `[skip ci]`; активный request IDLE, повторных запусков нет.
+- Физическая приёмка владельца относится к Preview; отдельная физическая проверка Stable на ПК владельца не заявлена. Успешный Windows CI не подменяет такую приёмку.
+
+Ниже сохранены предыдущие снимки и продуктовая очередь; они не отменяют текущий статус выше.
+
+---
+
 ## Local First — кандидат v0.1.29 (28.12.2026)
 
 - Дефект Smart Revision: две обязательные проверки удалённого Git перед сборкой уже совместимого SHA. Ограничение ожидания в #71 не устраняет зависимость от сети.
