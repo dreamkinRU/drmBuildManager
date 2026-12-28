@@ -1,5 +1,11 @@
 # drmBuildManager — Product First
 
+## Кандидат v0.1.30 — в подготовке (28.12.2026)
+
+- [PR #78](https://github.com/dreamkinRU/drmBuildManager/pull/78) интегрирован в `main` (`b300da6c`): Environment Doctor различает MISSING, ERROR, TIMEOUT и OK; Fast PR [52314810535](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52314810535) PASS. PR #69 закрыт без merge как дубль.
+- Версия кандидата повышена согласованно в Cargo.toml, Cargo.lock и tauri.conf.json. Stable и Preview остаются v0.1.29. Новый EXE требует собственного Fast и точного SHA-256; физическая приёмка и публикация не выполнены. Не переименовывать старый EXE в новую версию.
+- #51 — оптимизация Instant Build остаётся открытой (физический warm v0.1.29: 1246 мс; цель ≤1000 мс не достигнута). #45 — независимая исходная компиляция Runtime/Shader остаётся PARTIAL, не блокирует самостоятельный выпуск Builder. Studio не изменяется.
+
 ## Актуальное состояние — 28.12.2026 (Stable и Preview v0.1.29)
 
 **Stable Promotion — PASS, релизный этап CLOSED.** [Run 52308130269](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52308130269) завершён успешно; [итоговый отчёт issue #73](https://github.com/dreamkinRU/drmBuildManager/issues/73#issuecomment-8152469637) опубликован, issue закрыт как COMPLETED.
