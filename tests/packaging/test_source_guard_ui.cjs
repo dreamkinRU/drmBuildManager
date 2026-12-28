@@ -31,7 +31,12 @@ function harness({current=project, confirm=false, startError, inspectError, upda
           case 'check_build_remote_main': throw Error('Network calls forbidden in local build');
           case 'start_build': if(startError)throw Error(startError);return;
           case 'update_project': if(updateError)throw Error(updateError);return {...current,workspace:'G:\\worktrees\\studio',dirty:false};
+          case 'git_revisions': return ['refs/remotes/origin/main'];
+          case 'sync_release_profile': return 'fixture';
+          case 'latest_remote_revision': return {ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z'};
           case 'list_projects': return [];
+          case 'remove_project': return [project];
+          case 'save_settings': return args.settings;
           case 'load_settings': return {theme:'dark',outputDirectory:'',nativeJobs:0};
           case 'runtime_info': return 'test';
           case 'build_state': return false;
@@ -154,4 +159,49 @@ test('Explicit update route still resolves the remote target and shows failures'
   assert.match(h.get('details').textContent,/превышено 90 с/);
   assert.equal(h.run('busy'),false);
   assert.equal(h.calls.some(c=>c.name==='start_build'||c.name==='update_project'),false);
+});
+
+test('Remove another project only after explicit dialog confirmation; active project survives',async()=>{
+ const h=harness();h.seed();
+ let resolveDialog;
+ const dialog=h.get('removeDialog');
+ dialog.addEventListener=(event,listener)=>{assert.equal(event,'close');resolveDialog=listener;};
+ dialog.showModal=()=>{};
+ let pending=h.run("removeListedProject('G:/other-repo')");
+ assert.equal(h.calls.some(c=>c.name==='remove_project'),false);
+ dialog.returnValue='cancel';resolveDialog();await pending;
+ assert.equal(h.calls.some(c=>c.name==='remove_project'),false);
+ pending=h.run("removeListedProject('G:/other-repo')");
+ dialog.returnValue='accept';resolveDialog();await pending;
+ assert.equal(h.calls.filter(c=>c.name==='remove_project').length,1);
+ assert.equal(h.calls.find(c=>c.name==='remove_project').args.workspace,'G:/other-repo');
+ assert.equal(h.run('active.workspace'),project.workspace);
+});
+test('Visible working-copy update requires a fetched target and uses its exact SHA',async()=>{
+ const h=harness();h.seed();
+ await h.run('updateVersion(true)');
+ assert.equal(h.calls.some(c=>c.name==='resolve_project_revision'),false);
+ h.run("remoteWorkspace=active.workspace;remoteTarget={ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z'};");
+ await h.run('updateVersion(true)');
+ assert.equal(h.calls.find(c=>c.name==='resolve_project_revision').args.target,'b'.repeat(40));
+});
+test('Build settings synchronize both controls and save immediately',async()=>{
+ const h=harness();h.seed();
+ await h.run('persistSettings({nativeJobs:4,productionBuild:true})');
+ assert.equal(h.get('topJobs').value,'4');assert.equal(h.get('localJobs').value,'4');
+ assert.equal(h.calls.find(c=>c.name==='save_settings').args.settings.productionBuild,true);
+});
+
+test('Checking new revisions exposes the fetched SHA and does not change the local checkout',async()=>{
+ const h=harness();h.seed();
+ h.get('advancedVersions').open=true;
+ assert.equal(h.get('updateProject').disabled,true);
+ await h.run('syncSources()');
+ assert.equal(h.run('remoteTarget.sha'),'b'.repeat(40));
+ assert.equal(h.run('active.sha'),sha);
+ assert.equal(h.get('revisionChoice').value,'refs/remotes/origin/main');
+ assert.equal(h.get('advancedVersions').open,true);
+ assert.equal(h.get('updateProject').disabled,false);
+ assert.equal(h.calls.some(c=>c.name==='update_project'||c.name==='start_build'),false);
+ assert.equal(h.confirmations.length,0);
 });
