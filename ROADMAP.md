@@ -1,12 +1,36 @@
 # drmBuildManager — Product First
 
-## Кандидат v0.1.30 — в подготовке (28.12.2026)
+## Решения владельца — 29.12.2026
+
+- **Релиз 0.1.33/0.1.34 — NEXT.** Интеграция PR #85 (Preview 0.1.33: кэш компонентов, профиль Studio v0.1.37, замеры до окна) и PR #86 (P0 · 0.1.34: запрет подмены ревизии сборки, версия в карточках GitHub/локально, профиль `drmllmstudio-stable-038`), затем Fast CI → Production. Публикация разрешена владельцем после успешных гейтов.
+- **#51 Instant Build — OPEN, цель смягчена до ≤1500 мс** полного warm-профиля (вместо прежних ≤1000 мс). Достижение ≤1500 мс на сопоставимых warm-замерах текущего EXE закрывает вопрос. SHA-256, инвалидация, кэши, cold provisioning и Production сохраняются без ослабления.
+- **#45 Modular Build Graph B — PARTIAL.** Доказать независимую локальную компиляцию Runtime/Shader Studio; сейчас Worker и шесть DLL берутся из опубликованного релиза того же SHA.
+- **Environment Doctor, Build Intelligence, Release Control Center — WAIT**, приоритет без изменений.
+
+## Актуальное состояние — 29.12.2026 (main v0.1.33, кандидат v0.1.34)
+
+**В main интегрированы версии v0.1.30 → v0.1.33.** Stable и Preview остаются v0.1.29. Кандидат v0.1.34 (PR #86, интегрирует PR #85) ожидает ревью и CI.
+
+- [PR #79](https://github.com/dreamkinRU/drmBuildManager/pull/79) MERGED: кандидат v0.1.30 с исправленным Environment Doctor.
+- [PR #80](https://github.com/dreamkinRU/drmBuildManager/pull/80) MERGED: Preview v0.1.31 — рабочая панель Builder и компактные настройки.
+- [PR #81](https://github.com/dreamkinRU/drmBuildManager/pull/81) MERGED: Preview v0.1.31 — раскрывать панель обновлений при проверке Windows UIA.
+- [PR #82](https://github.com/dreamkinRU/drmBuildManager/pull/82) MERGED: проверка раскрытия «Обновления» в Windows PowerShell до выпуска.
+- [PR #83](https://github.com/dreamkinRU/drmBuildManager/pull/83) MERGED: Builder v0.1.32 — компактная панель, диагностика в подвале, журнал C++ без служебного вывода Cargo.
+- [PR #84](https://github.com/dreamkinRU/drmBuildManager/pull/84) MERGED: MSVC — кодировка до захвата Cargo и счётчик объектов Ninja.
+- Коммит `666fa4e`: Preview 0.1.33 — синхронизированы версии Cargo и Tauri (Cargo.toml, Cargo.lock, tauri.conf.json → 0.1.33).
+- [Draft PR #85](https://github.com/dreamkinRU/drmBuildManager/pull/85): Preview 0.1.33 — кэш компонентов EXE с учётом встроенных файлов, самостоятельный профиль Studio v0.1.37 (pin `270aa252c51de0e52eddd7946573d5f5ef02513a`), замеры click-to-window для #51, параллельное чтение артефактов.
+- [Draft PR #86](https://github.com/dreamkinRU/drmBuildManager/pull/86): P0 · 0.1.34 — интегрирует #85, добавляет запрет подмены ревизии сборки (только отображаемый локальный SHA, fast-forward only), версию коммита в карточках (`commit_version`), профиль `drmllmstudio-stable-038`. Локальные проверки PASS: 21/21 source-guard, 10/10 one-click-update, 9/9 ci-reuse, 3/3 doctor, 4/4 update-e2e; python: 3/3 candidate, 17/17 instant_build_audit, 10/10 modular_import, 35/35 protected_preview. Требуются Windows CI Fast → Production.
+- #51 Instant Build остаётся OPEN: физический warm v0.1.29 — 1246 мс; новая цель ≤1500 мс (смягчена владельцем 29.12.2026). #45 Modular Build Graph B остаётся PARTIAL, не блокирует самостоятельный выпуск Builder.
+
+---
+
+## Предыдущий снимок — кандидат v0.1.30 (28.12.2026)
 
 - [PR #78](https://github.com/dreamkinRU/drmBuildManager/pull/78) интегрирован в `main` (`b300da6c`): Environment Doctor различает MISSING, ERROR, TIMEOUT и OK; Fast PR [52314810535](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52314810535) PASS. PR #69 закрыт без merge как дубль.
 - Версия кандидата повышена согласованно в Cargo.toml, Cargo.lock и tauri.conf.json. Stable и Preview остаются v0.1.29. Новый EXE требует собственного Fast и точного SHA-256; физическая приёмка и публикация не выполнены. Не переименовывать старый EXE в новую версию.
 - #51 — оптимизация Instant Build остаётся открытой (физический warm v0.1.29: 1246 мс; цель ≤1000 мс не достигнута). #45 — независимая исходная компиляция Runtime/Shader остаётся PARTIAL, не блокирует самостоятельный выпуск Builder. Studio не изменяется.
 
-## Актуальное состояние — 28.12.2026 (Stable и Preview v0.1.29)
+## Предыдущий снимок — 28.12.2026 (Stable и Preview v0.1.29)
 
 **Stable Promotion — PASS, релизный этап CLOSED.** [Run 52308130269](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52308130269) завершён успешно; [итоговый отчёт issue #73](https://github.com/dreamkinRU/drmBuildManager/issues/73#issuecomment-8152469637) опубликован, issue закрыт как COMPLETED.
 
@@ -95,24 +119,16 @@
 - [Физическая приёмка владельца PR #55](https://github.com/dreamkinRU/drmBuildManager/pull/55#issuecomment-8120922895): Windows 10, 5/5 PASS — штатное обновление, версия v0.1.25 после перезапуска, сохранение настроек/проектов/кэшей, сборка и запуск Studio, отсутствие наблюдаемых зависаний и заметной утечки памяти. Это свидетельство владельца, не новый инструментальный замер агента; отдельный тест Vulkan/GGUF на этом релизе не заявлен.
 - Исторический сбой [Stable Promotion 52106042726](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52106042726): манифест v0.1.25 указывал на EXE со встроенной v0.1.24. Автоматический rollback Stable и [восстановление Preview 52106559363](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52106559363) завершились успешно. PR #55 создал настоящий v0.1.25. Старый EXE `67d3b848...` не является текущим релизным кандидатом; старые запросы публикации не повторять.
 
-### Текущая очередь Product First
+### Текущая очередь Product First — 29.12.2026
 
 | Направление | Статус и следующий проверяемый результат |
 |---|---|
-| Релиз Builder v0.1.25 | **CLOSED / ACCEPTED.** Сохранить выпущенный Stable. Повторные релизные и физические тесты не требуются без изменения соответствующего кода. |
-| Modular Build Graph A/B | **A CLOSED; B PARTIAL / OPEN** — [#45](https://github.com/dreamkinRU/drmBuildManager/issues/45). [PR #46](https://github.com/dreamkinRU/drmBuildManager/pull/46) MERGED: локальные Frontend/Desktop, замороженные Runtime/Shader, Legacy и импорт 745 сохранены; [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51957984529) и [Native](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51957984572) PASS, [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/51957984497) SKIPPED. Полная независимая исходная компиляция Runtime/Shader не доказана. Studio #354/#355 приостановлены; это не блокер релиза Builder. |
-| Instant Build | **NEXT** — [#51](https://github.com/dreamkinRU/drmBuildManager/issues/51) OPEN, [#49](https://github.com/dreamkinRU/drmBuildManager/issues/49) CLOSED, [PR #52](https://github.com/dreamkinRU/drmBuildManager/pull/52) MERGED. Цель: ~1000 мс полного warm-профиля при сохранении проверок SHA-256, инвалидации, холодной подготовки и Production. |
-| Environment Doctor | WAIT — предварительная диагностика и адресное восстановление инструментов без уничтожения исправных кэшей. |
-| Build Intelligence | WAIT — план до сборки, причины cache hit/miss, история и прогноз по фактическим измерениям. |
+| Релиз Builder v0.1.34 | **NEXT** — [Draft PR #86](https://github.com/dreamkinRU/drmBuildManager/pull/86) интегрирует [PR #85](https://github.com/dreamkinRU/drmBuildManager/pull/85): запрет подмены ревизии сборки, кэш компонентов EXE, профиль Studio v0.1.37/`stable-038`, замеры click-to-window. Локальные проверки PASS. Требуются Windows CI Fast → Production, затем физическая приёмка и публикация по разрешению владельца. Stable/Preview остаются v0.1.29. |
+| Modular Build Graph A/B | **A CLOSED; B PARTIAL / OPEN** — [#45](https://github.com/dreamkinRU/drmBuildManager/issues/45). Локальные Frontend/Desktop работает, Runtime/Shader берутся из опубликованного релиза того же SHA. Полная независимая исходная компиляция Runtime/Shader не доказана. Не блокирует самостоятельный выпуск Builder. |
+| Instant Build | **OPEN** — [#51](https://github.com/dreamkinRU/drmBuildManager/issues/51). Цель смягчена владельцем 29.12.2026: **≤1500 мс** полного warm-профиля (вместо ≤1000 мс). Физический warm v0.1.29 — 1246 мс. PR #85 добавляет замеры click-to-window и параллельное чтение артефактов. SHA-256, инвалидация, кэши, cold provisioning и Production сохраняются без ослабления. |
+| Environment Doctor | WAIT — предварительная диагностика и адресное восстановление инструментов без уничтожения исправных кэшей. Базовая диагностика интегрирована (PR #78). |
+| Build Intelligence | WAIT — план до сборки, причины cache hit/miss, история и прогноз по фактическим измерениям. Частично интегрировано (PR #64, #65, #68). |
 | Release Control Center | WAIT — интеграция существующих доказательств CI, артефактов и каналов в Unified Workspace с разрешением владельца на Stable. |
-
-### Следующая продуктовая задача — Instant Build (#51)
-
-Измеренный ориентир: [физическое сравнение владельца от 27.12.2026](https://github.com/dreamkinRU/drmBuildManager/issues/51#issuecomment-8119605812) — 1887 → 1261 мс полного warm-профиля, Toolchain verify 1071 → 456 мс, 12/12 проверенных cache-hit, запуск Studio PASS. 1261 мс измерено на оптимизированном EXE со встроенной **v0.1.24** (`67d3b848...`), до исправления версии PR #55. Не переносить это число на выпущенный EXE v0.1.25 как новое физическое измерение.
-
-- При продолжении #51 получить сопоставимые последовательные измерения на текущем точном EXE, закреплённом Studio SHA и одинаковых настройках профиля; отделить engine profile от времени GUI click-to-launch. Не запускать повторные релизные тесты.
-- Сокращать только доказанные задержки обязательных проверок Toolchain; полные SHA-256, tamper invalidation, кэши, fallback, cold provisioning, Production и Windows 10 сохранять. Цель 1000 мс ещё не достигнута.
-- Работать в отдельном Draft PR по разрешению владельца. Независимых исполнителей не запускать, Stable не менять, CAS force=false, Studio не изменять.
 
 ---
 
