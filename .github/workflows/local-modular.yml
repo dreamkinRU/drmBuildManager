@@ -12,6 +12,7 @@ on:
       - 'portable-next/src/studio.rs'
       - 'tools/modular/materialize.py'
       - 'portable-next/src/build_graph.rs'
+      - 'tests/native/*studio-component-cache.py'
       - '.github/workflows/local-modular.yml'
 permissions:
   contents: read
@@ -49,6 +50,8 @@ jobs:
       - name: Validate impact classification and evidence reuse guards
         shell: pwsh
         run: |
+          python tests/native/test-studio-component-cache.py
+          if ($LASTEXITCODE) { throw 'Studio cache regression failed' }
           python tests/packaging/test_ci_native_impact.py
           if ($LASTEXITCODE -ne 0) { throw 'CI classifier tests failed' }
           node --test tests/packaging/test_ci_reuse_pr.cjs
@@ -148,11 +151,61 @@ jobs:
         if: steps.reuse.outputs.reuse != 'true'
         shell: pwsh
         run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
+      - name: Identify exact Studio inputs
+        if: steps.reuse.outputs.reuse != 'true'
+        id: studio
+        shell: pwsh
+        env:
+          RULES: ${{ hashFiles('portable-next/src/studio.rs', 'portable-next/src/build_graph.rs', 'profiles/drmllmstudio-*/profile.json', 'tools/modular/*.py', 'tools/modular/*.json', 'tests/native/studio-component-cache.py') }}
+        run: |
+          if (!$env:RULES -or !$env:ImageVersion) { throw 'Missing cache identity' }
+          $base="studio-win-v1-$env:ImageVersion-$env:RUNNER_ARCH-$env:STUDIO_NODE-$env:DBM_CI_GUI_PROFILE-$env:DBM_CI_DESKTOP_SHA"
+          "key=$base-$env:RULES" >> $env:GITHUB_OUTPUT
+          "deps=$base" >> $env:GITHUB_OUTPUT
+          $family=if ($env:DBM_CI_GUI_PROFILE -eq 'drmllmstudio-modular-local') {'modular-local'} elseif ($env:DBM_CI_GUI_PROFILE -eq 'drmllmstudio-stable-037') {'stable-037'} else {'stable-038'}
+          "family=$family" >> $env:GITHUB_OUTPUT
+          "npm_config_cache=$env:RUNNER_TEMP/npm-studio" >> $env:GITHUB_ENV
+      - name: Restore exact verified component outputs
+        if: steps.reuse.outputs.reuse != 'true'
+        id: components
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/studio-verified
+          key: components-${{ steps.studio.outputs.key }}
+      - name: Check restored SHA-256 before importing into Studio
+        if: steps.components.outputs.cache-hit == 'true'
+        id: imported
+        shell: pwsh
+        run: |
+          python tests/native/studio-component-cache.py restore
+          if ($LASTEXITCODE) { throw 'Invalid Studio cache' }
+          "verified=true" >> $env:GITHUB_OUTPUT
+      - name: Restore Cargo target and package downloads on component miss
+        if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
+        uses: actions/cache@v5
+        with:
+          key: cargo-${{ steps.studio.outputs.deps }}
+          path: |
+            ${{ runner.temp }}/studio-modular-local/apps/desktop/src-tauri/target/dbm-${{ steps.studio.outputs.family }}-cargo
+            ${{ runner.temp }}/npm-studio/_cacache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            builder-output/cache/cargo/registry/cache
+            builder-output/cache/cargo/registry/index
       - name: Launch locally compiled Desktop and frozen components through Builder GUI
         if: steps.reuse.outputs.reuse != 'true'
         shell: pwsh
         run: |
           $root=(Resolve-Path builder-output).Path
+          $restored='${{ steps.imported.outputs.verified }}' -eq 'true'
+          if ($restored) {
+            $env:DBM_CI_SMART_SKIP='true'
+            $env:DBM_OFFLINE='1'
+            $env:CARGO_NET_OFFLINE='true'
+            $env:npm_config_offline='true'
+          }
+          Write-Host "Studio $env:DBM_CI_GUI_PROFILE · $env:DBM_CI_DESKTOP_SHA · restored=$restored"
           $env:DBM_CI_GUI_EVIDENCE=Join-Path $root 'cold-gui.json'
           ./tests/native/capture-window.ps1 -Exe (Join-Path $root 'drmbuildmanager.exe') -Evidence $root
           $proof=Get-Content $env:DBM_CI_GUI_EVIDENCE -Raw | ConvertFrom-Json
@@ -172,11 +225,27 @@ jobs:
           ./tests/native/capture-window.ps1 -Exe (Join-Path $root 'drmbuildmanager.exe') -Evidence $root
           $cold=Get-Content (Join-Path $root 'cold-launch.json') -Raw | ConvertFrom-Json
           $warm=Get-Content (Join-Path $root 'local-modular-launch.json') -Raw | ConvertFrom-Json
+          if ($restored) {
+            $prior=Get-Content (Join-Path $env:RUNNER_TEMP 'studio-verified/verified.json') -Raw | ConvertFrom-Json
+            if ($prior.exe -ne $cold.sha256) { throw 'Restored EXE differs from accepted output' }
+          }
+          $report=[ordered]@{profile=$proof.profile.id; source=$proof.project.sha; restored=$restored; firstMs=$proof.elapsedMs; sha256=$cold.sha256; run=$env:GITHUB_RUN_ID; attempt=$env:GITHUB_RUN_ATTEMPT}
+          $report | ConvertTo-Json | Set-Content (Join-Path $root 'studio-cache.json')
+          "Studio $($report.profile) · restored=$restored · $($report.firstMs) ms · SHA256=$($cold.sha256)" >> $env:GITHUB_STEP_SUMMARY
           if ($cold.sha256 -ne $warm.sha256) { throw 'Warm executable SHA mismatch' }
           if ($env:DBM_CI_WARM_PAIR -eq '1') {
             ./tests/native/check-warm-pair.ps1 -Root $root -Gui $env:DBM_CI_GUI_EVIDENCE
           }
           if (git -C $env:DBM_CI_GUI_WORKSPACE status --porcelain --untracked-files=no) { throw 'Tracked Studio sources changed' }
+      - name: Export verified Studio components only after GUI acceptance
+        if: success() && steps.reuse.outputs.reuse != 'true' && steps.components.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: python tests/native/studio-component-cache.py save
+      - uses: actions/cache/save@v5
+        if: success() && steps.reuse.outputs.reuse != 'true' && steps.components.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/studio-verified
+          key: components-${{ steps.studio.outputs.key }}
       - uses: actions/upload-artifact@v6
         if: always() && steps.reuse.outputs.reuse != 'true'
         with:
