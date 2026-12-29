@@ -10,7 +10,7 @@ const sha = 'a'.repeat(40);
 const project = {workspace:'G:\\Mega\\git\\drmLLMstudio', origin:'https://github.com/dreamkinRU/drmLLMstudio.git', sha, branch:'HEAD', dirty:false};
 const profile = {id:'drmllmstudio', name:'drmllmstudio', sourceSha:sha, compatible:true, steps:12};
 
-function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait}={}) {
+function harness({updatedCopy,current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait}={}) {
   const calls = [], confirmations = [], nodes = new Map(), events = new Map();
   class Element {
     constructor(){this.textContent='';this.value='';this.dataset={};this.style={};this.options=[];this.children=[];this.classList={toggle(){}};}
@@ -27,10 +27,10 @@ function harness({current=project, confirm=false, startError, inspectError, upda
       core:{async invoke(name,args){calls.push({name,args});
         switch(name){
           case 'inspect_project': if(inspectError)throw Error(inspectError);return {...current};
-          case 'resolve_project_revision': if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return sha;
+          case 'resolve_project_revision': if(updatedCopy)return args.target;if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return sha;
           case 'check_build_remote_main': throw Error('Network calls forbidden in local build');
           case 'start_build': if(startError)throw Error(startError);return;
-          case 'update_project': if(updateError)throw Error(updateError);return {...current,workspace:'G:\\worktrees\\studio',dirty:false};
+          case 'update_project': if(updatedCopy){current=updatedCopy;return current;}if(updateError)throw Error(updateError);return {...current,workspace:'G:\\worktrees\\studio',dirty:false};
           case 'git_revisions': return ['refs/remotes/origin/main'];
           case 'sync_release_profile': return 'fixture';
           case 'latest_remote_revision': return {ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z'};
@@ -216,4 +216,20 @@ test('Compiler display drops Cargo bookkeeping and keeps C++ diagnostics and pro
  assert.equal(clean(prefix+'granite-swa.cpp(37): note: �. ��뫪� "Model"'),'granite-swa.cpp(37): note: текст повреждён до получения Builder · "Model"');
  assert.equal(clean('file.cpp(42): note: см. ссылку'),'file.cpp(42): note: см. ссылку');
  assert.equal(clean('file.cpp(42): error C1234: �'),'file.cpp(42): error C1234: �');
+});
+
+test('Studio: checked worktree retains identity and refuses a different pinned SHA',async()=>{
+ const updatedCopy={...project,workspace:'G:\\worktrees\\drm-e87b1586-1',sha:'b'.repeat(40)};
+ const h=harness({current:{...project,dirty:true},updatedCopy,confirm:true});h.seed();
+ h.run('active.dirty=true;globalThis.localStorage=new Map();localStorage.setItem=localStorage.set;localStorage.getItem=localStorage.get;');
+ await h.run('syncSources()');
+ await h.run('updateVersion(true)');
+ assert.equal(h.run('active.workspace'),updatedCopy.workspace);
+ assert.equal(h.get('currentName').textContent,'drmLLMstudio');
+ h.run('checkedCopies.clear();profiles=[active,seed.project];render()');
+ assert.match(h.run('pickerName(seed.project)'),/исходная папка/);
+ assert.equal(h.run('updateCandidate()'),null);
+ await h.run('buildWithUpdate(false)');
+ assert.equal(h.calls.filter(c=>c.name==='update_project').length,1);
+ assert.equal(h.calls.some(c=>c.name==='start_build'),false);
 });
