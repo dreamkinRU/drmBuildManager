@@ -164,7 +164,7 @@ test('Explicit source update resolves the CHECKED target and shows failures',asy
 });
 test('Updated latest SHA without matching profile never rolls back to the old profile',async()=>{
  const h=harness({current:{...project,dirty:true},confirm:true});h.seed();
- await h.run('syncSources()');await h.run('updateVersion()');
+ await h.run('syncSources()');await h.get('openCopy').onclick();
  assert.equal(h.run('active.sha'),latestSha);
  assert.equal(h.run('remoteTarget.sha'),latestSha);
  assert.equal(h.run('selectedProfile'),'');
@@ -180,7 +180,7 @@ test('Updated latest SHA without matching profile never rolls back to the old pr
 test('Latest compatible profile is selected and builds the exact updated copy, never old SHA',async()=>{
  const fresh={...profile,id:'drmllmstudio-stable-038',name:'drmllmstudio-stable-038',sourceSha:latestSha};
  const h=harness({current:{...project,dirty:true},confirm:true,available:[profile,fresh]});h.seed();
- await h.run('syncSources()');await h.run('updateVersion()');
+ await h.run('syncSources()');await h.get('openCopy').onclick();
  assert.equal(h.run('selectedProfile'),fresh.id);
  assert.equal(h.run('active.sha'),latestSha);
  assert.equal(h.run('remoteWorkspace'),h.run('active.workspace'));
@@ -280,4 +280,32 @@ test('Build candidate stays bound to the displayed local SHA; mismatched Stable 
  assert.equal(h.run("profileTarget(availableProfiles.find(p=>p.id==='drmllmstudio-stable-037'))"),'c'.repeat(40));
  h.run("selectedProfile='drmllmstudio'");
  assert.equal(h.run('compatibleProfile().id'),'drmllmstudio');
+});
+
+test('Обычное обновление изменённой папки не создаёт worktree и показывает файлы',async()=>{
+ const h=harness({current:{...project,dirty:true,changedPaths:['M src/main.rs']},confirm:true});h.seed();
+ await h.run('syncSources()');
+ await h.get('updateProject').onclick();
+ await h.get('quickUpdate').onclick();
+ assert.equal(h.run('active.workspace'),project.workspace);
+ assert.equal(h.get('localChanges').open,true);
+ assert.equal(h.get('changeRows').children[1].textContent,'M src/main.rs');
+ assert.equal(h.calls.some(c=>c.name==='update_project'),false);
+ assert.equal(h.confirmations.length,0);
+ await h.get('openCopy').onclick();
+ assert.equal(h.calls.find(c=>c.name==='update_project').args.allowWorktree,true);
+});
+test('История переживает перезапуск, привязана к папке и origin и не разрешает обновление',async()=>{
+ const h=harness();h.seed();
+ h.run('globalThis.localStorage=new Map();localStorage.getItem=localStorage.get;localStorage.setItem=localStorage.set');
+ for(let i=0;i<6;i++)await h.run('syncSources()');
+ h.run("revisionCache.clear();remoteWorkspace='';remoteTarget=null;render()");
+ assert.equal(h.get('historyRows').children.length,5);
+ assert.equal(h.get('revisionHistory').hidden,false);
+ assert.equal(h.get('updateProject').disabled,true);
+ assert.match(h.get('versionCards').children[0].children[2].textContent,/bbbbbbbbbbbb/);
+ assert.equal(h.run("revisionHistory({...active,workspace:'other'}).length"),0);
+ assert.equal(h.run("revisionHistory({...active,origin:'other'}).length"),0);
+ await h.run('updateVersion()');
+ assert.equal(h.calls.some(c=>c.name==='update_project'),false);
 });
