@@ -43,12 +43,23 @@ try {
       $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue
       if (!$studio) { throw 'Studio process not running after GUI launch' }
       $studio | Stop-Process -Force
-    } elseif ($gui.profile.id -eq 'drmllmstudio-modular-local') {
-      $pin=Get-Content tools/modular/studio-preview-745.json -Raw | ConvertFrom-Json
+    } elseif ($gui.profile.id -in @('drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038')) {
+      $stable = $gui.profile.id -in @('drmllmstudio-stable-037','drmllmstudio-stable-038')
+      $suffix=if ($gui.profile.id -eq 'drmllmstudio-stable-038') {'038'} else {'037'}
+      if ($stable) {
+        $pin=Get-Content "tools/modular/studio-stable-$suffix.json" -Raw | ConvertFrom-Json
+      } else {
+        $pin=Get-Content tools/modular/studio-preview-745.json -Raw | ConvertFrom-Json
+      }
       $root=$env:DBM_CI_GUI_WORKSPACE
       if ($gui.project.sha -ne $pin.sourceSha -or (& git -C $root rev-parse HEAD).Trim() -ne $pin.sourceSha) { throw 'Local modular source mismatch' }
       $package=Join-Path $root 'target/dbm-modular-local/candidate'
       $frozenNames=@('drm-stdio-local-worker.exe','ggml-base.dll','ggml-cpu.dll','ggml-vulkan.dll','ggml.dll','llama-common.dll','llama.dll','drm-shaders.pack')
+      if ($stable) {
+        $package=Join-Path $root "target/dbm-stable-$suffix/candidate"
+        $frozenNames=@($frozenNames | Where-Object { $_ -ne 'drm-shaders.pack' })
+        if ($pin.tag -ne ("v0.1."+ $suffix.Substring(1)) -or @($pin.assets.PSObject.Properties).Count -ne 7) { throw 'Invalid Stable inventory' }
+      }
       foreach ($name in $frozenNames) {
         $entry=$pin.assets.$name
         if (!$entry) { throw "Frozen artifact pin absent: $name" }
@@ -112,7 +123,8 @@ try {
     $steps=@($manifest.steps)
     if ($steps.Count -ne $gui.profile.steps) { throw 'Per-run manifest step count mismatch' }
     foreach ($step in $steps) {
-      if (($env:DBM_CI_SMART_SKIP -eq 'true' -and ($step.status -ne 'CACHED' -or $step.durationMs -ne 0)) -or ($env:DBM_CI_SMART_SKIP -ne 'true' -and $step.status -ne 'PASS') -or $null -eq $step.durationMs -or $step.durationMs -lt 0) { throw 'Per-run manifest contains a non-PASS step' }
+      $warmStatus=if ($step.productionOnly) {'SKIPPED'} else {'CACHED'}
+      if (($env:DBM_CI_SMART_SKIP -eq 'true' -and ($step.status -ne $warmStatus -or $step.durationMs -ne 0)) -or ($env:DBM_CI_SMART_SKIP -ne 'true' -and $step.status -ne 'PASS') -or $null -eq $step.durationMs -or $step.durationMs -lt 0) { throw 'Per-run manifest contains a non-PASS step' }
       if ([string]::IsNullOrWhiteSpace($step.operation) -or [string]::IsNullOrWhiteSpace($step.cwd)) { throw 'Per-run manifest step metadata is incomplete' }
       if ($step.status -eq 'PASS' -and $step.operation -eq 'process' -and $step.exitCode -ne 0) { throw 'Per-run manifest process exit code is not zero' }
     }

@@ -1,0 +1,253 @@
+{
+  "repository": "dreamkinRU/drmLLMstudio",
+  "sourceSha": "e87b15867672b87f578d87f13bb13114972c3edb",
+  "target": "x86_64-pc-windows-msvc",
+  "steps": [
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "npm",
+      "args": [
+        "ci",
+        "--prefer-offline"
+      ],
+      "component": "frontend",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "npm",
+      "args": [
+        "run",
+        "build"
+      ],
+      "component": "frontend",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "python",
+      "args": [
+        "scripts/make_icon.py"
+      ],
+      "component": "frontend",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": ".",
+      "operation": "process",
+      "executable": "python",
+      "args": [
+        "-I",
+        "__DBM_STABLE_038_RUNTIME__"
+      ],
+      "component": "worker",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "target/dbm-stable-038/candidate/drm-stdio-local-worker.exe",
+      "to": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "target/dbm-stable-038/candidate/ggml-base.dll",
+      "to": "apps/desktop/src-tauri/binaries/ggml-base.dll",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "target/dbm-stable-038/candidate/ggml-cpu.dll",
+      "to": "apps/desktop/src-tauri/binaries/ggml-cpu.dll",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "target/dbm-stable-038/candidate/ggml-vulkan.dll",
+      "to": "apps/desktop/src-tauri/binaries/ggml-vulkan.dll",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "target/dbm-stable-038/candidate/ggml.dll",
+      "to": "apps/desktop/src-tauri/binaries/ggml.dll",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "target/dbm-stable-038/candidate/llama-common.dll",
+      "to": "apps/desktop/src-tauri/binaries/llama-common.dll",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "target/dbm-stable-038/candidate/llama.dll",
+      "to": "apps/desktop/src-tauri/binaries/llama.dll",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "fetch",
+        "--locked",
+        "--target",
+        "x86_64-pc-windows-msvc"
+      ],
+      "env": {
+        "DRM_BUILD_RELEASE_TAG": "v0.1.38"
+      },
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "test",
+        "--release",
+        "--locked",
+        "--target-dir",
+        "target/dbm-stable-038-cargo"
+      ],
+      "env": {
+        "DRM_BUILD_RELEASE_TAG": "v0.1.38"
+      },
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml",
+      "productionOnly": true
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "build",
+        "--release",
+        "--locked",
+        "--target-dir",
+        "target/dbm-stable-038-cargo"
+      ],
+      "env": {
+        "DRM_BUILD_RELEASE_TAG": "v0.1.38"
+      },
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "apps/desktop/src-tauri/target/dbm-stable-038-cargo/release/drmLLMstudio.exe",
+      "to": "target/dbm-stable-038/candidate/drmLLMstudio.exe",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.38 e87b1586 / .github/workflows/desktop-candidate.yml"
+    }
+  ],
+  "outputs": [
+    {
+      "kind": "desktop",
+      "path": "target/dbm-stable-038/candidate/drmLLMstudio.exe",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-038/candidate/drm-stdio-local-worker.exe",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-038/candidate/ggml-base.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-038/candidate/ggml-cpu.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-038/candidate/ggml-vulkan.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-038/candidate/ggml.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-038/candidate/llama-common.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-038/candidate/llama.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    }
+  ],
+  "prerequisites": {
+    "rust": "1.100.1",
+    "nodeVersionFile": ".github/ci/node-version"
+  },
+  "releaseTag": "v0.1.38"
+}

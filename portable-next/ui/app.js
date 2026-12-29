@@ -1,8 +1,38 @@
 const $=id=>document.getElementById(id);
 const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
 let remoteTarget=null,remoteWorkspace='',appRunning=false,releaseAvailable=false,settingsWrite=Promise.resolve();
+let clickStarted=0,measurement=null;
 let buildCacheEvidence={cached:0,skipped:0};const recentBuildOutcomes=[];
 const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0,productionBuild:false,previewUpdates:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false,gitStatusError='';
+// Идентичность проекта не меняет путь сборки, профиль или SHA.
+const copyOrigins=new Map();
+function sourceFolder(p){
+ const key=JSON.stringify([p.origin,p.workspace]);
+ if(!copyOrigins.has(key)){
+  let path;
+  try{path=localStorage.getItem('dbm.source.'+key);}catch{}
+  copyOrigins.set(key,path||p.workspace);
+ }
+ return copyOrigins.get(key);
+}
+function linkCopy(before,after){
+ if(!before||before.origin!==after.origin||before.workspace===after.workspace)return;
+ const key=JSON.stringify([after.origin,after.workspace]),path=sourceFolder(before);
+ copyOrigins.set(key,path);
+ try{localStorage.setItem('dbm.source.'+key,path);}catch{log('Имя проекта сохранено только до закрытия приложения.');}
+}
+function projectName(p){
+ const source=sourceFolder(p);
+ if(source!==p.workspace)return name(source);
+ const repo=p.origin?.match(/[/:]([^/:]+?)(?:\.git)?$/)?.[1];
+ return repo&&/[\\/]worktrees[\\/]...-[0-9a-f]{8}(-\d+)?$/i.test(p.workspace)?repo:name(p.workspace);
+}
+function pickerName(p){
+ const label=projectName(p);
+ if(sourceFolder(p)!==p.workspace||label!==name(p.workspace))return label+' · '+p.sha.slice(0,12)+' · '+name(p.workspace);
+ if(profiles.some(q=>q.workspace!==p.workspace&&q.origin===p.origin&&sourceFolder(q)===p.workspace))return label+' · исходная папка · '+p.sha.slice(0,12);
+ return label;
+}
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
 function stamp(){return new Date().toLocaleTimeString('ru-RU');}
 function cleanCompilerOutput(message){
@@ -80,7 +110,7 @@ function renderBuildIntelligence(){
  if(!summary||!list)return;
  if(!recentBuildOutcomes.length){summary.textContent='Фактические данные появятся после завершённой операции. Прогноз без измерений не строится.';return;}
  const last=recentBuildOutcomes[0];
- summary.textContent=last.result+' · '+last.elapsedMs+' мс от запроса до события завершения · SHA cache hits: '+last.cached+' · пропущено: '+last.skipped+'. Время готовности окна Studio отдельно не измерено.';
+ summary.textContent=last.result+' · '+last.elapsedMs+' мс от запроса до события завершения · SHA cache hits: '+last.cached+' · пропущено: '+last.skipped+'. Подготовка до команды '+(last.measure?.preparationMs??'—')+' мс · профиль '+(last.measure?.profileMs??'—')+' мс · от клика до окна '+(last.measure?.windowMs??'нет замера')+(last.measure?.windowMs!=null?' мс':'')+(last.measure?.ninja.length?' · '+last.measure.ninja.join(' · '):'');
  list.replaceChildren();
  for(const outcome of recentBuildOutcomes){
   const item=document.createElement('p');
@@ -89,11 +119,27 @@ function renderBuildIntelligence(){
  }
 }
 function recordBuildOutcome(result){
- recentBuildOutcomes.unshift({result,elapsedMs:Math.max(0,buildFinishedAt-buildStartedAt),cached:buildCacheEvidence.cached,skipped:buildCacheEvidence.skipped});
+ recentBuildOutcomes.unshift({result,measure:measurement,elapsedMs:Math.max(0,buildFinishedAt-buildStartedAt),cached:buildCacheEvidence.cached,skipped:buildCacheEvidence.skipped});
  if(recentBuildOutcomes.length>5)recentBuildOutcomes.length=5;
  renderBuildIntelligence();
 }
 
+
+async function observeWindow(sample){
+ const limit=Date.now()+30000;
+ while(measurement===sample&&Date.now()<limit){
+  let visible;
+  try{visible=await invoke('launched_window_visible');}catch{return;}
+  if(visible==null||measurement!==sample)return;
+  if(visible){
+   sample.windowMs=Math.max(0,Date.now()-sample.click);
+   log('Первое видимое окно Studio через '+sample.windowMs+' мс от клика');
+   renderBuildIntelligence();
+   return;
+  }
+  await new Promise(resolve=>setTimeout(resolve,80));
+ }
+}
 
 async function refreshReleaseChannels(){
  const button=$('releaseChannelRefresh'),status=$('releaseChannelStatus');
@@ -201,21 +247,35 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')showDoctor(false);})
 document.addEventListener('click',e=>{if(!e.target.closest?.('#environmentDoctor'))showDoctor(false);});
 
 function formatCommitDate(value){if(!value)return 'Дата неизвестна';const date=new Date(value);return Number.isNaN(date.getTime())?'Дата неизвестна':date.toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});}
+function formatRevisionVersion(value){return value?' · '+(String(value).startsWith('v')?'':'v')+value:' · версия неизвестна';}
 function renderVersions(){
  const root=$('versionCards');root.replaceChildren();
  if(!active){$('profileMark').hidden=true;return;}
  const card=(title,lines)=>{const el=document.createElement('article');el.className='version-card';const strong=document.createElement('strong');strong.textContent=title;el.append(strong);for(const line of lines){const p=document.createElement('p');p.textContent=line;el.append(p);}root.append(el);return el;};
  const selected=remoteWorkspace===active.workspace?remoteTarget:null;
- card(selected&&selected.ref.startsWith('refs/heads/')?'Выбранная локальная ветка':'GitHub',selected?['Ветка: '+selected.ref.replace(/^refs\/remotes\/origin\//,'').replace(/^refs\/tags\//,''),'SHA: '+selected.sha.slice(0,12),formatCommitDate(selected.date),selected.sha===active.sha?'Актуальная ревизия':'Доступна другая ревизия']:['Нажмите «Проверить новые ревизии»','Цель ещё не проверена']);
- card('Локальная копия',['Ветка: '+active.branch,'SHA: '+active.sha.slice(0,12),formatCommitDate(active.commitDate),gitStatusError?'Состояние Git не проверено':active.dirty?'Есть локальные изменения':'Чистая рабочая копия']);
+ card(selected&&selected.ref.startsWith('refs/heads/')?'Выбранная локальная ветка':'GitHub',selected?['Ветка: '+selected.ref.replace(/^refs\/remotes\/origin\//,'').replace(/^refs\/tags\//,''),'SHA: '+selected.sha.slice(0,12),formatCommitDate(selected.date)+formatRevisionVersion(selected.version),selected.sha===active.sha?'Актуальная ревизия':'Доступна другая ревизия']:['Нажмите «Проверить новые ревизии»','Цель ещё не проверена']);
+ card('Локальная копия',['Ветка: '+active.branch,'SHA: '+active.sha.slice(0,12),formatCommitDate(active.commitDate)+formatRevisionVersion(active.version),gitStatusError?'Состояние Git не проверено':active.dirty?'Есть локальные изменения':'Чистая рабочая копия']);
  $('updateProject').textContent=updating?'Обновление…':'Обновить рабочую копию';
  $('quickUpdate').textContent=updating?'Обновление…':'Обновить версию';
  const mark=$('profileMark');mark.hidden=false;const compatible=availableProfiles.some(p=>p.id===selectedProfile&&p.compatible);mark.textContent=compatible?'✓':'×';mark.classList.toggle('missing',!compatible);mark.dataset.tooltip=compatible?'Профиль совместим с текущим SHA':'Профиль не совместим с текущим SHA';
 
 }
 function profileTarget(profile){return profile?.sourceRef||profile?.sourceSha||'';}
-function updateCandidate(){if(!active||(!active.dirty&&selectedProfile&&availableProfiles.some(p=>p.id===selectedProfile&&p.compatible)))return null;const candidate=availableProfiles.find(p=>p.id===selectedProfile&&p.compatible)||availableProfiles.find(p=>p.id==='drmllmstudio')||availableProfiles.find(p=>p.compatible&&!p.id.startsWith('drmllmstudio-history')&&p.id!=='drmllmstudio-historical')||(availableProfiles.length===1?availableProfiles[0]:null);return candidate&&profileTarget(candidate)?candidate:null;}
-function renderBuildActions(){const ready=!!active&&!!selectedProfile&&!profileError;const candidate=updateCandidate();for(const id of ['overviewBuildOnly','runBuild','quickBuild','projectBuild','buildOnly']){const el=$(id),only=id==='overviewBuildOnly'||id==='buildOnly';el.disabled=busy||building||updating||appUpdating||(!ready&&!candidate);el.textContent=candidate?(active.dirty?(only?'Собрать в отдельной копии':'Собрать и запустить в отдельной копии'):(only?'Обновить и собрать':'Обновить, собрать и запустить')):(only?'Только собрать':'Собрать и запустить');}if(candidate)$('buildProfileHint').textContent='Локальный SHA '+active.sha.slice(0,12)+' → профиль '+profileTarget(candidate).slice(0,12)+ (active.dirty?'. Локальные изменения сохранятся; сборка в отдельной папке.':'. Обновление после подтверждения.');}
+function compatibleProfile(){
+ return active&&availableProfiles.find(p=>p.id===selectedProfile&&p.compatible&&p.sourceSha?.toLowerCase()===active.sha.toLowerCase());
+}
+// Build intent is the displayed local SHA, never the source of a mismatched release profile.
+function updateCandidate(){return active?.dirty?compatibleProfile()||null:null;}
+function renderBuildActions(){
+ const ready=!!compatibleProfile()&&!profileError&&!gitStatusError;
+ const candidate=updateCandidate();
+ for(const id of ['overviewBuildOnly','runBuild','quickBuild','projectBuild','buildOnly']){
+  const el=$(id),only=id==='overviewBuildOnly'||id==='buildOnly';
+  el.disabled=busy||building||updating||appUpdating||appRunning||!ready;
+  el.textContent=candidate?(only?'Собрать в отдельной копии':'Собрать и запустить в отдельной копии'):(only?'Только собрать':'Собрать и запустить');
+ }
+ if(candidate)$('buildProfileHint').textContent='Локальный SHA '+active.sha.slice(0,12)+'. Сборка этой же ревизии в отдельной папке после подтверждения.';
+}
 async function buildPreparation(label,operation){
  const started=Date.now();
  lastResult='Подготовка: '+label;$('buildCurrentOperation').textContent=lastResult;log(lastResult);render();
@@ -225,15 +285,39 @@ async function buildPreparation(label,operation){
  finally{clearInterval(timer);render();}
 }
 function cancelPreparation(message){lastResult='Подготовка отменена';$('buildCurrentOperation').textContent=message;log(message);render();}
-async function buildWithUpdate(launch=true,verifiedCopy=false){if(busy||building||updating||appUpdating||appRunning||!active)return;if(!verifiedCopy){$('buildLiveLog').textContent='';lock(true);try{if(!await buildPreparation('Проверка локального Git',refreshGitSnapshot)){lastResult='Ошибка подготовки';$('buildCurrentOperation').textContent='Проверка Git не пройдена. См. журнал.';return;}}catch(e){hint(String(e));return;}finally{lock(false);}}if(selectedProfile&&!profileError&&!active.dirty){const profile=availableProfiles.find(p=>p.id===selectedProfile);if(profile?.compatible&&profile.sourceSha?.toLowerCase()===active.sha.toLowerCase()){log('Local First: сборка SHA '+active.sha.slice(0,12)+' по выбранному профилю; сеть для проверки актуальности не используется.');return runBuild(launch);}}const candidate=updateCandidate();if(!candidate){cancelPreparation('Нет совместимого профиля или ревизии для сборки.');return;}const workspace=active.workspace,expectedSha=active.sha,expectedDirty=active.dirty,requestedTarget=profileTarget(candidate);if(!requestedTarget){hint('В профиле нет sourceSha или sourceRef.');return;}lock(true);let target;try{target=await buildPreparation('Разрешение ревизии профиля',()=>invoke('resolve_project_revision',{workspace,target:requestedTarget}));}catch(e){hint('Не удалось разрешить ревизию: '+String(e));log(String(e));lock(false);return;}lock(false);if(!window.confirm(expectedDirty?'Создать отдельную чистую копию ревизии '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Все локальные файлы и текущая ветка останутся на месте.':'Переключить чистую рабочую копию с '+expectedSha+' на '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Текущая ветка сохранится.')){cancelPreparation('Обновление рабочей копии не подтверждено.');return;}let ready=false;lock(true);try{const updated=await invoke('update_project',{workspace,expectedSha,expectedDirty,target,confirmed:true});profiles=await invoke('list_projects');await show(updated);ready=active?.sha===updated.sha&&availableProfiles.some(p=>p.id===candidate.id&&p.compatible);if(!ready)throw Error('После обновления профиль не совместим');selectedProfile=candidate.id;profileError='';log('Git update: '+updated.sha);hint(updated.workspace!==workspace?'Создана отдельная рабочая копия. Исходная папка сохранена.':'Ревизия обновлена, профиль совместим.');}catch(e){await refreshGitSnapshot();hint('Обновление не выполнено: '+String(e));log(String(e));}finally{lock(false);}if(ready)await buildWithUpdate(launch,true);}
+// A dirty project can be built from a separate clean checkout of the SAME commit.
+// Changing to another commit is exclusively an explicit source-update action.
+async function buildWithUpdate(launch=true){
+ if(busy||building||updating||appUpdating||appRunning||!active)return;
+ $('buildLiveLog').textContent='';lock(true);
+ try{
+  if(!await buildPreparation('Проверка локального Git',refreshGitSnapshot))return;
+  const candidate=compatibleProfile();
+  if(!candidate||profileError){cancelPreparation('Нет профиля для локального SHA '+active.sha.slice(0,12)+'. Обновите профиль или явно выберите нужную ревизию исходников.');return;}
+  if(!active.dirty){
+   log('Local First: сборка SHA '+active.sha.slice(0,12)+' по выбранному профилю; сеть для проверки актуальности не используется.');
+   lock(false);return runBuild(launch);
+  }
+  const workspace=active.workspace,expectedSha=active.sha;
+  if(!window.confirm('Создать отдельную чистую копию этой же ревизии '+expectedSha+' и '+(launch?'собрать и запустить':'собрать')+'? Исходная папка '+displayPath(workspace)+' останется без изменений; Builder откроет отдельную копию.')){cancelPreparation('Создание отдельной рабочей копии не подтверждено.');return;}
+  const updated=await invoke('update_project',{workspace,expectedSha,expectedDirty:true,target:expectedSha,confirmed:true});
+  if(updated.sha!==expectedSha||updated.dirty)throw Error('Отдельная копия не соответствует подтверждённому SHA.');
+  profiles=await invoke('list_projects');await showUpdatedWorkspace(updated,candidate.id);
+  if(!compatibleProfile()||selectedProfile!==candidate.id)throw Error('После создания копии выбранный профиль не совместим');
+  log('Git worktree: '+updated.workspace+' @ '+updated.sha);
+  hint('Создана отдельная рабочая копия той же ревизии. Исходная папка сохранена.');
+  lock(false);return runBuild(launch);
+ }catch(e){hint('Подготовка не выполнена: '+String(e));log(String(e));}
+ finally{lock(false);}
+}
 function render(){renderVersions();
  $('projectCount').textContent=String(profiles.length);
- $('currentName').textContent=active?name(active.workspace):'Не выбран';
+ $('currentName').textContent=active?projectName(active):'Не выбран';
  $('currentBranch').textContent=active?active.branch:'—';
  $('emptyOverview').hidden=!!active;$('activeOverview').hidden=!active;
- $('activeName').textContent=active?name(active.workspace):'—';
+ $('activeName').textContent=active?projectName(active):'—';
  $('activePath').textContent=displayPath(active?.workspace);
- $('buildProject').textContent=active?name(active.workspace)+' · '+active.branch:'Выберите репозиторий во вкладке «Проекты»';
+ $('buildProject').textContent=active?projectName(active)+' · '+active.branch:'Выберите репозиторий во вкладке «Проекты»';
  $('overviewPath').textContent=displayPath(active?.workspace);$('overviewBranch').textContent=active?.branch||'—';$('overviewSha').textContent=active?.sha||'—';$('overviewOrigin').textContent=active?.origin||'—';$('overviewDirty').textContent=active?(gitStatusError?'Состояние Git не проверено':active.dirty?'Есть изменения':'Чистая рабочая копия'):'—';
  const ready=!!active&&!!selectedProfile&&!profileError;const current=availableProfiles.find(p=>p.id===selectedProfile);$('profileSummary').textContent=current?.name||'Не выбран';$('profileCount').textContent=availableProfiles.length+' доступно';
  $('buildProfileHint').textContent=profileError||(!active?'Выберите проект.':ready?`Локальный SHA ${active.sha.slice(0,12)} · ${current.steps} шагов · без синхронизации`:'Выберите совместимый профиль сборки.');
@@ -241,12 +325,10 @@ function render(){renderVersions();
  $('overviewStop').disabled=!building||stopRequested;
  renderAppUpdate();
  syncProfileSelectors();
- const requiredSha=availableProfiles[0]?.sourceSha;
- $('projectProfileHint').textContent=profileError?(profileError+(requiredSha?' Требуемый SHA: '+requiredSha:'')):ready?'Профиль совместим с текущим SHA.':'Проверка профиля…';
- const selectedRevision=$('revisionChoice').value,hasProfileTarget=availableProfiles.some(p=>profileTarget(p));
- const updateDisabled=!active||busy||building||updating||appUpdating||(!selectedRevision&&!hasProfileTarget);
- $('updateProject').disabled=updateDisabled||remoteWorkspace!==active?.workspace||!remoteTarget||remoteTarget.sha===active?.sha||appRunning;
- $('quickUpdate').disabled=updateDisabled||!hasProfileTarget;
+ $('projectProfileHint').textContent=profileError|| (ready?'Профиль совместим с текущим SHA.':'Проверка профиля…');
+ const updateDisabled=!active||busy||building||updating||appUpdating||appRunning||remoteWorkspace!==active?.workspace||!remoteTarget||remoteTarget.sha===active?.sha;
+ $('updateProject').disabled=updateDisabled;
+ $('quickUpdate').disabled=updateDisabled;
  $('refreshRevisions').disabled=!active||busy||building||updating||appUpdating;$('sourceSync').disabled=!active||busy||building||updating||appUpdating;
  
  $('projectBuild').disabled=!active;
@@ -256,18 +338,30 @@ function render(){renderVersions();
  $('buildSummary').textContent=building?'Выполняется':lastResult;
  $('buildHint').textContent=profileError||(active?'Выберите профиль, совместимый с SHA проекта.':'Сначала подключите Git-проект.');
  for(const id of ['new','overviewAdd','heroBrowse','browse','inspect','save','workspace'])$(id).disabled=busy||building;
- const picker=$('headerProject');picker.replaceChildren(new Option('Выберите проект',''));for(const p of profiles){const o=new Option(name(p.workspace),p.workspace);o.dataset&&(o.dataset.tooltip=p.workspace);picker.add(o);}picker.add(new Option('＋ Новый проект','@new'));picker.add(new Option('Открыть папку','@folder'));picker.value=active?.workspace||'';picker.disabled=busy||building||updating;renderRepoPicker();syncInlineControls();const sidebar=$('projects'),cards=$('projectCards');updateFooter();sidebar.replaceChildren();cards.replaceChildren();
+ const picker=$('headerProject');picker.replaceChildren(new Option('Выберите проект',''));for(const p of profiles){const o=new Option(pickerName(p),p.workspace);o.dataset&&(o.dataset.tooltip=p.workspace);picker.add(o);}picker.add(new Option('＋ Новый проект','@new'));picker.add(new Option('Открыть папку','@folder'));picker.value=active?.workspace||'';picker.disabled=busy||building||updating;renderRepoPicker();syncInlineControls();const sidebar=$('projects'),cards=$('projectCards');updateFooter();sidebar.replaceChildren();cards.replaceChildren();
  if(!profiles.length){sidebar.textContent='Нет проектов';cards.textContent='Добавьте первый проект через выбор папки.';}
- for(const p of profiles.filter(p=>name(p.workspace).toLowerCase().includes($('projectSearch').value.toLowerCase()))){
+ for(const p of profiles.filter(p=>pickerName(p).toLowerCase().includes($('projectSearch').value.toLowerCase()))){
    const b=document.createElement('button');b.className='saved-project'+(active?.workspace.toLowerCase()===p.workspace.toLowerCase()?' active':'');
    const icon=document.createElement('span');icon.className='small-project-icon';icon.textContent='⌘';
-   const label=document.createElement('span');label.textContent=name(p.workspace);b.append(icon,label);b.dataset.tooltip=p.workspace;b.onclick=()=>loadProject(p.workspace);sidebar.append(b);
+   const label=document.createElement('span');label.textContent=pickerName(p);b.append(icon,label);b.dataset.tooltip=p.workspace;b.onclick=()=>loadProject(p.workspace);sidebar.append(b);
    const card=document.createElement('button');card.className='project-card';
-   const t=document.createElement('b');t.textContent=name(p.workspace);const branch=document.createElement('span');branch.textContent=p.branch+' · '+p.sha.slice(0,8);
+   const t=document.createElement('b');t.textContent=pickerName(p);const branch=document.createElement('span');branch.textContent=p.branch+' · '+p.sha.slice(0,8);
    const path=document.createElement('small');path.textContent=displayPath(p.workspace);const mark=document.createElement('span');mark.className='folder-status';setMark(mark,folderStates.get(p.workspace));card.classList.toggle('active',active?.workspace.toLowerCase()===p.workspace.toLowerCase());card.append(t,path,mark);card.onclick=()=>loadProject(p.workspace);cards.append(card);
  }
 }
-async function show(project,preferredProfile=''){if(active?.workspace!==project.workspace){remoteTarget=null;remoteWorkspace='';}$('advancedVersions').open=true;$('revisionChoice').replaceChildren(new Option('Ревизия профиля',''));active=project;gitStatusError='';outputInfo=null;selectedProfile='';profileError='';availableProfiles=[];$('workspace').value=project.workspace;$('title').textContent=name(project.workspace);$('branch').textContent=project.branch;$('sha').textContent=project.sha;$('origin').textContent=project.origin;status(project.dirty?'Изменённые файлы':'Чистая рабочая копия',project.dirty?'dirty':'clean');hint('Репозиторий проверен. Исходный код не изменён.');render();await refreshProfiles(preferredProfile);}
+async function show(project,preferredProfile=''){if(active?.workspace!==project.workspace){remoteTarget=null;remoteWorkspace='';}$('advancedVersions').open=true;$('revisionChoice').replaceChildren(new Option('Выберите ветку или тег',''));active=project;gitStatusError='';outputInfo=null;selectedProfile='';profileError='';availableProfiles=[];$('workspace').value=project.workspace;$('title').textContent=projectName(project);$('branch').textContent=project.branch;$('sha').textContent=project.sha;$('origin').textContent=project.origin;status(project.dirty?'Изменённые файлы':'Чистая рабочая копия',project.dirty?'dirty':'clean');hint('Репозиторий проверен. Исходный код не изменён.');render();await refreshProfiles(preferredProfile);}
+async function showUpdatedWorkspace(updated,preferredProfile=''){
+ linkCopy(active,updated);
+ const previousTarget=remoteWorkspace===active?.workspace?remoteTarget:null;
+ const refs=[...$('revisionChoice').options].map(option=>({text:option.textContent,value:option.value}));
+ const selected=$('revisionChoice').value,opened=$('advancedVersions').open,origin=active?.origin;
+ await show(updated,preferredProfile);
+ if(previousTarget&&updated.origin===origin){
+  $('revisionChoice').replaceChildren(...refs.map(option=>new Option(option.text,option.value)));
+  $('revisionChoice').value=selected;remoteWorkspace=updated.workspace;remoteTarget=previousTarget;
+ }
+ $('advancedVersions').open=opened;render();
+}
 // A UI snapshot is never a substitute for the engine's Source Guard.
 async function refreshGitSnapshot(){
  const before=active;if(!before)return false;
@@ -304,7 +398,7 @@ async function inspect(save=false){const workspace=$('workspace').value.trim();i
 async function loadProject(workspace){if(busy||building)return;$('workspace').value=workspace;await inspect(false);await refreshFolders();navigate('projects');}
 async function browse(){if(busy||building)return;try{const workspace=await invoke('choose_workspace');if(workspace){$('workspace').value=workspace;navigate('projects');await inspect(true);await refreshFolders();}}catch(e){log('Ошибка диалога: '+String(e));}}
 async function chooseOutput(){try{const output=await invoke('choose_output');if(output)$('output').value=output;}catch(e){$('settingsHint').textContent=String(e);}}
-async function runBuild(launch=true){if(!active||!selectedProfile||profileError||building||busy||updating||appUpdating||appRunning)return;building=true;stopRequested=false;buildStartedAt=Date.now();buildFinishedAt=0;stepTimings=[];buildCacheEvidence={cached:0,skipped:0};lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildCurrentOperation').textContent='Подготовка · '+name(active.workspace);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile);$('stepLabel').textContent='Проверка среды';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch,expectedSha:active.sha});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;buildFinishedAt=Date.now();lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));await reconcileBuildError();render();navigate('build');}}
+async function runBuild(launch=true){if(!active||!selectedProfile||profileError||building||busy||updating||appUpdating||appRunning)return;building=true;stopRequested=false;buildStartedAt=Date.now();measurement={click:clickStarted||buildStartedAt,preparationMs:Math.max(0,buildStartedAt-(clickStarted||buildStartedAt)),profileMs:null,windowMs:null,ninja:[],watchWindow:launch&&selectedProfile.startsWith('drmllmstudio')};buildFinishedAt=0;stepTimings=[];buildCacheEvidence={cached:0,skipped:0};lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildCurrentOperation').textContent='Подготовка · '+projectName(active);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile+' · SHA '+active.sha+formatRevisionVersion(active.version));$('stepLabel').textContent='Проверка среды';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch,expectedSha:active.sha});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;buildFinishedAt=Date.now();lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));await reconcileBuildError();render();navigate('build');}}
 async function stopBuild(){if(!building){if(appRunning){try{await invoke('stop_launched_app');appRunning=false;render();log('Запущенное приложение остановлено');}catch(e){log(String(e));}}return;}if(stopRequested)return;stopRequested=true;$('buildCurrentOperation').textContent='Останавливаем текущий процесс и дочерние процессы…';render();try{await invoke('stop_build');log('Запрошена остановка процесса; ожидаем завершения Job Object.');}catch(e){stopRequested=false;log('Ошибка Stop: '+String(e));$('buildCurrentOperation').textContent='Ошибка остановки: '+String(e);render();}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
 async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked,nativeJobs:Number($('nativeJobs').value),productionBuild:$('productionBuild').checked,previewUpdates:$('previewUpdates').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
@@ -316,42 +410,43 @@ $('quickInspect').onclick=()=>active&&loadProject(active.workspace);
 $('quickBuild').onclick=()=>{buildWithUpdate(true);};
 $('projectBuild').onclick=()=>buildWithUpdate(true);
 $('revisionChoice').onchange=async()=>{if(!active)return;const workspace=active.workspace,ref=$('revisionChoice').value;remoteTarget=null;render();if(!ref)return;try{const result=await invoke('revision_details',{workspace,target:ref});if(active?.workspace===workspace&&$('revisionChoice').value===ref){remoteWorkspace=workspace;remoteTarget=result;render();}}catch(e){hint(String(e));}};
-async function syncSources(){if(!active||busy||building||updating||appUpdating||appRunning)return;const workspace=active.workspace,preferredProfile=selectedProfile,opened=$('advancedVersions').open;remoteTarget=null;lock(true);try{log('Git fetch: '+workspace);const refs=await invoke('git_revisions',{workspace});try{log(await invoke('sync_release_profile',{workspace}));}catch(e){log('Профиль не обновлён: '+String(e));}const latest=await invoke('latest_remote_revision',{workspace});const project=await invoke('inspect_project',{workspace});await show(project,preferredProfile);$('revisionChoice').replaceChildren(new Option('Ревизия профиля',''),...refs.map(ref=>new Option(ref.replace(/^refs\//,''),ref)));if(latest&&refs.includes(latest.ref)){$('revisionChoice').value=latest.ref;remoteTarget=latest;remoteWorkspace=project.workspace;}$('advancedVersions').open=opened;hint('Исходники проверены. Рабочая копия не переключалась.');log('Git fetch: '+refs.length+' refs');}catch(e){hint('Синхронизация не выполнена: '+String(e));log(String(e));}finally{lock(false);}}
+async function syncSources(){if(!active||busy||building||updating||appUpdating||appRunning)return;const workspace=active.workspace,preferredProfile=selectedProfile,opened=$('advancedVersions').open;remoteTarget=null;lock(true);try{log('Git fetch: '+workspace);const refs=await invoke('git_revisions',{workspace});try{log('Профиль опубликованного канала Builder: '+await invoke('sync_release_profile',{workspace}));}catch(e){log('Профиль не обновлён: '+String(e));}const latest=await invoke('latest_remote_revision',{workspace});const project=await invoke('inspect_project',{workspace});await show(project,preferredProfile);$('revisionChoice').replaceChildren(new Option('Выберите ветку или тег',''),...refs.map(ref=>new Option(ref.replace(/^refs\//,''),ref)));if(latest&&refs.includes(latest.ref)){$('revisionChoice').value=latest.ref;remoteTarget=latest;remoteWorkspace=project.workspace;}$('advancedVersions').open=opened;hint('Исходники проверены. Рабочая копия не переключалась.');log('Git fetch: '+refs.length+' refs');}catch(e){hint('Синхронизация не выполнена: '+String(e));log(String(e));}finally{lock(false);}}
 $('sourceSync').onclick=syncSources;$('refreshRevisions').onclick=syncSources;
-async function updateVersion(useCheckedTarget=false){
+async function updateVersion(){
  if(!active||busy||building||updating||appUpdating||appRunning)return;
- const checked=useCheckedTarget&&remoteWorkspace===active.workspace?remoteTarget:null;if(useCheckedTarget&&!checked)return;
+ const checked=remoteWorkspace===active.workspace?remoteTarget:null;
+ if(!checked){hint('Сначала проверьте новые ревизии и выберите цель.');return;}
  lock(true);try{if(!await refreshGitSnapshot())return;}finally{lock(false);}
- const workspace=active.workspace,expectedSha=active.sha,dirty=active.dirty,selected=$('revisionChoice').value;
- const candidate=selected?null:(availableProfiles.find(p=>p.id==='drmllmstudio'&&profileTarget(p))||availableProfiles.find(p=>p.compatible&&profileTarget(p))||availableProfiles.find(p=>profileTarget(p)));
- const requestedTarget=checked?.sha||selected||profileTarget(candidate);
- if(!requestedTarget){hint('Нет профиля или выбранной ревизии для обновления.');return;}
+ const workspace=active.workspace,expectedSha=active.sha,dirty=active.dirty;
  updating=true;lock(true);
  try{
-  const target=await invoke('resolve_project_revision',{workspace,target:requestedTarget});
-  if(target===expectedSha){await refreshProfiles();log('Git update: already at '+target);hint('Уже установлена актуальная версия '+target.slice(0,12)+'.');return;}
-  const action=dirty?'Создать отдельную чистую рабочую копию':'Переключить чистую рабочую копию';
-  const preservation=dirty?'Локальные изменения и текущая ветка останутся на месте.':'Текущая ветка сохранится, HEAD будет отсоединён.';
-  if(!window.confirm(action+' с '+expectedSha.slice(0,12)+' на '+target+'? '+preservation))return;
-  const updated=await invoke('update_project',{workspace,expectedSha,expectedDirty:dirty,target,confirmed:true});
-  profiles=await invoke('list_projects');await show(updated);
-  if(candidate){selectedProfile=availableProfiles.some(p=>p.id===candidate.id&&p.compatible)?candidate.id:'';profileError=selectedProfile?'':'Профиль не совместим с обновлённой ревизией.';}
+  const target=await invoke('resolve_project_revision',{workspace,target:checked.sha});
+  if(target!==checked.sha)throw Error('Целевая ревизия изменилась. Проверьте новые ревизии ещё раз.');
+  if(target===expectedSha){await refreshProfiles(selectedProfile);log('Git update: already at '+target);hint('Уже установлена актуальная версия '+target.slice(0,12)+'.');return;}
+  const sameBranch=active.branch!=='HEAD'&&checked.ref==='refs/remotes/origin/'+active.branch;
+  const action=dirty?'Создать отдельную чистую рабочую копию и открыть её в Builder':sameBranch?'Обновить текущую папку и ветку (только fast-forward)':'Переключить чистую рабочую копию на выбранную ревизию';
+  const preservation=dirty?'Исходная папка '+displayPath(workspace)+' содержит локальные изменения и останется без изменений.':sameBranch?'Папка и ветка останутся прежними.':'Текущая ветка сохранится, HEAD будет отсоединён.';
+  const compatible=availableProfiles.some(p=>p.sourceSha?.toLowerCase()===target.toLowerCase());
+  if(!window.confirm(action+' с '+expectedSha.slice(0,12)+' на '+target+formatRevisionVersion(checked.version)+'? '+preservation+(compatible?'':' Для этой ревизии пока нет профиля сборки; исходники можно обновить, но сборка будет заблокирована.')))return;
+  const preferred=selectedProfile;
+  const updated=await invoke('update_project',{workspace,expectedSha,expectedDirty:dirty,target,targetRef:checked.ref,confirmed:true});
+  if(updated.sha!==target||updated.dirty)throw Error('Обновлённая копия не соответствует подтверждённому SHA.');
+  profiles=await invoke('list_projects');await showUpdatedWorkspace(updated,preferred);
+  log('Git update: '+expectedSha+' -> '+updated.sha+' · '+updated.workspace);
   const copied=updated.workspace!==workspace;
-  log('Git update: '+expectedSha+' -> '+updated.sha);
-  if(copied)hint('Создана отдельная рабочая копия версии '+updated.sha.slice(0,12)+'. Исходные файлы сохранены.');
-  else hint('Версия обновлена: '+expectedSha.slice(0,12)+' → '+updated.sha.slice(0,12)+'. Теперь можно собрать проект.');
+  hint((copied?'Создана отдельная рабочая копия '+displayPath(updated.workspace)+'. Исходная папка сохранена.':'Версия обновлена: '+expectedSha.slice(0,12)+' → '+updated.sha.slice(0,12)+'.')+(compatibleProfile()?' Профиль совместим.':' Нет профиля для этого SHA; сборка не будет переключать исходники.'));
  }catch(e){await refreshGitSnapshot();hint('Обновление не выполнено: '+String(e));log(String(e));}finally{updating=false;lock(false);}
 }
-$('updateProject').onclick=()=>updateVersion(true);
-$('quickUpdate').onclick=()=>updateVersion(false);
+$('updateProject').onclick=updateVersion;
+$('quickUpdate').onclick=updateVersion;
 
 $('overviewInspect').onclick=()=>active&&loadProject(active.workspace).then(()=>navigate('overview'));
 $('overviewBuildOnly').onclick=()=>buildWithUpdate(false);
 $('overviewStop').onclick=stopBuild;$('overviewLogs').onclick=()=>setFullLog($('details').hidden);
-$('buildProfileSelect').onchange=e=>{selectedProfile=e.target.value;profileError='';const p=availableProfiles.find(p=>p.id===selectedProfile);if(p&&!p.compatible)profileError='Профиль привязан к другой ревизии проекта.';refreshOutput();render();};
+$('buildProfileSelect').onchange=e=>{selectedProfile=e.target.value;profileError='';remoteTarget=null;remoteWorkspace='';$('revisionChoice').value='';const p=availableProfiles.find(p=>p.id===selectedProfile);if(p&&!p.compatible)profileError='Профиль привязан к другой ревизии проекта.';refreshOutput();render();};
 async function removeListedProject(workspace){if(busy||building||updating||appUpdating||appRunning)return;const dialog=$('removeDialog');$('removeName').textContent=name(workspace);dialog.returnValue='cancel';const accepted=await new Promise(resolve=>{dialog.addEventListener('close',()=>resolve(dialog.returnValue==='accept'),{once:true});dialog.showModal();});if(!accepted||busy||building||updating||appUpdating||appRunning)return;lock(true);try{profiles=await invoke('remove_project',{workspace});folderStates.delete(workspace);log('Удалён из списка: '+workspace);if(active?.workspace===workspace){active=null;remoteTarget=null;remoteWorkspace='';outputInfo=null;availableProfiles=[];selectedProfile='';profileError='';$('workspace').value='';lastResult='Ожидание';for(const id of ['title','branch','sha','origin'])$(id).textContent='—';status('Не выбран');}closeRepoPicker();render();}catch(e){log(String(e));}finally{lock(false);}}
 function closeRepoPicker(){$('repoOptions').hidden=true;$('repoTrigger').setAttribute?.('aria-expanded','false');}
-function renderRepoPicker(){const list=$('repoOptions'),trigger=$('repoTrigger');trigger.textContent=(active?name(active.workspace):'Выберите проект')+' ▾';trigger.disabled=busy||building||updating||appUpdating||appRunning;if(trigger.disabled)closeRepoPicker();list.replaceChildren();for(const p of profiles){const row=document.createElement('div');row.className='repo-row';const choose=document.createElement('button');choose.className='secondary repo-select';choose.textContent=name(p.workspace);choose.dataset.tooltip=p.workspace;choose.onclick=()=>{closeRepoPicker();loadProject(p.workspace);};const remove=document.createElement('button');remove.className='repo-delete';remove.textContent='';remove.className+=' trash-icon';remove.dataset.tooltip='Удалить из списка (файлы останутся)';remove.setAttribute?.('aria-label','Удалить '+name(p.workspace)+' из списка');remove.onclick=()=>removeListedProject(p.workspace);row.append(choose,remove);list.append(row);}const add=document.createElement('button');add.className='secondary';add.textContent='＋ Новый проект';add.onclick=()=>{closeRepoPicker();browse();};list.append(add);}
+function renderRepoPicker(){const list=$('repoOptions'),trigger=$('repoTrigger');trigger.textContent=(active?projectName(active):'Выберите проект')+' ▾';trigger.disabled=busy||building||updating||appUpdating||appRunning;if(trigger.disabled)closeRepoPicker();list.replaceChildren();for(const p of profiles){const row=document.createElement('div');row.className='repo-row';const choose=document.createElement('button');choose.className='secondary repo-select';choose.textContent=pickerName(p);choose.dataset.tooltip=p.workspace;choose.onclick=()=>{closeRepoPicker();loadProject(p.workspace);};const remove=document.createElement('button');remove.className='repo-delete';remove.textContent='';remove.className+=' trash-icon';remove.dataset.tooltip='Удалить из списка (файлы останутся)';remove.setAttribute?.('aria-label','Удалить '+pickerName(p)+' из списка');remove.onclick=()=>removeListedProject(p.workspace);row.append(choose,remove);list.append(row);}const add=document.createElement('button');add.className='secondary';add.textContent='＋ Новый проект';add.onclick=()=>{closeRepoPicker();browse();};list.append(add);}
 $('repoTrigger').onclick=()=>{const panel=$('repoOptions');panel.hidden=!panel.hidden;$('repoTrigger').setAttribute?.('aria-expanded',String(!panel.hidden));if(!panel.hidden){const box=$('repoTrigger').getBoundingClientRect();panel.style.left=box.left+'px';panel.style.top=box.bottom+4+'px';}};
 
 $('runBuild').onclick=()=>buildWithUpdate(true);$('showLogs').onclick=()=>navigate('journal');
@@ -374,6 +469,13 @@ async function init(){
   const listen=window.__TAURI__.event?.listen;
   if(listen)await listen('builder-event',async({payload:e})=>{
    log(e.message);
+    if(measurement&&building){
+     const ms=e.message.match(/^Performance: complete profile (\d+) ms$/);
+     if(ms&&e.kind==='timing')measurement.profileMs=Number(ms[1]);
+     if(e.kind==='ninja')measurement.ninja.push(e.message);
+     if(e.kind==='step'&&measurement.firstStepMs==null)measurement.firstStepMs=Date.now()-measurement.click;
+     if(e.kind==='info'&&e.message.startsWith('Запущен ')&&measurement.watchWindow)void observeWindow(measurement);
+    }
     if(e.kind==='cached')buildCacheEvidence.cached++;
     if(e.kind==='skipped')buildCacheEvidence.skipped++;
    if(e.kind==='step'){lastStep=e.step;const count=availableProfiles.find(p=>p.id===selectedProfile)?.steps||1;$('stepLabel').textContent=e.step+' / '+count;$('buildCurrentOperation').textContent=e.message;const percent=Math.min(95,5+Math.floor((e.step-1)*90/count));$('overviewProgress').style.width=percent+'%';}
@@ -389,26 +491,34 @@ async function init(){
 function displayPath(p){const bs=String.fromCharCode(92),prefix=bs+bs+'?'+bs;return p?.startsWith(prefix+'UNC'+bs)?bs+bs+p.slice(8):p?.startsWith(prefix)?p.slice(4):p||'—';}
 function setMark(el,valid){el.hidden=valid===undefined;el.textContent=valid?'✓':'×';el.classList.toggle('missing',valid===false);el.dataset.tooltip=valid?'Папка существует':'Папка недоступна';}
 async function refreshFolders(){for(const p of profiles){try{folderStates.set(p.workspace,await invoke('folder_exists',{workspace:p.workspace}));}catch{folderStates.delete(p.workspace);}}render();}
-function syncProfileSelectors(){for(const id of ['buildProfileSelect']){const el=$(id),value=selectedProfile;if(el.options.length!==availableProfiles.length+1||[...el.options].slice(1).some((o,i)=>o.value!==availableProfiles[i].id)){el.replaceChildren();el.add(new Option('Выберите профиль',''));for(const p of availableProfiles)el.add(new Option(p.name+(p.compatible?'':p.resolutionError?' · SHA не разрешён':' · SHA не совпадает'),p.id));}el.value=value;el.disabled=!active||busy||building;}}
+function syncProfileSelectors(){
+ const el=$('buildProfileSelect'),value=selectedProfile;
+ const label=p=>p.name+(p.compatible?'':p.resolutionError?' · SHA не разрешён':' · SHA не совпадает');
+ if(el.options.length!==availableProfiles.length+1||[...el.options].slice(1).some((o,i)=>o.value!==availableProfiles[i].id||o.textContent!==label(availableProfiles[i]))){
+  el.replaceChildren();el.add(new Option('Выберите профиль',''));
+  for(const p of availableProfiles){const option=new Option(label(p),p.id);option.disabled=!p.compatible;option.title=p.sourceSha||p.resolutionError||'';el.add(option);}
+ }
+ el.value=value;el.disabled=!active||busy||building;
+}
 async function refreshProfiles(preferredProfile=''){
  const workspace=active?.workspace;if(!workspace)return;
  try{
   const all=await invoke('list_build_profiles',{workspace});if(active?.workspace!==workspace)return;
   availableProfiles=all;selectedProfile=all.find(p=>p.compatible&&p.id===preferredProfile)?.id||all.find(p=>p.compatible&&!p.id.startsWith('drmllmstudio-history')&&p.id!=='drmllmstudio-historical')?.id||'';
   const resolutionIssue=all.find(p=>p.resolutionError);
-  profileError=selectedProfile?'':resolutionIssue?.resolutionError||(all.length?(active.dirty?'Есть локальные изменения и несовпадение SHA. Соберите в отдельной копии — исходные файлы сохранятся.':'Текущая версия не совпадает с профилем. Выберите рекомендованную версию ниже.'):'Профили не найдены рядом с EXE.');
+  profileError=selectedProfile?'':resolutionIssue?.resolutionError||(all.length?('Нет профиля для локального SHA '+active.sha.slice(0,12)+'. Исторические профили не меняют исходники. Обновите профили или явно выберите другую ревизию.'):'Профили не найдены рядом с EXE.');
  }catch(e){if(active?.workspace===workspace){availableProfiles=[];selectedProfile='';profileError=String(e);log('Профили: '+profileError);}}
  render();
  if(selectedProfile){hint('Профиль совместим с SHA '+active.sha.slice(0,12)+'.');await refreshOutput();}
  else if(profileError)hint(profileError);
 }
-function updateFooter(){ $('displayPath').textContent=displayPath(active?.workspace);setMark($('folderStatus'),active?folderStates.get(active.workspace):undefined);$('footerState').textContent=building?'Сборка':lastResult;$('footerProject').textContent='Проект: '+(active?name(active.workspace):'—');$('footerTasks').textContent=building?'1 задача':'0 задач';$('footerMode').textContent='Режим: '+(outputInfo?.mode||'—');$('footerSize').textContent='Размер: '+(outputInfo?.bytes!=null?(outputInfo.bytes/1048576).toFixed(2)+' МиБ':'—');$('launchOnly').disabled=!active||!selectedProfile||!!profileError||building||busy||outputInfo?.bytes==null;$('buildOnly').disabled=!active||!selectedProfile||!!profileError||building||busy;$('projectBuild').disabled=!active||!selectedProfile||!!profileError||building||busy;renderBuildActions();}
+function updateFooter(){ $('displayPath').textContent=displayPath(active?.workspace);setMark($('folderStatus'),active?folderStates.get(active.workspace):undefined);$('footerState').textContent=building?'Сборка':lastResult;$('footerProject').textContent='Проект: '+(active?projectName(active):'—');$('footerTasks').textContent=building?'1 задача':'0 задач';$('footerMode').textContent='Режим: '+(outputInfo?.mode||'—');$('footerSize').textContent='Размер: '+(outputInfo?.bytes!=null?(outputInfo.bytes/1048576).toFixed(2)+' МиБ':'—');$('launchOnly').disabled=!active||!selectedProfile||!!profileError||building||busy||outputInfo?.bytes==null;$('buildOnly').disabled=!active||!selectedProfile||!!profileError||building||busy;$('projectBuild').disabled=!active||!selectedProfile||!!profileError||building||busy;renderBuildActions();}
 $('projectSearch').oninput=render;$('importProject').onclick=browse;$('changeFolder').onclick=browse;$('openFolder').onclick=()=>active&&invoke('open_output',{path:active.workspace}).catch(e=>log(String(e)));$('buildOnly').onclick=()=>buildWithUpdate(false);
 async function refreshOutput(){const workspace=active?.workspace;if(!workspace)return;try{const info=await invoke('output_info',{workspace,profileId:selectedProfile});if(active?.workspace===workspace)outputInfo=info;}catch{if(active?.workspace===workspace)outputInfo=null;}render();}
 $('launchOnly').onclick=async()=>{if(!active||busy||building||updating||appUpdating||appRunning)return;lock(true);try{await invoke('launch_existing',{workspace:active.workspace,profileId:selectedProfile});appRunning=true;log('Приложение запущено');lastResult='Запущено';}catch(e){log(String(e));lastResult='Ошибка запуска';navigate('journal');}finally{lock(false);}};
 
 async function persistSettings(patch){const next={...settings,...patch};settings=next;applyTheme();syncInlineControls();settingsWrite=settingsWrite.catch(()=>{}).then(async()=>{try{await invoke('save_settings',{settings:next});}catch(e){log('Настройки не сохранены: '+String(e));}});return settingsWrite;}
-function syncInlineControls(){const locked=busy||building||updating||appUpdating;for(const prefix of ['top','local']){const jobs=$(prefix+'Jobs'),production=$(prefix+'Production'),launch=$(prefix+'Launch'),build=$(prefix+'Build');jobs.value=String(settings.nativeJobs||2);production.classList.toggle('selected',!!settings.productionBuild);production.setAttribute?.('aria-pressed',String(!!settings.productionBuild));jobs.disabled=production.disabled=locked;launch.disabled=locked||appRunning||!active||!selectedProfile||!!profileError||outputInfo?.bytes==null;build.disabled=locked||appRunning||!active||(!selectedProfile&&!updateCandidate());}const stop=$('topStop');stop.hidden=!building&&!appRunning;stop.disabled=stopRequested;$('localOnly').disabled=locked||appRunning||!active||(!selectedProfile&&!updateCandidate());$('channelChoice').value=settings.previewUpdates?'preview':'stable';$('channelChoice').disabled=appUpdating;}
+function syncInlineControls(){const locked=busy||building||updating||appUpdating;for(const prefix of ['top','local']){const jobs=$(prefix+'Jobs'),production=$(prefix+'Production'),launch=$(prefix+'Launch'),build=$(prefix+'Build');jobs.value=String(settings.nativeJobs||2);production.classList.toggle('selected',!!settings.productionBuild);production.setAttribute?.('aria-pressed',String(!!settings.productionBuild));jobs.disabled=production.disabled=locked;launch.disabled=locked||appRunning||!active||!selectedProfile||!!profileError||outputInfo?.bytes==null;build.disabled=locked||appRunning||!compatibleProfile()||!!profileError||!!gitStatusError;}const stop=$('topStop');stop.hidden=!building&&!appRunning;stop.disabled=stopRequested;$('localOnly').disabled=locked||appRunning||!compatibleProfile()||!!profileError||!!gitStatusError;$('channelChoice').value=settings.previewUpdates?'preview':'stable';$('channelChoice').disabled=appUpdating;}
 for(const prefix of ['top','local']){$(prefix+'Jobs').onchange=e=>persistSettings({nativeJobs:Number(e.target.value)});$(prefix+'Production').onclick=()=>persistSettings({productionBuild:!settings.productionBuild});$(prefix+'Launch').onclick=()=>$('launchOnly').onclick();$(prefix+'Build').onclick=async()=>{await settingsWrite;buildWithUpdate(true);};}
 $('topStop').onclick=stopBuild;
 $('localOnly').onclick=async()=>{await settingsWrite;buildWithUpdate(false);};
@@ -505,7 +615,7 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   if(proof.headerGeometry.brandOffset>12||proof.headerGeometry.selectors.some(x=>!x.inside||x.height>24||x.height<=0))throw new Error('Compact header geometry failed');
   const choice=availableProfiles.find(p=>p.id===selectedProfile);
   if(!choice?.compatible)throw new Error('Pinned build profile was not selected');
-  proof.project={name:name(active.workspace),workspace:active.workspace,branch:active.branch,sha:active.sha,origin:active.origin,dirty:active.dirty};
+  proof.project={name:projectName(active),workspace:active.workspace,branch:active.branch,sha:active.sha,origin:active.origin,dirty:active.dirty};
   proof.profile={id:selectedProfile,sha:choice.sourceSha,steps:choice.steps,compatible:choice.compatible};
   proof.projectCount=$('projectCount').textContent;
   const modularCase=['drmllmstudio-modular-745','drmllmstudio-modular-local'].includes(choice.id);
@@ -513,9 +623,24 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   try{
    // A selected compatible profile is explicit local build intent. No remote freshness dialog.
    window.confirm=()=>{throw new Error('Unexpected confirmation during compatible local build');};
+   const pair=window.__DBM_CI_WARM_PAIR===true;
+   proof.measurements=[];
+   for(let round=0;round<(pair?2:1);round++){
+   const previous=measurement;
    $('topBuild').click();
+   await until(()=>measurement!==previous||lastResult==='Ошибка запуска','start new measurement');
    await until(()=>building||['Готово','Ошибка','Ошибка запуска'].includes(lastResult),'GUI build start');
    await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
+   if(pair&&lastResult==='Готово'){
+    await until(()=>measurement.windowMs!=null,'visible Studio window',32000);
+    if(measurement.profileMs==null||buildCacheEvidence.cached+buildCacheEvidence.skipped!==choice.steps)throw Error('Missing warm proof');
+    if(round===0){
+     await invoke('stop_launched_app');appRunning=false;render();
+    }
+   }
+   proof.measurements.push({...measurement,...buildCacheEvidence});
+   if(lastResult!=='Готово')break;
+   }
   }finally{window.confirm=previousConfirm;}
   const eventLog=$('details').textContent;
   proof.status=lastResult;proof.progress=$('overviewProgress').style.width;
@@ -531,11 +656,11 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   proof.eventStepCount=(eventLog.match(modularCase?/ · process python\b/g:/ · process (rustc|cargo|npm)/g)||[]).length;
   proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&proof.liveLog&&proof.buildScreen&&proof.elapsedVisible&&proof.elapsedMs>=0&&proof.stepTimings.length===choice.steps+1&&
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
-   eventLog.includes('Результат:')&&(proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local'].includes(choice.id))&&
+   eventLog.includes('Результат:')&&(proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038'].includes(choice.id))&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&proof.appUpdateLabel==='Обновить приложение'&&
    proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия'));
   if(!proof.pass){
-   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents:proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local'].includes(choice.id),overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия')};
+   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents:proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038'].includes(choice.id),overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия')};
    proof.failedChecks=Object.keys(checks).filter(key=>!checks[key]);
    proof.error='GUI evidence assertions failed: '+proof.failedChecks.join(', ');
   }

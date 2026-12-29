@@ -1,0 +1,327 @@
+//! Правила закреплённого выпуска Studio. Исторический 745 хранится отдельно.
+use super::{BuildProfile, external_path, git, profile_folder};
+use std::path::Path;
+
+pub(crate) const PIN:&[u8]=include_bytes!("../../tools/modular/studio-stable-037.json");
+pub(crate) const SCRIPT:&[u8]=include_bytes!("../../tools/modular/stable_runtime.py");
+const PROFILE:&[u8]=include_bytes!("../../profiles/drmllmstudio-stable-037/profile.json");
+const ID:&str="drmllmstudio-stable-037";
+const SHA:&str="270aa252c51de0e52eddd7946573d5f5ef02513a";
+const TAG:&str="v0.1.37";
+pub(crate) const DESKTOP:&str="target/dbm-stable-037/candidate/drmLLMstudio.exe";
+pub(crate) const STABLE_FILES:&[&str]=&[
+    "target/dbm-stable-037/candidate/drm-stdio-local-worker.exe",
+    "target/dbm-stable-037/candidate/ggml-base.dll",
+    "target/dbm-stable-037/candidate/ggml-cpu.dll",
+    "target/dbm-stable-037/candidate/ggml-vulkan.dll",
+    "target/dbm-stable-037/candidate/ggml.dll",
+    "target/dbm-stable-037/candidate/llama-common.dll",
+    "target/dbm-stable-037/candidate/llama.dll"
+];
+const PIN_038:&[u8]=include_bytes!("../../tools/modular/studio-stable-038.json");
+const SCRIPT_038:&[u8]=include_bytes!("../../tools/modular/stable_runtime_038.py");
+const PROFILE_038:&[u8]=include_bytes!("../../profiles/drmllmstudio-stable-038/profile.json");
+const ID_038:&str="drmllmstudio-stable-038";
+const SHA_038:&str="e87b15867672b87f578d87f13bb13114972c3edb";
+const TAG_038:&str="v0.1.38";
+const DESKTOP_038:&str="target/dbm-stable-038/candidate/drmLLMstudio.exe";
+const STABLE_FILES_038:&[&str]=&[
+    "target/dbm-stable-038/candidate/drm-stdio-local-worker.exe",
+    "target/dbm-stable-038/candidate/ggml-base.dll",
+    "target/dbm-stable-038/candidate/ggml-cpu.dll",
+    "target/dbm-stable-038/candidate/ggml-vulkan.dll",
+    "target/dbm-stable-038/candidate/ggml.dll",
+    "target/dbm-stable-038/candidate/llama-common.dll",
+    "target/dbm-stable-038/candidate/llama.dll"
+];
+pub(crate) const MARKER_038:&str="__DBM_STABLE_038_RUNTIME__";
+
+pub(crate) fn profile_name(id:&str)->String{
+    if id==ID {"Studio v0.1.37 · Stable".into()}else if id==ID_038 {"Studio v0.1.38 · Stable".into()}else{id.into()}
+}
+
+pub(crate) fn install(folder:&Path)->Result<(),String>{
+    use std::{fs,io::Write};
+    for (dir,kit,id) in [
+        (folder.join(ID),[("profile.json",PROFILE),("studio-stable-037.json",PIN),("stable_runtime.py",SCRIPT)],ID),
+        (folder.join(ID_038),[("profile.json",PROFILE_038),("studio-stable-038.json",PIN_038),("stable_runtime_038.py",SCRIPT_038)],ID_038)] {
+        fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+        for (name,data) in kit {
+            let path=dir.join(name);
+            if !path.exists(){
+                let mut file=fs::OpenOptions::new().create_new(true).write(true).open(&path).map_err(|e|e.to_string())?;
+                file.write_all(data).and_then(|_|file.sync_all()).map_err(|e|e.to_string())?;
+            }
+            if path.is_symlink() || fs::read(&path).map_err(|e|e.to_string())?!=data {
+                return Err(format!("Повреждён комплект {id} — {name}"))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn runtime_script()->Result<String,String>{
+    Ok(external_path(&profile_folder()?.join(ID).join("stable_runtime.py")).to_string_lossy().into_owned())
+}
+
+fn stable_release(profile:&BuildProfile)->Option<(&'static str,&'static str,&'static str,&'static [&'static str],&'static str,&'static [u8])>{
+    if profile.steps.iter().any(|s|s.component=="stable-runtime") {
+        Some((SHA,TAG,DESKTOP,STABLE_FILES,"stable-runtime",PIN))
+    } else if profile.steps.iter().any(|s|s.args.iter().any(|a|a==MARKER_038)) {
+        Some((SHA_038,TAG_038,DESKTOP_038,STABLE_FILES_038,"worker",PIN_038))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn check_stable_profile(profile:&BuildProfile)->Result<(),String>{
+    let Some((sha,tag,desktop,files,_,_))=stable_release(profile) else {return Ok(())};
+    if profile.source_sha.as_deref()!=Some(sha) || profile.release_tag.as_deref()!=Some(tag)
+        || profile.outputs.len()!=8 || !profile.outputs.iter().any(|o|o.kind=="desktop" && o.path==desktop)
+        || !files.iter().all(|p|profile.outputs.iter().any(|o|o.path==*p && o.kind=="asset")) {
+        return Err("Не совпадают ревизия, тег или состав Studio Stable".into())
+    }
+    Ok(())
+}
+
+pub(crate) fn check_tag(root:&Path,profile:&BuildProfile)->Result<(),String>{
+    if let Some((sha,tag,_,_,_,_))=stable_release(profile){
+        check_stable_profile(profile)?;
+        let actual=git(root,&["rev-parse","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")])?;
+        if actual!=sha {return Err(format!("Тег {tag} не совпадает с закреплённым SHA"))}
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_asset(path:&Path,sha:Option<&String>)->Result<(),String>{
+    verify_asset_release(path,sha,PIN,SHA,TAG)
+}
+
+pub(crate) fn verify_asset_038(path:&Path,sha:Option<&String>)->Result<(),String>{
+    verify_asset_release(path,sha,PIN_038,SHA_038,TAG_038)
+}
+
+fn verify_asset_release(path:&Path,sha:Option<&String>,pin_bytes:&[u8],source_sha:&str,tag:&str)->Result<(),String>{
+    let pin:serde_json::Value=serde_json::from_slice(pin_bytes).map_err(|e|e.to_string())?;
+    let name=path.file_name().and_then(|v|v.to_str()).ok_or("Недопустимое имя файла")?;
+    let asset=&pin["assets"][name];
+    let meta=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if pin["tag"]!=tag || pin["sourceSha"]!=source_sha || !meta.is_file() || meta.len()==0 ||
+        asset["size"].as_u64()!=Some(meta.len()) || sha.is_none() ||
+        asset["sha256"].as_str()!=sha.map(String::as_str) {
+        return Err(format!("Повреждение Runtime {tag} — {name}"))
+    }
+    Ok(())
+}
+
+use super::{BuildStep, safe_relative, build_graph::{digest,hash_path,hash_exe_pair}};
+use std::collections::BTreeMap;
+
+pub(crate) const BACKUPS:&str="apps/desktop/src-tauri/target/dbm-backups";
+
+pub(crate) fn paths(name: &str) -> &'static [&'static str] {
+    match name {
+        "frontend" => &["apps/desktop/dist", "apps/desktop/src-tauri/icons/icon.ico"],
+        "worker" => &[".dbm-vk/release/drm-stdio-local-worker.exe", "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"],
+        "desktop" => &["apps/desktop/src-tauri/target/release/drmLLMstudio.exe", "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe"],
+        "stable-runtime" => STABLE_FILES,
+        "runtime" => &["target/dbm-modular-local/candidate/drm-stdio-local-worker.exe", "target/dbm-modular-local/candidate/ggml-base.dll", "target/dbm-modular-local/candidate/ggml-cpu.dll", "target/dbm-modular-local/candidate/ggml-vulkan.dll", "target/dbm-modular-local/candidate/ggml.dll", "target/dbm-modular-local/candidate/llama-common.dll", "target/dbm-modular-local/candidate/llama.dll"],
+        "shader" => &["target/dbm-modular-local/candidate/drm-shaders.pack"],
+        _ => &[],
+    }
+}
+
+// Unknown paths are conservatively retained. Only the known frontend-only
+// paths are excluded from the worker key. The desktop depends on both groups.
+fn input_for(name: &str, path: &str) -> bool {
+    if path == "README.md" || path.starts_with("docs/") { return false; }
+    match name {
+        "worker" | "runtime" | "shader" => !(path.starts_with("apps/desktop/src/") || path.starts_with("apps/desktop/public/") ||
+            matches!(path, "apps/desktop/index.html" | "apps/desktop/package.json" | "apps/desktop/package-lock.json") ||
+            path.starts_with("apps/desktop/vite.config.")),
+        "frontend" => !path.starts_with("tools/llama-native/"),
+        _ => true,
+    }
+}
+
+fn modular_input_for(name:&str,path:&str)->bool {
+    let shader_only=matches!(path,"tools/engineering/shader_pack.py"|"tools/engineering/drm-shader-loader.h"|"tools/engineering/verify_shader_artifact.py");
+    let frontend_only=path.starts_with("packages/visual/") || path.starts_with("apps/desktop/src/") || path.starts_with("apps/desktop/public/") ||
+        matches!(path,"apps/desktop/index.html"|"apps/desktop/package.json"|"apps/desktop/package-lock.json"|"apps/desktop/build.mjs"|"apps/desktop/scripts/make_icon.py");
+    let runtime_only=path.starts_with("tools/llama-native/");
+    if shader_only && matches!(name,"frontend"|"runtime"){return false;}
+    if frontend_only && matches!(name,"runtime"|"shader"){return false;}
+    if runtime_only && name=="frontend"{return false;}
+    input_for(name,path)
+}
+pub(crate) fn input_tree(name: &str, tree: &str, modular:bool) -> String {
+    tree.lines().filter(|line| {
+        let path = line.split_once('\t').map(|(_, p)| p).unwrap_or(line);
+        // Quoted/unknown names included, not guessed.
+        if modular {modular_input_for(name,path)} else {input_for(name,path)}
+    }).collect::<Vec<_>>().join("\n")
+}
+
+// Версии рецептов меняются при несовместимых изменениях соответствующих правил.
+fn recipe_revision(name: &str) -> u32 {
+    match name {
+        "frontend" => 1,
+        "worker" => 1,
+        "runtime" | "shader" | "stable-runtime" => 1,
+        "desktop" => 1,
+        _ => unreachable!("unsupported component"),
+    }
+}
+
+pub(crate) fn factors(name: &str, tree: &str, steps: &[BuildStep], environment: &str, deps: &[String], modular:bool) -> Result<BTreeMap<String,String>, String> {
+    let steps: Vec<_> = steps.iter().filter(|s| s.component == name).map(|s| {
+        let env: BTreeMap<_,_> = s.env.iter().collect();
+        serde_json::json!({"operation":s.operation,"cwd":s.cwd,"executable":s.executable,"args":s.args,
+            "env":env,"to":s.to,"from":s.from,"productionOnly":s.production_only})
+    }).collect();
+    let mut values=BTreeMap::from([
+        ("правила".to_owned(),format!("2/{name}/{}",recipe_revision(name))),
+        ("исходники".to_owned(),digest(input_tree(name,tree,modular).as_bytes())),
+        ("команды и параметры".to_owned(),digest(&serde_json::to_vec(&steps).map_err(|e|e.to_string())?)),
+        ("инструменты и окружение".to_owned(),environment.to_owned()),
+        ("зависимости".to_owned(),digest(&serde_json::to_vec(deps).map_err(|e|e.to_string())?)),
+    ]);
+    if modular {
+        values.insert("материализация".into(),digest(include_bytes!("../../tools/modular/materialize.py")));
+        values.insert("набор 745".into(),digest(include_bytes!("../../tools/modular/studio-preview-745.json")));
+    }
+    if name=="stable-runtime" {
+        values.insert("комплект Studio".into(),digest(PIN));
+        values.insert("материализация".into(),digest(SCRIPT));
+    }
+    Ok(values)
+}
+
+
+pub(crate) struct Plan {
+    stable: bool,
+    stable_038: bool,
+    modular: bool,
+}
+
+impl Plan {
+    pub(crate) fn parse(profile:&BuildProfile)->Result<Self,String>{
+        if profile.repository.as_deref()!=Some("dreamkinRU/drmLLMstudio") {
+            return Err("Component graph is supported only by the checked Studio adapter".into());
+        }
+        let mut order=Vec::new();
+        for step in &profile.steps {
+            if paths(&step.component).is_empty() { return Err("Unknown or missing graph component".into()); }
+            if order.last()!=Some(&step.component) { order.push(step.component.clone()); }
+        }
+        let names=order.iter().map(String::as_str).collect::<Vec<_>>();
+        let stable=names==vec!["frontend","stable-runtime","desktop"];
+        let stable_038=!stable && profile.steps.iter().any(|s|s.args.iter().any(|a|a==MARKER_038));
+        if stable || stable_038 {
+            check_stable_profile(profile)?;
+            if stable_038 && (profile.source_sha.as_deref()!=Some(SHA_038) || profile.release_tag.as_deref()!=Some(TAG_038) || names!=vec!["frontend","worker","desktop"]) {
+                return Err("Runtime v0.1.38 requires exact Studio source, tag and component order".into())
+            }
+        }
+        let modular=names==vec!["frontend","runtime","shader","desktop"];
+        if modular && profile.source_sha.as_deref()!=Some("ebb1389c9bae9424e8907a6a2926a53ac4cc0766"){return Err("Frozen modular runtime requires exact Studio source 745".into());}
+        if !stable && !stable_038 && !modular && names!=vec!["frontend","worker","desktop"] { return Err("Invalid component dependency order".into()); }
+        Ok(Self{stable,stable_038,modular})
+    }
+    pub(crate) fn receipt(&self)->&'static str {
+        if self.stable {"apps/desktop/src-tauri/target/dbm-graph-stable-037.json"}else if self.stable_038 {"apps/desktop/src-tauri/target/dbm-graph-stable-038-v1.json"}else if self.modular {"apps/desktop/src-tauri/target/dbm-graph-modular-local-v1.json"} else {"apps/desktop/src-tauri/target/dbm-graph-v1.json"}
+    }
+    pub(crate) fn dependencies(&self,component:&str)->&'static [&'static str]{
+        match component {
+            "desktop" if self.stable=>&["frontend","stable-runtime"],
+            "desktop" if self.modular=>&["frontend","runtime","shader"],
+            "desktop"=>&["frontend","worker"],
+            "shader" if self.modular=>&["runtime"],
+            _=>&[]
+        }
+    }
+    pub(crate) fn inputs(&self,name:&str,tree:&str,steps:&[BuildStep],env:&str,deps:&[String])->Result<BTreeMap<String,String>,String>{
+        let env=if self.stable_038 {format!("{env}:{}:{}",digest(SCRIPT_038),digest(PIN_038))} else {env.to_owned()};
+        factors(name,tree,steps,&env,deps,self.modular)
+    }
+    pub(crate) fn component_paths(&self,name:&str)->&'static [&'static str]{
+        if self.stable_038 {
+            match name {
+                "worker"=>STABLE_FILES_038,
+                "desktop"=>&[DESKTOP_038,"apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe","apps/desktop/src-tauri/binaries/ggml-base.dll","apps/desktop/src-tauri/binaries/ggml-cpu.dll","apps/desktop/src-tauri/binaries/ggml-vulkan.dll","apps/desktop/src-tauri/binaries/ggml.dll","apps/desktop/src-tauri/binaries/llama-common.dll","apps/desktop/src-tauri/binaries/llama.dll"],
+                _=>paths(name)
+            }
+        } else if self.stable && name=="desktop" { &[DESKTOP] }else if self.modular && name=="desktop" { &["target/dbm-modular-local/candidate/drmLLMstudio.exe"] } else { paths(name) }
+    }
+    fn modular_budget(&self,root:&Path) -> Result<(),String> {
+        let mut bytes=0u64;
+        for p in paths("runtime").iter().chain(paths("shader")) {
+            let path=safe_relative(root,p)?;
+            let m=std::fs::symlink_metadata(&path).map_err(|e|e.to_string())?;
+            if !m.is_file() || m.file_type().is_symlink() || m.len()==0 ||
+                !path.canonicalize().map_err(|e|e.to_string())?.starts_with(root) {
+                return Err(format!("Invalid modular artifact: {p}"));
+            }
+            bytes=bytes.checked_add(m.len()).ok_or("Runtime size overflow")?;
+        }
+        if bytes>49_901_568 { return Err("Runtime exceeds legacy size budget".into()); }
+        Ok(())
+    }
+    pub(crate) fn outputs(&self,root:&Path,name:&str) -> Result<BTreeMap<String,String>,String> {
+        if self.modular && matches!(name,"shader"|"desktop") { self.modular_budget(root)?; }
+        let mut result=BTreeMap::new();
+        let mut pending = self.component_paths(name);
+        if !self.stable && !self.stable_038 && !self.modular && matches!(name, "worker" | "desktop") {
+            if let [first, second] = pending {
+                result = hash_exe_pair(root, first, second)?;
+                pending = &[];
+            }
+        }
+        for p in pending {
+            let path=safe_relative(root,p)?;
+            if matches!(name,"runtime"|"shader") && !std::fs::metadata(&path).is_ok_and(|m|m.is_file() && m.len()>0) { return Err(format!("Missing or empty modular artifact: {p}")); }
+            hash_path(root,&path,&mut result)?;
+            if name=="stable-runtime" {verify_asset(&path,result.get(*p))?;}
+            if self.stable_038 && name=="worker" {verify_asset_038(&path,result.get(*p))?;}
+            if self.modular && matches!(name,"runtime"|"shader") {
+                let pin:serde_json::Value=serde_json::from_slice(include_bytes!("../../tools/modular/studio-preview-745.json")).map_err(|e|e.to_string())?;
+                let asset=path.file_name().and_then(|n|n.to_str()).ok_or("Invalid frozen asset name")?;
+                if pin["assets"][asset]["sha256"].as_str()!=result.get(*p).map(String::as_str) || pin["assets"][asset]["size"].as_u64()!=Some(std::fs::metadata(&path).map_err(|e|e.to_string())?.len()) {
+                    return Err(format!("Frozen asset differs from 745: {asset}"));
+                }
+            }
+        }
+        // A directory containing only empty subdirs is not a frontend hit.
+        if name=="frontend" && !result.contains_key("apps/desktop/dist/index.html") { return Err("Frontend index missing".into()); }
+        if name=="desktop" {
+            let permissions=safe_relative(root,"apps/desktop/src-tauri/permissions")?;
+            if permissions.exists(){hash_path(root,&permissions,&mut result)?;}
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stable_identity_and_dependency_order_are_mandatory(){
+        let mut profile:BuildProfile=serde_json::from_slice(PROFILE).unwrap();
+        let plan=Plan::parse(&profile).unwrap();
+        assert_eq!(plan.dependencies("desktop"), &["frontend","stable-runtime"]);
+        profile.release_tag=Some("v0.1.18".into());
+        assert!(Plan::parse(&profile).is_err());
+        profile.release_tag=Some(TAG.into());
+        profile.steps.swap(0,3);
+        assert!(Plan::parse(&profile).is_err());
+    }
+    #[test]
+    fn third_project_uses_linear_engine_only(){
+        let mut profile:BuildProfile=serde_json::from_slice(&std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/packaging/fixtures/third-project.json")).unwrap()).unwrap();
+        assert!(profile.matches_repository("https://github.com/example/third-project.git"));
+        assert!(!profile.matches_repository("https://github.com/dreamkinRU/drmLLMstudio"));
+        assert!(crate::build_graph::Graph::new(Path::new("."),&profile,String::new(),false).unwrap().is_none());
+        profile.steps[0].component="desktop".into();
+        assert!(Plan::parse(&profile).is_err());
+    }
+}

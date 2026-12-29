@@ -7,10 +7,11 @@ const vm = require('node:vm');
 // Git for Windows can check out app.js with CRLF. Normalize only the VM fixture.
 const source = fs.readFileSync(path.join(__dirname, '../../portable-next/ui/app.js'), 'utf8').replace(/\r\n/g, '\n');
 const sha = 'a'.repeat(40);
-const project = {workspace:'G:\\Mega\\git\\drmLLMstudio', origin:'https://github.com/dreamkinRU/drmLLMstudio.git', sha, branch:'HEAD', dirty:false};
+const latestSha = 'b'.repeat(40);
+const project = {workspace:'G:\\Mega\\git\\drmLLMstudio', origin:'https://github.com/dreamkinRU/drmLLMstudio.git', sha, branch:'main', dirty:false, commitDate:'2026-12-24T18:40:00Z', version:'0.1.18'};
 const profile = {id:'drmllmstudio', name:'drmllmstudio', sourceSha:sha, compatible:true, steps:12};
 
-function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait}={}) {
+function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait, available=[profile]}={}) {
   const calls = [], confirmations = [], nodes = new Map(), events = new Map();
   class Element {
     constructor(){this.textContent='';this.value='';this.dataset={};this.style={};this.options=[];this.children=[];this.classList={toggle(){}};}
@@ -27,13 +28,13 @@ function harness({current=project, confirm=false, startError, inspectError, upda
       core:{async invoke(name,args){calls.push({name,args});
         switch(name){
           case 'inspect_project': if(inspectError)throw Error(inspectError);return {...current};
-          case 'resolve_project_revision': if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return sha;
+          case 'resolve_project_revision': if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return args.target;
           case 'check_build_remote_main': throw Error('Network calls forbidden in local build');
           case 'start_build': if(startError)throw Error(startError);return;
-          case 'update_project': if(updateError)throw Error(updateError);return {...current,workspace:'G:\\worktrees\\studio',dirty:false};
+          case 'update_project': if(updateError)throw Error(updateError);current={...current,sha:args.target,workspace:args.expectedDirty?'G:\\worktrees\\studio':current.workspace,branch:args.expectedDirty?'HEAD':current.branch,version:args.target===latestSha?'0.1.38':current.version,dirty:false};return {...current};
           case 'git_revisions': return ['refs/remotes/origin/main'];
           case 'sync_release_profile': return 'fixture';
-          case 'latest_remote_revision': return {ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z'};
+          case 'latest_remote_revision': return {ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z',version:'0.1.38'};
           case 'list_projects': return [];
           case 'remove_project': return [project];
           case 'save_settings': return args.settings;
@@ -42,7 +43,7 @@ function harness({current=project, confirm=false, startError, inspectError, upda
           case 'build_state': return false;
           case 'app_version': return 'test';
           case 'update_boot_ready': return;
-          case 'list_build_profiles': return [{...profile,compatible:current.sha===sha}];
+          case 'list_build_profiles': return available.map(p=>({...p,compatible:current.sha===p.sourceSha}));
           case 'output_info': return {bytes:10,mode:'Fast'};
           default: throw Error('Unexpected invoke: '+name);
         }
@@ -146,13 +147,14 @@ test('Compatible pinned Studio builds offline, with a bound SHA and no network c
   assert.equal(h.confirmations.length,0);
   assert.match(h.get('details').textContent,/Local First/);
 });
-test('Explicit update route still resolves the remote target and shows failures',async()=>{
+test('Explicit source update resolves the CHECKED target and shows failures',async()=>{
   let finish;
   const resolveWait=new Promise(resolve=>{finish=resolve;});
-  const h=harness({current:{...project,dirty:true},resolveWait,resolveError:'Git fetch: превышено 90 с'});h.seed();
-  const task=h.run('buildWithUpdate(false)');
+  const h=harness({resolveWait,resolveError:'Git fetch: превышено 90 с'});h.seed();
+  await h.run('syncSources()');
+  const task=h.run('updateVersion()');
   for(let i=0;i<20&&!h.calls.some(c=>c.name==='resolve_project_revision');i++)await new Promise(resolve=>setImmediate(resolve));
-  assert.match(h.get('buildCurrentOperation').textContent,/Разрешение ревизии профиля/);
+  assert.equal(h.calls.find(c=>c.name==='resolve_project_revision').args.target,latestSha);
   assert.equal(h.run('busy'),true);
   assert.equal(h.calls.some(c=>c.name==='start_build'),false);
   finish();await task;
@@ -160,7 +162,59 @@ test('Explicit update route still resolves the remote target and shows failures'
   assert.equal(h.run('busy'),false);
   assert.equal(h.calls.some(c=>c.name==='start_build'||c.name==='update_project'),false);
 });
-
+test('Updated latest SHA without matching profile never rolls back to the old profile',async()=>{
+ const h=harness({current:{...project,dirty:true},confirm:true});h.seed();
+ await h.run('syncSources()');await h.run('updateVersion()');
+ assert.equal(h.run('active.sha'),latestSha);
+ assert.equal(h.run('remoteTarget.sha'),latestSha);
+ assert.equal(h.run('selectedProfile'),'');
+ assert.equal(h.get('topBuild').disabled,true);
+ assert.match(h.confirmations[0],/нет профиля сборки/);
+ assert.equal(h.get('updateProject').disabled,true);
+ const count=h.calls.length;
+ await h.run('buildWithUpdate(false)');
+ assert.equal(h.calls.slice(count).some(c=>['update_project','resolve_project_revision','start_build'].includes(c.name)),false);
+ assert.equal(h.run('active.sha'),latestSha);
+ assert.equal(h.run('active.workspace'),'G:\\worktrees\\studio');
+});
+test('Latest compatible profile is selected and builds the exact updated copy, never old SHA',async()=>{
+ const fresh={...profile,id:'drmllmstudio-stable-038',name:'drmllmstudio-stable-038',sourceSha:latestSha};
+ const h=harness({current:{...project,dirty:true},confirm:true,available:[profile,fresh]});h.seed();
+ await h.run('syncSources()');await h.run('updateVersion()');
+ assert.equal(h.run('selectedProfile'),fresh.id);
+ assert.equal(h.run('active.sha'),latestSha);
+ assert.equal(h.run('remoteWorkspace'),h.run('active.workspace'));
+ assert.equal(h.get('topBuild').disabled,false);
+ assert.equal(h.get('currentName').textContent,'drmLLMstudio');
+ h.run('profiles=[active,seed.project];render()');
+ assert.match(h.run('pickerName(seed.project)'),/исходная папка/);
+ assert.match(h.run('pickerName(active)'),/bbbbbbbbbbbb/);
+ const count=h.calls.length;
+ await h.run('buildWithUpdate(false)');
+ const build=h.calls.find(c=>c.name==='start_build');
+ assert.equal(build.args.expectedSha,latestSha);
+ assert.equal(build.args.profileId,fresh.id);
+ assert.equal(build.args.workspace,h.run('active.workspace'));
+ assert.equal(h.calls.slice(count).some(c=>['update_project','resolve_project_revision'].includes(c.name)),false);
+});
+test('Clean main updates in the same folder and sends the checked upstream reference',async()=>{
+ const h=harness({confirm:true});h.seed();
+ await h.run('syncSources()');await h.run('updateVersion()');
+ assert.equal(h.calls.find(c=>c.name==='update_project').args.targetRef,'refs/remotes/origin/main');
+ assert.equal(h.run('active.workspace'),project.workspace);
+ assert.equal(h.run('active.branch'),'main');
+ assert.match(h.confirmations[0],/fast-forward/);
+ const cards=h.get('versionCards').children;
+ assert.match(cards[0].children[3].textContent,/v0\.1\.38/);
+ assert.match(cards[1].children[3].textContent,/v0\.1\.38/);
+});
+test('Incompatible historical profile cannot trigger any checkout or build, even if selected',async()=>{
+ const h=harness({current:{...project,sha:latestSha}});h.seed();
+ h.run("active.sha='"+latestSha+"';availableProfiles=[{...seed.profile,compatible:false}];selectedProfile=seed.profile.id;profileError='';render();");
+ await h.run('buildWithUpdate(false)');
+ assert.equal(h.calls.some(c=>['update_project','resolve_project_revision','start_build'].includes(c.name)),false);
+ assert.equal(h.get('topBuild').disabled,true);
+});
 test('Remove another project only after explicit dialog confirmation; active project survives',async()=>{
  const h=harness();h.seed();
  let resolveDialog;
@@ -181,7 +235,7 @@ test('Visible working-copy update requires a fetched target and uses its exact S
  const h=harness();h.seed();
  await h.run('updateVersion(true)');
  assert.equal(h.calls.some(c=>c.name==='resolve_project_revision'),false);
- h.run("remoteWorkspace=active.workspace;remoteTarget={ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z'};");
+ h.run("remoteWorkspace=active.workspace;remoteTarget={ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z',version:'0.1.38'};");
  await h.run('updateVersion(true)');
  assert.equal(h.calls.find(c=>c.name==='resolve_project_revision').args.target,'b'.repeat(40));
 });
@@ -216,4 +270,14 @@ test('Compiler display drops Cargo bookkeeping and keeps C++ diagnostics and pro
  assert.equal(clean(prefix+'granite-swa.cpp(37): note: �. ��뫪� "Model"'),'granite-swa.cpp(37): note: текст повреждён до получения Builder · "Model"');
  assert.equal(clean('file.cpp(42): note: см. ссылку'),'file.cpp(42): note: см. ссылку');
  assert.equal(clean('file.cpp(42): error C1234: �'),'file.cpp(42): error C1234: �');
+});
+
+test('Build candidate stays bound to the displayed local SHA; mismatched Stable profile blocks build',()=>{
+ const h=harness();h.seed();
+ h.run("availableProfiles.push({id:'drmllmstudio-stable-037',sourceSha:'c'.repeat(40),compatible:false});selectedProfile='drmllmstudio-stable-037'");
+ assert.equal(h.run('compatibleProfile()'),undefined);
+ assert.equal(h.run('updateCandidate()'),null);
+ assert.equal(h.run("profileTarget(availableProfiles.find(p=>p.id==='drmllmstudio-stable-037'))"),'c'.repeat(40));
+ h.run("selectedProfile='drmllmstudio'");
+ assert.equal(h.run('compatibleProfile().id'),'drmllmstudio');
 });

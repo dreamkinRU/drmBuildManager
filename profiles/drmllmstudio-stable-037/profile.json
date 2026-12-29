@@ -1,0 +1,153 @@
+{
+  "repository": "dreamkinRU/drmLLMstudio",
+  "sourceSha": "270aa252c51de0e52eddd7946573d5f5ef02513a",
+  "target": "x86_64-pc-windows-msvc",
+  "steps": [
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "npm",
+      "args": [
+        "ci",
+        "--prefer-offline"
+      ],
+      "component": "frontend",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.37 / Desktop Candidate"
+    },
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "npm",
+      "args": [
+        "run",
+        "build"
+      ],
+      "component": "frontend",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.37 / Desktop Candidate"
+    },
+    {
+      "cwd": "apps/desktop",
+      "operation": "process",
+      "executable": "python",
+      "args": [
+        "scripts/make_icon.py"
+      ],
+      "component": "frontend",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.37 / Desktop Candidate"
+    },
+    {
+      "cwd": ".",
+      "operation": "process",
+      "executable": "python",
+      "args": [
+        "-I",
+        "__DBM_STABLE_RUNTIME__"
+      ],
+      "component": "stable-runtime",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.37 / Desktop Candidate"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "target/dbm-stable-037/candidate/drm-stdio-local-worker.exe",
+      "to": "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.37 / Desktop Candidate"
+    },
+    {
+      "cwd": "apps/desktop/src-tauri",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "build",
+        "--release",
+        "--locked",
+        "--target-dir",
+        "target/dbm-stable-037-cargo"
+      ],
+      "env": {
+        "DRM_BUILD_RELEASE_TAG": "v0.1.37"
+      },
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.37 / Desktop Candidate"
+    },
+    {
+      "cwd": ".",
+      "operation": "copy",
+      "from": "apps/desktop/src-tauri/target/dbm-stable-037-cargo/release/drmLLMstudio.exe",
+      "to": "target/dbm-stable-037/candidate/drmLLMstudio.exe",
+      "component": "desktop",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN",
+      "source": "drmLLMstudio v0.1.37 / Desktop Candidate"
+    }
+  ],
+  "outputs": [
+    {
+      "kind": "desktop",
+      "path": "target/dbm-stable-037/candidate/drmLLMstudio.exe",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-037/candidate/drm-stdio-local-worker.exe",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-037/candidate/ggml-base.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-037/candidate/ggml-cpu.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-037/candidate/ggml-vulkan.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-037/candidate/ggml.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-037/candidate/llama-common.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    },
+    {
+      "kind": "asset",
+      "path": "target/dbm-stable-037/candidate/llama.dll",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    }
+  ],
+  "prerequisites": {
+    "rust": "1.100.1",
+    "nodeVersionFile": ".github/ci/node-version"
+  },
+  "releaseTag": "v0.1.37"
+}

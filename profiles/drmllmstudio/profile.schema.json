@@ -24,10 +24,7 @@
         "additionalProperties": false,
         "required": [
           "cwd",
-          "operation",
-          "verification",
-          "source",
-          "execution"
+          "operation"
         ],
         "properties": {
           "cwd": {
@@ -81,7 +78,10 @@
             "enum": [
               "frontend",
               "worker",
-              "desktop"
+              "desktop",
+              "runtime",
+              "shader",
+              "stable-runtime"
             ]
           },
           "productionOnly": {
@@ -144,9 +144,7 @@
         "additionalProperties": false,
         "required": [
           "kind",
-          "path",
-          "verification",
-          "execution"
+          "path"
         ],
         "properties": {
           "kind": {
@@ -225,5 +223,67 @@
         "sourceRef"
       ]
     }
-  ]
+  ],
+  "if": {
+    "required": [
+      "sourceSha",
+      "steps"
+    ],
+    "properties": {
+      "repository": {
+        "const": "dreamkinRU/drmLLMstudio"
+      },
+      "sourceSha": {
+        "const": "ebb1389c9bae9424e8907a6a2926a53ac4cc0766"
+      },
+      "steps": {
+        "contains": {
+          "required": [
+            "component"
+          ],
+          "properties": {
+            "component": {
+              "const": "shader"
+            }
+          }
+        }
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "steps": {
+        "items": {
+          "required": [
+            "component"
+          ]
+        }
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "steps": {
+        "items": {
+          "required": [
+            "cwd",
+            "operation",
+            "verification",
+            "source",
+            "execution"
+          ]
+        }
+      },
+      "outputs": {
+        "items": {
+          "required": [
+            "kind",
+            "path",
+            "verification",
+            "execution"
+          ]
+        }
+      }
+    }
+  }
 }

@@ -299,6 +299,7 @@ jobs:
         shell: pwsh
         env:
           DBM_CI_SMART_SKIP: 'true'
+          DBM_CI_WARM_PAIR: '1'
         run: |
           $previous=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
           Copy-Item $env:DBM_CI_GUI_EVIDENCE portable-dist/production-gui.json
@@ -306,6 +307,7 @@ jobs:
           Remove-Item $env:DBM_CI_GUI_EVIDENCE,portable-dist/native-window.png,portable-dist/native-window-evidence.json -Force
           ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
           $log=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          ./tests/native/check-warm-pair.ps1 -Root portable-dist -Gui $env:DBM_CI_GUI_EVIDENCE
           if (!$log -or $log.FullName -eq $previous.FullName) { throw 'Smart Skip log missing' }
           $lines=Get-Content $log.FullName
           foreach ($component in @('frontend','worker','desktop')) {

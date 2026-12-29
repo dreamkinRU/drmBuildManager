@@ -102,6 +102,17 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             analyze(self.first, self.second)
 
+    def test_explicit_production_only_skip(self):
+        for log in (self.first,self.second):
+            path = log.with_suffix(".manifest.json")
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            data["steps"][9].update(status="SKIPPED",productionOnly=True,executable="cargo",args=["test"])
+            path.write_text(json.dumps(data),encoding="utf-8")
+            text = log.read_text(encoding="utf-8-sig")
+            log.write_text(text.replace("[cached] [step 10] desktop: SHA входов и результатов совпали",
+                                        "[skipped] [step 10] Fast: тестовый шаг не выполнялся"),encoding="utf-8")
+        analyze(self.first, self.second)
+
     def test_skipped_step_rejected(self):
         self.change_manifest(lambda data: data["steps"][9].update(status="SKIPPED"))
         with self.assertRaisesRegex(ValueError, "12 CACHED"):

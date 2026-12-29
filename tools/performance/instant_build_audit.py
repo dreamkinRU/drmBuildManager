@@ -70,9 +70,15 @@ def read_run(log_path, expected_version, expected_sha):
     require(isinstance(source.get("workspace"), str) and source["workspace"], "No source workspace")
     require(profile.get("id") == "drmllmstudio" and SHA256.fullmatch(profile.get("sha256", "")), "Not the 12-step Studio profile")
     steps = manifest["steps"]
-    require(len(steps) == 12 and all(step.get("status") == "CACHED" and step.get("durationMs") == 0 for step in steps),
-            "Manifest must contain all 12 CACHED steps, not skipped or rebuilt steps")
-    expected_cached = [(n, comp) for comp, numbers in GROUP_STEPS.items() for n in numbers]
+    # Старые журналы содержат 12 CACHED. В новой схеме только cargo test (#10) пропущен.
+    explicit = len(steps) == 12 and steps[9].get("productionOnly") is True
+    if explicit:
+        require(steps[9].get("executable") == "cargo" and "test" in steps[9].get("args", [])
+                and "[skipped] [step 10] Fast: тестовый шаг не выполнялся" in log, "Missing Production-only proof")
+    require(len(steps) == 12 and all(step.get("status") == ("SKIPPED" if explicit and n == 10 else "CACHED")
+            and step.get("durationMs") == 0 for n, step in enumerate(steps, 1)),
+            "Expected 12 CACHED steps or 11 CACHED and a verified Production-only skip")
+    expected_cached = [(n, comp) for comp, numbers in GROUP_STEPS.items() for n in numbers if not explicit or n != 10]
     actual_cached = [(int(n), c) for n, c in CACHED.findall(log)]
     require(actual_cached == expected_cached, "Log does not confirm the same 12 SHA-verified cache decisions")
     hits = HIT.findall(log)
@@ -127,7 +133,7 @@ def read_run(log_path, expected_version, expected_sha):
     report = {
         "log": log_path.name, "logSha256": sha256(log_bytes), "manifestSha256": sha256(manifest_bytes),
         "version": version, "pid": pid, "exeSha256": exe_sha, "sourceSha": source["sha"],
-        "profileId": profile["id"], "profileSha256": profile["sha256"], "verifiedCacheSteps": len(steps),
+        "profileId": profile["id"], "profileSha256": profile["sha256"], "verifiedCacheSteps": len(actual_cached),
         "outputReceipts": len(artifact_map), "launchCommandRecorded": True,
         "msvcWarmActivationCacheHit": "MSVC: in-process activation cache hit; compiler and SDK validation follows" in log,
         "durationsMs": durations, "probeMs": probes, "hashMs": {k: v[0] for k, v in hashes.items()},

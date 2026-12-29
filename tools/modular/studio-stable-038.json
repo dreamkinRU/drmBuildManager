@@ -1,0 +1,35 @@
+{
+  "repository": "dreamkinRU/drmLLMstudio",
+  "tag": "v0.1.38",
+  "sourceSha": "e87b15867672b87f578d87f13bb13114972c3edb",
+  "assets": {
+    "drm-stdio-local-worker.exe": {
+      "size": 880128,
+      "sha256": "f5392a3cf4be6ac77ae35afd5f819015fe1cb73b10535727bb8ba9737dc3ca47"
+    },
+    "ggml-base.dll": {
+      "size": 701952,
+      "sha256": "1e2ac0a5c27d74df7d51433b33b629c36f0696bf0c199b5dbdbfe0487d04a46e"
+    },
+    "ggml-cpu.dll": {
+      "size": 1153024,
+      "sha256": "a6afdfb21199290c04acbc47fb96e43981f2ba8baa94c9a877f15d4303c21ad8"
+    },
+    "ggml-vulkan.dll": {
+      "size": 45196288,
+      "sha256": "3f65d80a74a9afcb55b66c7fd36d049b66a04668868e3ac36ba816d151a23c3a"
+    },
+    "ggml.dll": {
+      "size": 61440,
+      "sha256": "53420aa22d1fab68a0e036329c89a50cfbaa133e07d082d964dae38ba1cdf886"
+    },
+    "llama-common.dll": {
+      "size": 8182272,
+      "sha256": "40a0dcb13ba7010781b6e28d1d8b2e00e310afaf1f58732b09dc046243f7c3de"
+    },
+    "llama.dll": {
+      "size": 2693120,
+      "sha256": "8a26000d05efc7e20d35dc8d9bde4214f1545fa5b9ce191cdb5d1b71db66cf59"
+    }
+  }
+}
