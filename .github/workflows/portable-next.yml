@@ -50,6 +50,8 @@ jobs:
           python tests/packaging/test_candidate.py
           if ($LASTEXITCODE) { throw 'Candidate input tests failed' }
           python tests/packaging/test_stable_runtime.py
+          if ($LASTEXITCODE) { throw 'Stable runtime tests failed' }
+          python tools/performance/test_instant_build_audit.py
       - name: Validate impact classification and evidence reuse guards
         shell: pwsh
         run: |

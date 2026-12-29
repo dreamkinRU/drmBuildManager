@@ -592,6 +592,7 @@ pub(crate) fn boot_guard()->BootGuard{
 
 #[tauri::command]
 pub(crate) async fn check_app_update(preview:bool)->Result<AppUpdateCheck,String>{
+    if std::env::var("DBM_OFFLINE").as_deref()==Ok("1"){return Err("Проверка каналов отключена в автономном режиме".into())}
     tauri::async_runtime::spawn_blocking(move||{
         let current=env!("CARGO_PKG_VERSION");
         let selection=resolve_check_manifest(preview,current,fetch_manifest)?;

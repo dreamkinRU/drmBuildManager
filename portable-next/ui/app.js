@@ -1,6 +1,7 @@
 const $=id=>document.getElementById(id);
 const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
 let remoteTarget=null,remoteWorkspace='',appRunning=false,releaseAvailable=false,settingsWrite=Promise.resolve();
+let clickStarted=0,measurement=null;
 let buildCacheEvidence={cached:0,skipped:0};const recentBuildOutcomes=[];
 const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0,productionBuild:false,previewUpdates:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false,gitStatusError='';
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
@@ -80,7 +81,7 @@ function renderBuildIntelligence(){
  if(!summary||!list)return;
  if(!recentBuildOutcomes.length){summary.textContent='Фактические данные появятся после завершённой операции. Прогноз без измерений не строится.';return;}
  const last=recentBuildOutcomes[0];
- summary.textContent=last.result+' · '+last.elapsedMs+' мс от запроса до события завершения · SHA cache hits: '+last.cached+' · пропущено: '+last.skipped+'. Время готовности окна Studio отдельно не измерено.';
+ summary.textContent=last.result+' · '+last.elapsedMs+' мс от запроса до события завершения · SHA cache hits: '+last.cached+' · пропущено: '+last.skipped+'. Подготовка до команды '+(last.measure?.preparationMs??'—')+' мс · профиль '+(last.measure?.profileMs??'—')+' мс · от клика до окна '+(last.measure?.windowMs??'нет замера')+(last.measure?.windowMs!=null?' мс':'')+(last.measure?.ninja.length?' · '+last.measure.ninja.join(' · '):'');
  list.replaceChildren();
  for(const outcome of recentBuildOutcomes){
   const item=document.createElement('p');
@@ -89,11 +90,27 @@ function renderBuildIntelligence(){
  }
 }
 function recordBuildOutcome(result){
- recentBuildOutcomes.unshift({result,elapsedMs:Math.max(0,buildFinishedAt-buildStartedAt),cached:buildCacheEvidence.cached,skipped:buildCacheEvidence.skipped});
+ recentBuildOutcomes.unshift({result,measure:measurement,elapsedMs:Math.max(0,buildFinishedAt-buildStartedAt),cached:buildCacheEvidence.cached,skipped:buildCacheEvidence.skipped});
  if(recentBuildOutcomes.length>5)recentBuildOutcomes.length=5;
  renderBuildIntelligence();
 }
 
+
+async function observeWindow(sample){
+ const limit=Date.now()+30000;
+ while(measurement===sample&&Date.now()<limit){
+  let visible;
+  try{visible=await invoke('launched_window_visible');}catch{return;}
+  if(visible==null||measurement!==sample)return;
+  if(visible){
+   sample.windowMs=Math.max(0,Date.now()-sample.click);
+   log('Первое видимое окно Studio через '+sample.windowMs+' мс от клика');
+   renderBuildIntelligence();
+   return;
+  }
+  await new Promise(resolve=>setTimeout(resolve,80));
+ }
+}
 
 async function refreshReleaseChannels(){
  const button=$('releaseChannelRefresh'),status=$('releaseChannelStatus');
@@ -236,7 +253,7 @@ async function buildPreparation(label,operation){
  finally{clearInterval(timer);render();}
 }
 function cancelPreparation(message){lastResult='Подготовка отменена';$('buildCurrentOperation').textContent=message;log(message);render();}
-async function buildWithUpdate(launch=true,verifiedCopy=false){if(busy||building||updating||appUpdating||appRunning||!active)return;if(!verifiedCopy){$('buildLiveLog').textContent='';lock(true);try{if(!await buildPreparation('Проверка локального Git',refreshGitSnapshot)){lastResult='Ошибка подготовки';$('buildCurrentOperation').textContent='Проверка Git не пройдена. См. журнал.';return;}}catch(e){hint(String(e));return;}finally{lock(false);}}if(selectedProfile&&!profileError&&!active.dirty){const profile=availableProfiles.find(p=>p.id===selectedProfile);if(profile?.compatible&&profile.sourceSha?.toLowerCase()===active.sha.toLowerCase()){log('Local First: сборка SHA '+active.sha.slice(0,12)+' по выбранному профилю; сеть для проверки актуальности не используется.');return runBuild(launch);}}const candidate=updateCandidate();if(!candidate){cancelPreparation('Нет совместимого профиля или ревизии для сборки.');return;}const workspace=active.workspace,expectedSha=active.sha,expectedDirty=active.dirty,requestedTarget=profileTarget(candidate);if(!requestedTarget){hint('В профиле нет sourceSha или sourceRef.');return;}lock(true);let target;try{target=await buildPreparation('Разрешение ревизии профиля',()=>invoke('resolve_project_revision',{workspace,target:requestedTarget}));}catch(e){hint('Не удалось разрешить ревизию: '+String(e));log(String(e));lock(false);return;}lock(false);if(!window.confirm(expectedDirty?'Создать отдельную чистую копию ревизии '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Все локальные файлы и текущая ветка останутся на месте.':'Переключить чистую рабочую копию с '+expectedSha+' на '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Текущая ветка сохранится.')){cancelPreparation('Обновление рабочей копии не подтверждено.');return;}let ready=false;lock(true);try{const updated=await invoke('update_project',{workspace,expectedSha,expectedDirty,target,confirmed:true});profiles=await invoke('list_projects');await show(updated);ready=active?.sha===updated.sha&&availableProfiles.some(p=>p.id===candidate.id&&p.compatible);if(!ready)throw Error('После обновления профиль не совместим');selectedProfile=candidate.id;profileError='';log('Git update: '+updated.sha);hint(updated.workspace!==workspace?'Создана отдельная рабочая копия. Исходная папка сохранена.':'Ревизия обновлена, профиль совместим.');}catch(e){await refreshGitSnapshot();hint('Обновление не выполнено: '+String(e));log(String(e));}finally{lock(false);}if(ready)await buildWithUpdate(launch,true);}
+async function buildWithUpdate(launch=true,verifiedCopy=false,clicked=Date.now()){if(busy||building||updating||appUpdating||appRunning||!active)return;if(!verifiedCopy){clickStarted=clicked;$('buildLiveLog').textContent='';lock(true);try{if(!await buildPreparation('Проверка локального Git',refreshGitSnapshot)){lastResult='Ошибка подготовки';$('buildCurrentOperation').textContent='Проверка Git не пройдена. См. журнал.';return;}}catch(e){hint(String(e));return;}finally{lock(false);}}if(selectedProfile&&!profileError&&!active.dirty){const profile=availableProfiles.find(p=>p.id===selectedProfile);if(profile?.compatible&&profile.sourceSha?.toLowerCase()===active.sha.toLowerCase()){log('Local First: сборка SHA '+active.sha.slice(0,12)+' по выбранному профилю; сеть для проверки актуальности не используется.');return runBuild(launch);}}const candidate=updateCandidate();if(!candidate){cancelPreparation('Нет совместимого профиля или ревизии для сборки.');return;}const workspace=active.workspace,expectedSha=active.sha,expectedDirty=active.dirty,requestedTarget=profileTarget(candidate);if(!requestedTarget){hint('В профиле нет sourceSha или sourceRef.');return;}lock(true);let target;try{target=await buildPreparation('Разрешение ревизии профиля',()=>invoke('resolve_project_revision',{workspace,target:requestedTarget}));}catch(e){hint('Не удалось разрешить ревизию: '+String(e));log(String(e));lock(false);return;}lock(false);if(!window.confirm(expectedDirty?'Создать отдельную чистую копию ревизии '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Все локальные файлы и текущая ветка останутся на месте.':'Переключить чистую рабочую копию с '+expectedSha+' на '+target+' и '+(launch?'собрать и запустить':'собрать')+'? Текущая ветка сохранится.')){cancelPreparation('Обновление рабочей копии не подтверждено.');return;}let ready=false;lock(true);try{const updated=await invoke('update_project',{workspace,expectedSha,expectedDirty,target,confirmed:true});profiles=await invoke('list_projects');await show(updated);ready=active?.sha===updated.sha&&availableProfiles.some(p=>p.id===candidate.id&&p.compatible);if(!ready)throw Error('После обновления профиль не совместим');selectedProfile=candidate.id;profileError='';log('Git update: '+updated.sha);hint(updated.workspace!==workspace?'Создана отдельная рабочая копия. Исходная папка сохранена.':'Ревизия обновлена, профиль совместим.');}catch(e){await refreshGitSnapshot();hint('Обновление не выполнено: '+String(e));log(String(e));}finally{lock(false);}if(ready)await buildWithUpdate(launch,true);}
 function render(){renderVersions();
  $('projectCount').textContent=String(profiles.length);
  $('currentName').textContent=active?name(active.workspace):'Не выбран';
@@ -315,7 +332,7 @@ async function inspect(save=false){const workspace=$('workspace').value.trim();i
 async function loadProject(workspace){if(busy||building)return;$('workspace').value=workspace;await inspect(false);await refreshFolders();navigate('projects');}
 async function browse(){if(busy||building)return;try{const workspace=await invoke('choose_workspace');if(workspace){$('workspace').value=workspace;navigate('projects');await inspect(true);await refreshFolders();}}catch(e){log('Ошибка диалога: '+String(e));}}
 async function chooseOutput(){try{const output=await invoke('choose_output');if(output)$('output').value=output;}catch(e){$('settingsHint').textContent=String(e);}}
-async function runBuild(launch=true){if(!active||!selectedProfile||profileError||building||busy||updating||appUpdating||appRunning)return;building=true;stopRequested=false;buildStartedAt=Date.now();buildFinishedAt=0;stepTimings=[];buildCacheEvidence={cached:0,skipped:0};lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildCurrentOperation').textContent='Подготовка · '+name(active.workspace);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile);$('stepLabel').textContent='Проверка среды';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch,expectedSha:active.sha});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;buildFinishedAt=Date.now();lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));await reconcileBuildError();render();navigate('build');}}
+async function runBuild(launch=true){if(!active||!selectedProfile||profileError||building||busy||updating||appUpdating||appRunning)return;building=true;stopRequested=false;buildStartedAt=Date.now();measurement={click:clickStarted||buildStartedAt,preparationMs:Math.max(0,buildStartedAt-(clickStarted||buildStartedAt)),profileMs:null,windowMs:null,ninja:[],watchWindow:launch&&selectedProfile.startsWith('drmllmstudio')};buildFinishedAt=0;stepTimings=[];buildCacheEvidence={cached:0,skipped:0};lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildCurrentOperation').textContent='Подготовка · '+name(active.workspace);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile);$('stepLabel').textContent='Проверка среды';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch,expectedSha:active.sha});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;buildFinishedAt=Date.now();lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));await reconcileBuildError();render();navigate('build');}}
 async function stopBuild(){if(!building){if(appRunning){try{await invoke('stop_launched_app');appRunning=false;render();log('Запущенное приложение остановлено');}catch(e){log(String(e));}}return;}if(stopRequested)return;stopRequested=true;$('buildCurrentOperation').textContent='Останавливаем текущий процесс и дочерние процессы…';render();try{await invoke('stop_build');log('Запрошена остановка процесса; ожидаем завершения Job Object.');}catch(e){stopRequested=false;log('Ошибка Stop: '+String(e));$('buildCurrentOperation').textContent='Ошибка остановки: '+String(e);render();}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
 async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked,nativeJobs:Number($('nativeJobs').value),productionBuild:$('productionBuild').checked,previewUpdates:$('previewUpdates').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
@@ -395,6 +412,13 @@ async function init(){
   const listen=window.__TAURI__.event?.listen;
   if(listen)await listen('builder-event',async({payload:e})=>{
    log(e.message);
+    if(measurement&&building){
+     const ms=e.message.match(/^Performance: complete profile (\d+) ms$/);
+     if(ms&&e.kind==='timing')measurement.profileMs=Number(ms[1]);
+     if(e.kind==='ninja')measurement.ninja.push(e.message);
+     if(e.kind==='step'&&measurement.firstStepMs==null)measurement.firstStepMs=Date.now()-measurement.click;
+     if(e.kind==='info'&&e.message.startsWith('Запущен ')&&measurement.watchWindow)void observeWindow(measurement);
+    }
     if(e.kind==='cached')buildCacheEvidence.cached++;
     if(e.kind==='skipped')buildCacheEvidence.skipped++;
    if(e.kind==='step'){lastStep=e.step;const count=availableProfiles.find(p=>p.id===selectedProfile)?.steps||1;$('stepLabel').textContent=e.step+' / '+count;$('buildCurrentOperation').textContent=e.message;const percent=Math.min(95,5+Math.floor((e.step-1)*90/count));$('overviewProgress').style.width=percent+'%';}
@@ -430,7 +454,7 @@ $('launchOnly').onclick=async()=>{if(!active||busy||building||updating||appUpdat
 
 async function persistSettings(patch){const next={...settings,...patch};settings=next;applyTheme();syncInlineControls();settingsWrite=settingsWrite.catch(()=>{}).then(async()=>{try{await invoke('save_settings',{settings:next});}catch(e){log('Настройки не сохранены: '+String(e));}});return settingsWrite;}
 function syncInlineControls(){const locked=busy||building||updating||appUpdating;for(const prefix of ['top','local']){const jobs=$(prefix+'Jobs'),production=$(prefix+'Production'),launch=$(prefix+'Launch'),build=$(prefix+'Build');jobs.value=String(settings.nativeJobs||2);production.classList.toggle('selected',!!settings.productionBuild);production.setAttribute?.('aria-pressed',String(!!settings.productionBuild));jobs.disabled=production.disabled=locked;launch.disabled=locked||appRunning||!active||!selectedProfile||!!profileError||outputInfo?.bytes==null;build.disabled=locked||appRunning||!active||(!selectedProfile&&!updateCandidate());}const stop=$('topStop');stop.hidden=!building&&!appRunning;stop.disabled=stopRequested;$('localOnly').disabled=locked||appRunning||!active||(!selectedProfile&&!updateCandidate());$('channelChoice').value=settings.previewUpdates?'preview':'stable';$('channelChoice').disabled=appUpdating;}
-for(const prefix of ['top','local']){$(prefix+'Jobs').onchange=e=>persistSettings({nativeJobs:Number(e.target.value)});$(prefix+'Production').onclick=()=>persistSettings({productionBuild:!settings.productionBuild});$(prefix+'Launch').onclick=()=>$('launchOnly').onclick();$(prefix+'Build').onclick=async()=>{await settingsWrite;buildWithUpdate(true);};}
+for(const prefix of ['top','local']){$(prefix+'Jobs').onchange=e=>persistSettings({nativeJobs:Number(e.target.value)});$(prefix+'Production').onclick=()=>persistSettings({productionBuild:!settings.productionBuild});$(prefix+'Launch').onclick=()=>$('launchOnly').onclick();$(prefix+'Build').onclick=async()=>{const clicked=Date.now();await settingsWrite;buildWithUpdate(true,false,clicked);};}
 $('topStop').onclick=stopBuild;
 $('localOnly').onclick=async()=>{await settingsWrite;buildWithUpdate(false);};
 $('channelChoice').onchange=async e=>{await persistSettings({previewUpdates:e.target.value==='preview'});refreshReleaseChannels();};
@@ -534,9 +558,24 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   try{
    // A selected compatible profile is explicit local build intent. No remote freshness dialog.
    window.confirm=()=>{throw new Error('Unexpected confirmation during compatible local build');};
+   const pair=window.__DBM_CI_WARM_PAIR===true;
+   proof.measurements=[];
+   for(let round=0;round<(pair?2:1);round++){
+   const previous=measurement;
    $('topBuild').click();
+   await until(()=>measurement!==previous||lastResult==='Ошибка запуска','start new measurement');
    await until(()=>building||['Готово','Ошибка','Ошибка запуска'].includes(lastResult),'GUI build start');
    await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
+   if(pair&&lastResult==='Готово'){
+    await until(()=>measurement.windowMs!=null,'visible Studio window',32000);
+    if(measurement.profileMs==null||buildCacheEvidence.cached+buildCacheEvidence.skipped!==choice.steps)throw Error('Missing warm proof');
+    if(round===0){
+     await invoke('stop_launched_app');appRunning=false;render();
+    }
+   }
+   proof.measurements.push({...measurement,...buildCacheEvidence});
+   if(lastResult!=='Готово')break;
+   }
   }finally{window.confirm=previousConfirm;}
   const eventLog=$('details').textContent;
   proof.status=lastResult;proof.progress=$('overviewProgress').style.width;
