@@ -4,6 +4,7 @@ use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{B
 use tauri::{Emitter,Manager};
 mod app_update;
 mod build_graph;
+mod studio;
 mod npm_watchdog;
 
 
@@ -711,6 +712,7 @@ fn profile_folder()->Result<PathBuf,String>{
  if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
  if std::fs::read(&path).map_err(|e|e.to_string())? != bytes {return Err(format!("Локальный модульный профиль повреждён: {name}"))}
  }
+ studio::install(&folder)?;
  Ok(folder)
 }
 fn profile_file(id:&str)->Result<PathBuf,String>{
@@ -749,7 +751,7 @@ async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String
    Err(e)=>(String::new(),Some(format!("Профиль {id}: {e}"))),
   };
   let compatible=!source_sha.is_empty()&&source_sha.eq_ignore_ascii_case(&project.sha);
-  found.push(ProfileChoice{id:id.clone(),name:id,source_sha,source_ref,resolution_error,steps:build.steps.len(),compatible})
+  found.push(ProfileChoice{id:id.clone(),name:studio::profile_name(&id),source_sha,source_ref,resolution_error,steps:build.steps.len(),compatible})
  }
  }
  found.sort_by(|a,b|b.compatible.cmp(&a.compatible).then(a.name.cmp(&b.name)));Ok(found)
@@ -1128,6 +1130,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {notify("info",format!("Параллельность CMake: {value}"),0);}
     }
     let expected_sha=build.resolve_source_sha(&root)?;
+    studio::check_tag(&root,&build)?;
     if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",expected_sha,project.sha))}
     // A compatible local pin is the build target, not a claim that origin/main is current.
     // The profile, source tree, toolchain and output receipts are still checked as before.
@@ -1554,6 +1557,7 @@ fn file_sha256(path:&Path)->Result<String,String>{
 // Select the latest matching run, including failures. A failure invalidates
 // launch eligibility, and every artifact hash is rechecked before a launch.
 fn verified_receipt(project:&Project,profile_id:&str,profile_hash:&str,build:&BuildProfile)->Result<(),String>{
+    studio::check_tag(Path::new(&project.workspace),build)?;
     let logs=config_file("logs")?;
     let mut candidates=std::fs::read_dir(logs).map_err(|_|"Нет подтверждённой сборки; сначала соберите приложение".to_string())?
         .filter_map(Result::ok).map(|e|e.path()).filter(|p|p.file_name().is_some_and(|n|n.to_string_lossy().ends_with(".manifest.json"))).collect::<Vec<_>>();
@@ -2349,7 +2353,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     report("info",format!("Native Doctor: Ninja {} at {}; CMake {}",decode_output(&result.stdout).trim(),ninja.display(),cmake.display()),i+1);
                 }
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
-                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
+                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_STABLE_RUNTIME__" {studio::runtime_script()}else if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
                 let native=step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL");
                 let target=step.env.get("CARGO_TARGET_DIR").filter(|_|native).map(|p|cwd.join(p));
                 let before=target.as_deref().and_then(ninja_objects);

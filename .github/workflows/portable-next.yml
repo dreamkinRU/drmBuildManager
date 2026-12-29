@@ -48,6 +48,8 @@ jobs:
           python tests/packaging/check_candidate.py --output "$env:GITHUB_OUTPUT"
           if ($LASTEXITCODE) { throw 'Candidate version mismatch' }
           python tests/packaging/test_candidate.py
+          if ($LASTEXITCODE) { throw 'Candidate input tests failed' }
+          python tests/packaging/test_stable_runtime.py
       - name: Validate impact classification and evidence reuse guards
         shell: pwsh
         run: |

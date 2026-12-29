@@ -43,12 +43,22 @@ try {
       $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue
       if (!$studio) { throw 'Studio process not running after GUI launch' }
       $studio | Stop-Process -Force
-    } elseif ($gui.profile.id -eq 'drmllmstudio-modular-local') {
-      $pin=Get-Content tools/modular/studio-preview-745.json -Raw | ConvertFrom-Json
+    } elseif ($gui.profile.id -in @('drmllmstudio-modular-local','drmllmstudio-stable-037')) {
+      $stable = $gui.profile.id -eq 'drmllmstudio-stable-037'
+      if ($stable) {
+        $pin=Get-Content tools/modular/studio-stable-037.json -Raw | ConvertFrom-Json
+      } else {
+        $pin=Get-Content tools/modular/studio-preview-745.json -Raw | ConvertFrom-Json
+      }
       $root=$env:DBM_CI_GUI_WORKSPACE
       if ($gui.project.sha -ne $pin.sourceSha -or (& git -C $root rev-parse HEAD).Trim() -ne $pin.sourceSha) { throw 'Local modular source mismatch' }
       $package=Join-Path $root 'target/dbm-modular-local/candidate'
       $frozenNames=@('drm-stdio-local-worker.exe','ggml-base.dll','ggml-cpu.dll','ggml-vulkan.dll','ggml.dll','llama-common.dll','llama.dll','drm-shaders.pack')
+      if ($stable) {
+        $package=Join-Path $root 'target/dbm-stable-037/candidate'
+        $frozenNames=@($frozenNames | Where-Object { $_ -ne 'drm-shaders.pack' })
+        if ($pin.tag -ne 'v0.1.37' -or @($pin.assets.PSObject.Properties).Count -ne 7) { throw 'Invalid Stable inventory' }
+      }
       foreach ($name in $frozenNames) {
         $entry=$pin.assets.$name
         if (!$entry) { throw "Frozen artifact pin absent: $name" }

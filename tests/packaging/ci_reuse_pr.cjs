@@ -1,6 +1,6 @@
 'use strict';
 // A prior PASS is reusable only for the SAME PR, ancestor, workflow and unexpired evidence.
-module.exports = async function findEvidence({github, context, exec, workflow, artifactKind}) {
+module.exports = async function findEvidence({github, context, exec, workflow, artifactKind, nativeArtifact}) {
   const pr = context.payload && context.payload.pull_request;
   if (context.eventName !== 'pull_request' || !pr || !pr.head || !pr.number) {
     return {reuse: false, reason: 'Not a pull request'};
@@ -24,7 +24,7 @@ module.exports = async function findEvidence({github, context, exec, workflow, a
     let verdict;
     try { verdict = JSON.parse(check.stdout); } catch { continue; }
     if (verdict.reuse !== true) continue;
-    let asset = 'local-modular-native-evidence';
+    let asset = nativeArtifact || 'local-modular-native-evidence';
     if (artifactKind === 'builder') {
       const previous = await exec.getExecOutput('git', ['rev-parse', run.head_sha + ':portable-next'],
                                                 {ignoreReturnCode: true, silent: true});

@@ -1,5 +1,6 @@
 //! Local component receipts. A cache hit requires both matching inputs and a
 //! fresh digest of every declared output; Cargo's own target cache is retained.
+use super::studio;
 use super::{BuildProfile, BuildStep, file_sha256, git, safe_relative};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,7 @@ fn paths(name: &str) -> &'static [&'static str] {
         "frontend" => &["apps/desktop/dist", "apps/desktop/src-tauri/icons/icon.ico"],
         "worker" => &[".dbm-vk/release/drm-stdio-local-worker.exe", "apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"],
         "desktop" => &["apps/desktop/src-tauri/target/release/drmLLMstudio.exe", "apps/desktop/src-tauri/target/release/drm-stdio-local-worker.exe"],
+        "stable-runtime" => studio::STABLE_FILES,
         "runtime" => &["target/dbm-modular-local/candidate/drm-stdio-local-worker.exe", "target/dbm-modular-local/candidate/ggml-base.dll", "target/dbm-modular-local/candidate/ggml-cpu.dll", "target/dbm-modular-local/candidate/ggml-vulkan.dll", "target/dbm-modular-local/candidate/ggml.dll", "target/dbm-modular-local/candidate/llama-common.dll", "target/dbm-modular-local/candidate/llama.dll"],
         "shader" => &["target/dbm-modular-local/candidate/drm-shaders.pack"],
         _ => &[],
@@ -62,7 +64,7 @@ fn recipe_revision(name: &str) -> u32 {
     match name {
         "frontend" => 1,
         "worker" => 1,
-        "runtime" | "shader" => 1,
+        "runtime" | "shader" | "stable-runtime" => 1,
         "desktop" => 1,
         _ => unreachable!("unsupported component"),
     }
@@ -84,6 +86,10 @@ fn factors(name: &str, tree: &str, steps: &[BuildStep], environment: &str, deps:
     if modular {
         values.insert("материализация".into(),digest(include_bytes!("../../tools/modular/materialize.py")));
         values.insert("набор 745".into(),digest(include_bytes!("../../tools/modular/studio-preview-745.json")));
+    }
+    if name=="stable-runtime" {
+        values.insert("комплект Studio".into(),digest(studio::PIN));
+        values.insert("материализация".into(),digest(studio::SCRIPT));
     }
     Ok(values)
 }
@@ -161,6 +167,7 @@ pub(crate) struct Graph {
     backup: PathBuf,
     production: bool,
     modular: bool,
+    stable: bool,
 }
 
 impl Graph {
@@ -175,19 +182,21 @@ impl Graph {
             if order.last()!=Some(&step.component) { order.push(step.component.clone()); }
         }
         let names=order.iter().map(String::as_str).collect::<Vec<_>>();
+        let stable=names==vec!["frontend","stable-runtime","desktop"];
+        if stable {studio::check_stable_profile(profile)?;}
         let modular=names==vec!["frontend","runtime","shader","desktop"];
         if modular && profile.source_sha.as_deref()!=Some("ebb1389c9bae9424e8907a6a2926a53ac4cc0766"){return Err("Frozen modular runtime requires exact Studio source 745".into());}
-        if !modular && names!=vec!["frontend","worker","desktop"] { return Err("Invalid component dependency order".into()); }
+        if !stable && !modular && names!=vec!["frontend","worker","desktop"] { return Err("Invalid component dependency order".into()); }
         let root=root.canonicalize().map_err(|e|e.to_string())?;
         let tree=git(&root,&["ls-tree","-r","--full-tree","HEAD"])?;
-        let file=safe_relative(&root,if modular {"apps/desktop/src-tauri/target/dbm-graph-modular-local-v1.json"} else {"apps/desktop/src-tauri/target/dbm-graph-v1.json"})?;
+        let file=safe_relative(&root,if stable {"apps/desktop/src-tauri/target/dbm-graph-stable-037.json"}else if modular {"apps/desktop/src-tauri/target/dbm-graph-modular-local-v1.json"} else {"apps/desktop/src-tauri/target/dbm-graph-v1.json"})?;
         let records=std::fs::read(&file).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
         let unique=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
         let backup=safe_relative(&root,&format!("apps/desktop/src-tauri/target/dbm-backups/{unique}"))?;
-        Ok(Some(Self{pending:BTreeMap::new(),root,tree,env,records,file,backup,production,modular}))
+        Ok(Some(Self{pending:BTreeMap::new(),root,tree,env,records,file,backup,production,modular,stable}))
     }
     fn component_paths(&self,name:&str)->&'static [&'static str]{
-        if self.modular && name=="desktop" { &["target/dbm-modular-local/candidate/drmLLMstudio.exe"] } else { paths(name) }
+        if self.stable && name=="desktop" { &[studio::DESKTOP] }else if self.modular && name=="desktop" { &["target/dbm-modular-local/candidate/drmLLMstudio.exe"] } else { paths(name) }
     }
     fn modular_budget(&self) -> Result<(),String> {
         let mut bytes=0u64;
@@ -207,7 +216,7 @@ impl Graph {
         if self.modular && matches!(name,"shader"|"desktop") { self.modular_budget()?; }
         let mut result=BTreeMap::new();
         let mut pending = self.component_paths(name);
-        if !self.modular && matches!(name, "worker" | "desktop") {
+        if !self.stable && !self.modular && matches!(name, "worker" | "desktop") {
             if let [first, second] = pending {
                 result = hash_exe_pair(&self.root, first, second)?;
                 pending = &[];
@@ -217,6 +226,7 @@ impl Graph {
             let path=safe_relative(&self.root,p)?;
             if matches!(name,"runtime"|"shader") && !std::fs::metadata(&path).is_ok_and(|m|m.is_file() && m.len()>0) { return Err(format!("Missing or empty modular artifact: {p}")); }
             hash_path(&self.root,&path,&mut result)?;
+            if name=="stable-runtime" {studio::verify_asset(&path,result.get(*p))?;}
             if self.modular && matches!(name,"runtime"|"shader") {
                 let pin:serde_json::Value=serde_json::from_slice(include_bytes!("../../tools/modular/studio-preview-745.json")).map_err(|e|e.to_string())?;
                 let asset=path.file_name().and_then(|n|n.to_str()).ok_or("Invalid frozen asset name")?;
@@ -235,7 +245,7 @@ impl Graph {
     }
     pub(crate) fn start(&mut self, name:&str, steps:&[BuildStep]) -> Result<(String,bool,String),String> {
         let deps:Vec<String>=if name=="desktop" {
-            (if self.modular { &["frontend","runtime","shader"][..] } else { &["frontend","worker"][..] }).iter().map(|n|self.records.get(*n).ok_or("Missing component dependency".to_string())
+            (if self.stable { &["frontend","stable-runtime"][..] }else if self.modular { &["frontend","runtime","shader"][..] } else { &["frontend","worker"][..] }).iter().map(|n|self.records.get(*n).ok_or("Missing component dependency".to_string())
                 .and_then(|r|serde_json::to_vec(r).map(|v|digest(&v)).map_err(|e|e.to_string()))).collect::<Result<_,_>>()?
         }else if name=="shader" && self.modular {
             vec![digest(&serde_json::to_vec(self.records.get("runtime").ok_or("Missing runtime dependency")?).map_err(|e|e.to_string())?)]
