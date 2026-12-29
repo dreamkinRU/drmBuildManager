@@ -41,6 +41,8 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check release target before restoring or compiling Builder
+        run: python tests/packaging/check_candidate.py
       - name: Validate impact classification and evidence reuse guards
         shell: pwsh
         run: |
@@ -205,6 +207,20 @@ jobs:
           name: builder-release-exe-${{ steps.source.outputs.tree }}
           path: builder-output/
           if-no-files-found: error
+      - name: Download candidate from this run for independent verification
+        uses: actions/download-artifact@v7
+        with:
+          name: builder-release-exe-${{ steps.source.outputs.tree }}
+          path: candidate-readback
+      - name: Verify uploaded EXE and embedded version
+        shell: pwsh
+        run: |
+          $exe = Get-Item candidate-readback/drmbuildmanager.exe
+          $sha = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          $version = (Get-Content portable-next/candidate-version.txt -Raw).Trim()
+          if ($sha -ne (Get-FileHash builder-output/drmbuildmanager.exe).Hash -or $sha -ne (Get-Content candidate-readback/sha256.txt -Raw).Trim()) { throw 'Readback checksum mismatch' }
+          if ($exe.VersionInfo.ProductVersion -notin @($version, "$version.0")) { throw "PE version mismatch $($exe.VersionInfo.ProductVersion)" }
+          Write-Host "Candidate verified v$version SHA256=$sha"
       - name: Test native build engine and process supervisor
         if: steps.scope.outputs.regression == 'true'
         env:
