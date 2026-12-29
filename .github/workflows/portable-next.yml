@@ -42,7 +42,12 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Check release target before restoring or compiling Builder
-        run: python tests/packaging/check_candidate.py
+        id: candidate
+        shell: pwsh
+        run: |
+          python tests/packaging/check_candidate.py --output "$env:GITHUB_OUTPUT"
+          if ($LASTEXITCODE) { throw 'Candidate version mismatch' }
+          python tests/packaging/test_candidate.py
       - name: Validate impact classification and evidence reuse guards
         shell: pwsh
         run: |
@@ -97,7 +102,7 @@ jobs:
             $changed=@(git diff --name-only $before $head)
             if ($LASTEXITCODE) { throw 'Cannot determine changed paths' }
             $toolchain=[bool]($changed | Where-Object { $_ -in @('portable-next/src/prepare-build-tools.ps1','tests/native/portable-rust-preflight.ps1') })
-            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|ui/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tests/(native|packaging)/|^\.github/(workflows|actions)/' })
+            $required=[bool]($changed | Where-Object { $_ -match '^portable-next/(src/|ui/|Cargo\.(toml|lock)$|build\.rs$|tauri\.conf\.json$)|^profiles/|^tools/modular/|^tests/(native|packaging)/|^\.github/(workflows|actions)/' })
           } elseif ($env:GITHUB_EVENT_NAME -eq 'push') {
             # Main push: a product change still runs full native regression,
             # but a cold Rust bootstrap probe is necessary only when its inputs change.
@@ -160,7 +165,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: builder-output
-          key: dbm-exe-v1-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}
+          key: dbm-exe-v2-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}-${{ steps.candidate.outputs.embedded }}
       - name: Install pinned Rust for build or regression
         if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
         shell: pwsh
@@ -182,7 +187,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: portable-next/target
-          key: dbm-target-v1-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}
+          key: dbm-target-v2-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}-${{ steps.candidate.outputs.embedded }}
       - uses: mozilla-actions/sccache-action@v0.0.11
         if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
       - name: Compile release Builder on miss
@@ -334,7 +339,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: portable-next/target
-          key: dbm-target-v1-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}
+          key: dbm-target-v2-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}-${{ steps.candidate.outputs.embedded }}
       - name: Cache hit/miss report
         if: always()
         shell: pwsh

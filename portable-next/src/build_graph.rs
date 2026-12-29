@@ -10,6 +10,8 @@ pub(crate) fn digest(bytes: &[u8]) -> String { Sha256::digest(bytes).iter().map(
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Receipt {
     key: String,
+    #[serde(default)]
+    factors: BTreeMap<String,String>,
     outputs: BTreeMap<String, String>,
 }
 
@@ -55,19 +57,45 @@ fn input_tree(name: &str, tree: &str, modular:bool) -> String {
     }).collect::<Vec<_>>().join("\n")
 }
 
-fn key(name: &str, tree: &str, steps: &[BuildStep], environment: &str, deps: &[String], modular:bool) -> Result<String, String> {
+// Версии рецептов меняются при несовместимых изменениях соответствующих правил.
+fn recipe_revision(name: &str) -> u32 {
+    match name {
+        "frontend" => 1,
+        "worker" => 1,
+        "runtime" | "shader" => 1,
+        "desktop" => 1,
+        _ => unreachable!("unsupported component"),
+    }
+}
+
+fn factors(name: &str, tree: &str, steps: &[BuildStep], environment: &str, deps: &[String], modular:bool) -> Result<BTreeMap<String,String>, String> {
     let steps: Vec<_> = steps.iter().filter(|s| s.component == name).map(|s| {
         let env: BTreeMap<_,_> = s.env.iter().collect();
         serde_json::json!({"operation":s.operation,"cwd":s.cwd,"executable":s.executable,"args":s.args,
             "env":env,"to":s.to,"from":s.from,"productionOnly":s.production_only})
     }).collect();
-    let mut payload=serde_json::json!({
-        "schema": 1, "engine": env!("CARGO_PKG_VERSION"), "component": name, "inputs": input_tree(name, tree, modular),
-        "steps": steps, "tools": environment, "dependencies": deps
-    });
-    if modular {payload["frozenAdapter"]=serde_json::json!([digest(include_bytes!("../../tools/modular/materialize.py")),digest(include_bytes!("../../tools/modular/studio-preview-745.json"))]);}
-    let data=serde_json::to_vec(&payload).map_err(|e|e.to_string())?;
-    Ok(digest(&data))
+    let mut values=BTreeMap::from([
+        ("правила".to_owned(),format!("2/{name}/{}",recipe_revision(name))),
+        ("исходники".to_owned(),digest(input_tree(name,tree,modular).as_bytes())),
+        ("команды и параметры".to_owned(),digest(&serde_json::to_vec(&steps).map_err(|e|e.to_string())?)),
+        ("инструменты и окружение".to_owned(),environment.to_owned()),
+        ("зависимости".to_owned(),digest(&serde_json::to_vec(deps).map_err(|e|e.to_string())?)),
+    ]);
+    if modular {
+        values.insert("материализация".into(),digest(include_bytes!("../../tools/modular/materialize.py")));
+        values.insert("набор 745".into(),digest(include_bytes!("../../tools/modular/studio-preview-745.json")));
+    }
+    Ok(values)
+}
+
+fn cache_key(values:&BTreeMap<String,String>)->Result<String,String>{
+    serde_json::to_vec(values).map(|v|digest(&v)).map_err(|e|e.to_string())
+}
+
+fn changes(old:&BTreeMap<String,String>,new:&BTreeMap<String,String>)->String{
+    if old.is_empty(){return "переход на новую схему кэша".into()}
+    let changed:Vec<_>=new.keys().filter(|k|new.get(*k)!=old.get(*k)).cloned().collect();
+    if changed.is_empty(){"изменился состав ключа".into()}else{changed.join(", ")}
 }
 
 fn hash_path(root: &Path, path: &Path, records: &mut BTreeMap<String,String>) -> Result<(),String> {
@@ -127,6 +155,7 @@ pub(crate) struct Graph {
     root: PathBuf,
     tree: String,
     env: String,
+    pending: BTreeMap<String,String>,
     records: BTreeMap<String,Receipt>,
     file: PathBuf,
     backup: PathBuf,
@@ -155,7 +184,7 @@ impl Graph {
         let records=std::fs::read(&file).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
         let unique=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
         let backup=safe_relative(&root,&format!("apps/desktop/src-tauri/target/dbm-backups/{unique}"))?;
-        Ok(Some(Self{root,tree,env,records,file,backup,production,modular}))
+        Ok(Some(Self{pending:BTreeMap::new(),root,tree,env,records,file,backup,production,modular}))
     }
     fn component_paths(&self,name:&str)->&'static [&'static str]{
         if self.modular && name=="desktop" { &["target/dbm-modular-local/candidate/drmLLMstudio.exe"] } else { paths(name) }
@@ -211,10 +240,11 @@ impl Graph {
         }else if name=="shader" && self.modular {
             vec![digest(&serde_json::to_vec(self.records.get("runtime").ok_or("Missing runtime dependency")?).map_err(|e|e.to_string())?)]
         }else{Vec::new()};
-        let key=key(name,&self.tree,steps,&self.env,&deps,self.modular)?;
+        self.pending=factors(name,&self.tree,steps,&self.env,&deps,self.modular)?;
+        let key=cache_key(&self.pending)?;
         let (matched,reason)=match self.records.get(name) {
             None=>(false,"receipt missing".to_owned()),
-            Some(r) if r.key!=key=>(false,format!("input key changed: {} -> {}",r.key,key)),
+            Some(r) if r.key!=key=>(false,format!("Изменились входы — {}",changes(&r.factors,&self.pending))),
             Some(r)=>match self.outputs(name) {
                 Ok(v) if v==r.outputs=>(true,if self.production {"Production requires execution".into()}else{"verified inputs and outputs".into()}),
                 Ok(v)=>{
@@ -233,7 +263,7 @@ impl Graph {
     }
     pub(crate) fn finish(&mut self,name:&str,key:String) -> Result<(),String> {
         let outputs=self.outputs(name)?;
-        self.records.insert(name.to_string(),Receipt{key,outputs});
+        self.records.insert(name.to_string(),Receipt{key,outputs,factors:std::mem::take(&mut self.pending)});
         self.save()
     }
     fn save(&self)->Result<(),String> {
@@ -245,6 +275,17 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_tracks_recipe_not_application_version() {
+        let initial=factors("worker","tree",&[],"tools",&[],false).unwrap();
+        let same=factors("worker","tree",&[],"tools",&[],false).unwrap();
+        assert_eq!(cache_key(&initial),cache_key(&same));
+        let mut next=initial.clone();
+        next.insert("правила".into(),"2/worker/2".into());
+        assert_ne!(cache_key(&initial),cache_key(&next));
+        assert_eq!(changes(&initial,&next),"правила");
+        assert_ne!(cache_key(&initial),cache_key(&factors("worker","tree",&[],"tools2",&[],false).unwrap()));
+    }
     #[test]
     fn frontend_edit_does_not_change_worker_inputs() {
         let old="100644 blob 111\tapps/desktop/src/App.tsx\n100644 blob 222\ttools/llama-native/src/lib.rs\n100644 blob 333\tcrates/drm-llm/src/lib.rs";

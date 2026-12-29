@@ -1,5 +1,6 @@
 """Проверка релизной версии до компиляции и построение ключа кэша Builder."""
 import argparse
+import hashlib
 import json
 import re
 import tomllib
@@ -18,12 +19,36 @@ def check_version(root, target):
     return target
 
 
+def embedded_files(root):
+    paths = set()
+    for path in [root / "build.rs", *sorted((root / "src").rglob("*.rs"))]:
+        for value in re.findall(r'include_(?:bytes|str)!\s*\(\s*"([^"]+)"', path.read_text("utf-8")):
+            target = (path.parent / value).resolve(strict=True)
+            if not target.is_relative_to(root):
+                paths.add(target.relative_to(root.parent).as_posix())
+    if not paths:
+        raise ValueError("Нет встроенных внешних файлов")
+    return sorted(paths)
+
+
+def embedded_digest(root, paths):
+    entries = [(path, hashlib.sha256((root.parent / path).read_bytes()).hexdigest()) for path in paths]
+    return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--target")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2] / "portable-next"
     requested = (root / "candidate-version.txt").read_text("ascii").strip()
     if args.target is not None and args.target != requested:
         parser.error("Цель не совпадает с заявкой на выпуск")
     print("Builder", check_version(root, requested))
+    paths = embedded_files(root)
+    fingerprint = embedded_digest(root, paths)
+    print("Embedded inputs", len(paths), fingerprint, paths)
+    if args.output:
+        with args.output.open("a", encoding="utf-8") as f:
+            print("embedded=" + fingerprint, file=f)
