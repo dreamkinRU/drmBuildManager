@@ -47,7 +47,7 @@ fn local_profile(sha:&str)->Result<Vec<u8>,String>{
     recipe["sourceSha"]=serde_json::json!(sha);
     for step in recipe["steps"].as_array_mut().ok_or("Нет шагов Studio")? {
         step["source"]=serde_json::json!(format!("Studio {sha} / Runtime {TAG_038} {SHA_038}"));
-        if let Some(args)=step["args"].as_array_mut(){
+        if let Some(args)=step.get_mut("args").and_then(serde_json::Value::as_array_mut){
             for arg in args.iter_mut(){
                 if arg.as_str()==Some(MARKER_038){*arg=serde_json::json!(LOCAL_MARKER);}
             }

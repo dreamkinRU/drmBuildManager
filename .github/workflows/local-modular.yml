@@ -162,7 +162,7 @@ jobs:
           Remove-Item (Join-Path $root 'native-window.png'),(Join-Path $root 'native-window-evidence.json') -Force
           $env:DBM_CI_GUI_EVIDENCE=Join-Path $root 'warm-gui.json'
           $env:DBM_CI_SMART_SKIP='true'
-          if ($env:DBM_CI_GUI_PROFILE -in @('drmllmstudio-stable-037','drmllmstudio-stable-038')) {
+          if ($env:DBM_CI_GUI_PROFILE -in @('drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')) {
             $env:DBM_OFFLINE='1'
             $env:GIT_ALLOW_PROTOCOL='file'
             $env:CARGO_NET_OFFLINE='true'
