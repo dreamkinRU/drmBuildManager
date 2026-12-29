@@ -49,8 +49,8 @@ def transfer(src, dst, profile):
         if not record["outputs"]:
             raise ValueError("Empty component")
         for rel, expected in record["outputs"].items():
-            if not (rel in (ICON, "apps/desktop/dist") or
-                    rel.startswith(("apps/desktop/dist/", candidate, TAURI + "binaries/"))):
+            if not (rel in (ICON, "apps/desktop/dist", TAURI + "permissions") or
+                    rel.startswith(("apps/desktop/dist/", candidate, TAURI + "binaries/", TAURI + "permissions/"))):
                 raise ValueError(rel)
             source, dest = safe(src, rel), safe(dst, rel)
             if expected == "directory":

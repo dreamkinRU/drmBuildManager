@@ -29,6 +29,13 @@ class ComponentCache(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(component.encode())
             self.records[component] = {"outputs": {rel: cache["digest"](path)}}
+        acl = self.root / "apps/desktop/src-tauri/permissions"
+        acl.mkdir()
+        (acl / "generated.toml").write_text("generated")
+        self.records["desktop"]["outputs"].update({
+            "apps/desktop/src-tauri/permissions": "directory",
+            "apps/desktop/src-tauri/permissions/generated.toml": cache["digest"](acl / "generated.toml")
+        })
         self.receipt.write_text(json.dumps(self.records))
 
     def test_round_trip(self):
