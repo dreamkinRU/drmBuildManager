@@ -11,7 +11,7 @@ const latestSha = 'b'.repeat(40);
 const project = {workspace:'G:\\Mega\\git\\drmLLMstudio', origin:'https://github.com/dreamkinRU/drmLLMstudio.git', sha, branch:'main', dirty:false, commitDate:'2026-12-24T18:40:00Z', version:'0.1.18'};
 const profile = {id:'drmllmstudio', name:'drmllmstudio', sourceSha:sha, compatible:true, steps:12};
 
-function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait, available=[profile]}={}) {
+function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait, available=[profile],saved=[],storage=new Map(),byPath=null,updateReply=null}={}) {
   const calls = [], confirmations = [], nodes = new Map(), events = new Map();
   class Element {
     constructor(){this.textContent='';this.value='';this.dataset={};this.style={};this.options=[];this.children=[];this.classList={toggle(){}};}
@@ -23,19 +23,20 @@ function harness({current=project, confirm=false, startError, inspectError, upda
   }
   const get = id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
   const document = {getElementById:get, createElement:()=>new Element(), querySelectorAll:()=>[], addEventListener(){}, documentElement:{dataset:{}}};
-  const context = vm.createContext({document, console, setInterval(){}, clearInterval(){}, Option:class{constructor(text,value){this.textContent=text;this.value=value;}},
+  const context = vm.createContext({document, localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)}, console, setInterval(){}, clearInterval(){}, Option:class{constructor(text,value){this.textContent=text;this.value=value;}},
     window:{confirm(message){confirmations.push(message);return confirm;},__TAURI__:{
       core:{async invoke(name,args){calls.push({name,args});
         switch(name){
-          case 'inspect_project': if(inspectError)throw Error(inspectError);return {...current};
+          case 'inspect_project': if(inspectError)throw Error(inspectError);return {...(byPath?.get(args.workspace)||current)};
           case 'resolve_project_revision': if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return args.target;
           case 'check_build_remote_main': throw Error('Network calls forbidden in local build');
           case 'start_build': if(startError)throw Error(startError);return;
-          case 'update_project': if(updateError)throw Error(updateError);current={...current,sha:args.target,workspace:args.expectedDirty?'G:\\worktrees\\studio':current.workspace,branch:args.expectedDirty?'HEAD':current.branch,version:args.target===latestSha?'0.1.38':current.version,dirty:false};return {...current};
+          case 'update_project': if(updateError)throw Error(updateError);if(updateReply)return {...updateReply};current={...current,sha:args.target,workspace:args.expectedDirty?'G:\\worktrees\\studio':current.workspace,branch:args.expectedDirty?'HEAD':current.branch,version:args.target===latestSha?'0.1.38':current.version,dirty:false};return {...current};
           case 'git_revisions': return ['refs/remotes/origin/main'];
           case 'sync_release_profile': return 'fixture';
           case 'latest_remote_revision': return {ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z',version:'0.1.38'};
-          case 'list_projects': return [];
+          case 'list_projects': return saved;
+          case 'folder_exists': return true;
           case 'remove_project': return [project];
           case 'save_settings': return args.settings;
           case 'load_settings': return {theme:'dark',outputDirectory:'',nativeJobs:0};
@@ -43,7 +44,7 @@ function harness({current=project, confirm=false, startError, inspectError, upda
           case 'build_state': return false;
           case 'app_version': return 'test';
           case 'update_boot_ready': return;
-          case 'list_build_profiles': return available.map(p=>({...p,compatible:current.sha===p.sourceSha}));
+          case 'list_build_profiles': return available.map(p=>({...p,compatible:(byPath?.get(args.workspace)||current).sha===p.sourceSha}));
           case 'output_info': return {bytes:10,mode:'Fast'};
           default: throw Error('Unexpected invoke: '+name);
         }
@@ -76,6 +77,9 @@ test('Confirmed dirty copy uses expected dirty state and preserves profile',asyn
   assert.equal(update.args.workspace,project.workspace);
   assert.equal(h.calls.find(c=>c.name==='start_build').args.workspace,'G:\\worktrees\\studio');
   assert.equal(h.calls.find(c=>c.name==='start_build').args.profileId,profile.id);
+  assert.equal(h.run('active.workspace'),project.workspace);
+  assert.equal(h.run('active.branch'),'main');
+  assert.equal(h.run('selectedProfile'),profile.id);
 });
 test('Already clean again: do not ask for a worktree',async()=>{
   const h=harness();h.seed();h.run('active.dirty=true;');
@@ -308,4 +312,51 @@ test('История переживает перезапуск, привязан
  assert.equal(h.run("revisionHistory({...active,origin:'other'}).length"),0);
  await h.run('updateVersion()');
  assert.equal(h.calls.some(c=>c.name==='update_project'),false);
+});
+
+test('Workspace lock: last selected path and profile survive update guard, recheck, and fresh WebView',async()=>{
+ const original={...project,dirty:true,changedPaths:['MM main.rs','?? notes.txt']};
+ const sameName={...project,workspace:'D:\\Backup\\drmLLMstudio'};
+ const special={...profile,id:'custom-local'};
+ const storage=new Map(),saved=[sameName,original];
+ const byPath=new Map(saved.map(p=>[p.workspace,p]));
+ const h=harness({current:original,available:[profile,special],saved,storage,byPath,confirm:true});
+ await h.run('init()');
+ await h.run('loadProject(seed.project.workspace)');
+ h.get('buildProfileSelect').onchange({target:{value:special.id}});
+ await h.get('sourceSync').onclick();
+ await h.get('updateProject').onclick();
+ await h.get('quickUpdate').onclick();
+ assert.equal(h.run('active.workspace'),original.workspace);
+ assert.equal(h.run('selectedProfile'),special.id);
+ assert.equal(h.calls.some(c=>c.name==='update_project'),false);
+ assert.equal(h.get('changeRows').children[1].textContent,'MM main.rs');
+ const restarted=harness({current:original,available:[profile,special],saved,storage,byPath,confirm:true});
+ await restarted.run('init()');
+ assert.equal(restarted.run('active.workspace'),original.workspace);
+ assert.equal(restarted.run('active.branch'),'main');
+ assert.equal(restarted.run('selectedProfile'),special.id);
+ assert.equal(restarted.get('historyRows').children.length,1);
+ assert.equal(restarted.get('updateProject').disabled,true);
+ await restarted.get('sourceSync').onclick();
+ assert.equal(restarted.run('active.workspace'),original.workspace);
+ assert.equal(restarted.run('selectedProfile'),special.id);
+ assert.equal(restarted.get('historyRows').children.length,2);
+});
+test('Ordinary update refuses a successful IPC response for another workspace',async()=>{
+ const foreign={...project,workspace:'C:\\Builder\\worktrees\\drm-bbbbbbbb',sha:latestSha,branch:'HEAD'};
+ const h=harness({confirm:true,updateReply:foreign});h.seed();
+ await h.get('sourceSync').onclick();await h.get('updateProject').onclick();
+ assert.equal(h.run('active.workspace'),project.workspace);
+ assert.equal(h.run('active.branch'),'main');
+ assert.match(h.get('hint').textContent,/другой рабочей папке/);
+ assert.equal(h.calls.find(c=>c.name==='update_project').args.allowWorktree,false);
+});
+test('An ordinary update must not detach main for a different ref',async()=>{
+ const h=harness({confirm:true});h.seed();
+ h.run("remoteWorkspace=active.workspace;remoteTarget={ref:'refs/tags/example',sha:'b'.repeat(40)};render()");
+ await h.get('updateProject').onclick();
+ assert.equal(h.calls.some(c=>c.name==='update_project'),false);
+ assert.equal(h.run('active.branch'),'main');
+ assert.equal(h.get('openCopy').hidden,false);
 });

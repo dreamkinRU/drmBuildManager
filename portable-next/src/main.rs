@@ -269,7 +269,7 @@ fn git(path:&Path,args:&[&str])->Result<String,String> {
     if operation=="fetch"{return network_git(path,args,||false,|_|{})}
     let mut cmd=Command::new("git");
     cmd.current_dir(external_path(path)).args(args);
-    if matches!(operation,"show"|"rev-parse"|"remote"|"status"|"ls-files"|"for-each-ref"|"cat-file"|"diff"){
+    if matches!(operation,"show"|"rev-parse"|"remote"|"status"|"ls-files"|"for-each-ref"|"cat-file"|"diff")||(operation=="worktree"&&args.get(1)==Some(&"list")){
         cmd.env("GIT_OPTIONAL_LOCKS","0");
         return bounded_git_command(&mut cmd,operation,Duration::from_secs(60),||false,|_|{});
     }
@@ -481,12 +481,11 @@ async fn resolve_project_revision(workspace:String,target:String)->Result<String
 // identity. A diverged branch is never silently detached or reset.
 fn update_clean_checkout(root:&Path,branch:&str,current_sha:&str,resolved:&str,target_ref:Option<&str>)->Result<(),String>{
     if current_sha==resolved{return Ok(())}
-    if branch!="HEAD"&&target_ref.and_then(|reference|reference.strip_prefix("refs/remotes/origin/"))==Some(branch){
-        git(root,&["merge-base","--is-ancestor",current_sha,resolved]).map_err(|_|"Локальная ветка не может быть обновлена fast-forward. Сохраните локальные коммиты и выберите отдельную ревизию.")?;
-        git(root,&["-c","core.hooksPath=/dev/null","merge","--ff-only","--no-edit","--no-overwrite-ignore",resolved])?;
-    }else{
-        git(root,&["-c","core.hooksPath=/dev/null","switch","--detach","--no-overwrite-ignore",resolved])?;
+    if branch=="HEAD"||target_ref.and_then(|reference|reference.strip_prefix("refs/remotes/origin/"))!=Some(branch){
+        return Err("Обновление на месте разрешено только для одноимённой удалённой ветки; для другой ревизии явно откройте отдельную копию.".into())
     }
+    git(root,&["merge-base","--is-ancestor",current_sha,resolved]).map_err(|_|"Локальная ветка не может быть обновлена fast-forward. Сохраните локальные коммиты и выберите отдельную ревизию.")?;
+    git(root,&["-c","core.hooksPath=/dev/null","merge","--ff-only","--no-edit","--no-overwrite-ignore",resolved])?;
     Ok(())
 }
 #[test]
@@ -525,6 +524,8 @@ fn revision_version_and_clean_branch_update_are_commit_bound(){
     assert!(!updated.dirty);
     assert!(update_clean_checkout(&root,"main",&latest,&old,Some("refs/remotes/origin/main")).is_err());
     assert_eq!(git(&root,&["rev-parse","HEAD"]).unwrap(),latest);
+    assert!(update_clean_checkout(&root,"main",&latest,&old,Some("refs/tags/old")).is_err());
+    assert_eq!(git(&root,&["rev-parse","--abbrev-ref","HEAD"]).unwrap(),"main");
     std::fs::remove_dir_all(root).unwrap();
 }
 #[tauri::command]
@@ -536,8 +537,11 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         if guard.running||guard.updating{return Err("Сборка или обновление приложения выполняется".into())}
         let p=inspect(workspace)?;
         if p.sha!=expected_sha{return Err("SHA устарел. Обновите сведения о проекте.".into())}
-        if expected_dirty.is_some_and(|expected|expected!=p.dirty){return Err("Состояние Git изменилось после подтверждения. Проверьте рабочую копию и повторите действие.".into())}
+        if expected_dirty.is_some_and(|expected|expected!=p.dirty){return Err(format!("Состояние Git изменилось после подтверждения. Повторите проверку. Изменённые пути: {}",p.changed_paths.join("; ")))}
         let root=Path::new(&p.workspace);
+        let parent=config_file("worktrees")?;
+        if managed_workspace(root,&parent){return Err("Это служебная копия. Вернитесь к исходному проекту для обновления.".into())}
+        let separate=allow_worktree==Some(true);
         let is_sha=revision_is_sha(&target)?;
         if !is_sha{git(root,&["fetch","origin"])?;}
         let resolved=resolve_revision(root,&target,is_sha)?;
@@ -547,12 +551,10 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
             }
         }
         let current=inspect(p.workspace.clone())?;
-        if current.dirty!=p.dirty||current.sha!=expected_sha||current.branch!=p.branch{return Err("Рабочая копия изменилась во время получения данных".into())}
-        if p.dirty && allow_worktree!=Some(true){return Err("Есть локальные изменения. Для отдельной копии нужно явное подтверждение.".into())}
-        if !p.dirty && allow_worktree==Some(true){return Err("Состояние Git изменилось. Повторите проверку.".into())}
-        let updated=if p.dirty {
+        if current.dirty!=p.dirty||current.sha!=expected_sha||current.branch!=p.branch||current.origin!=p.origin{return Err(format!("Рабочая копия изменилась во время получения данных. Изменённые пути: {}",current.changed_paths.join("; ")))}
+        if current.dirty && !separate{return Err(format!("Есть локальные изменения (первые 10 путей): {}",current.changed_paths.join("; ")))}
+        let updated=if separate {
             // Never stash, reset, clean or switch a checkout containing local work.
-            let parent=config_file("worktrees")?;
             std::fs::create_dir_all(&parent).map_err(|e|e.to_string())?;
             let name=root.file_name().and_then(|v|v.to_str()).ok_or("Некорректное имя проекта")?;
             let tag:String=name.chars().take(3).collect();
@@ -567,7 +569,7 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
                     selected=Some(target);break;
                 }
                 if let Ok(candidate)=inspect(target.to_string_lossy().into_owned()){
-                    if candidate.sha==resolved&&!candidate.dirty&&git(&target,&["rev-parse","--path-format=absolute","--git-common-dir"]).ok().as_deref()==Some(common.as_str()){
+                    if candidate.sha==resolved&&candidate.branch=="HEAD"&&!candidate.dirty&&git(&target,&["rev-parse","--path-format=absolute","--git-common-dir"]).ok().as_deref()==Some(common.as_str()){
                         selected=Some(target);break;
                     }
                 }
@@ -581,7 +583,14 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
             inspect(p.workspace.clone())?
         };
         if updated.sha!=resolved||updated.dirty{return Err("Результат не соответствует подтверждённому SHA или рабочая копия изменена.".into())}
-        let mut list=list_projects()?;list.retain(|v|!v.workspace.eq_ignore_ascii_case(&updated.workspace));if p.dirty&&!list.iter().any(|v|v.workspace.eq_ignore_ascii_case(&p.workspace)){list.push(p.clone());}list.insert(0,updated.clone());write_json(&config_file("projects.json")?,&list)?;
+        if !separate {
+            if !same_workspace(Path::new(&updated.workspace),root){return Err("Обновление изменило путь рабочей папки".into())}
+            let _registry=PROJECTS_LOCK.lock().map_err(|e|e.to_string())?;
+            let mut list=read_project_entries()?;
+            if let Some(entry)=list.iter_mut().find(|v|same_workspace(Path::new(&v.workspace),root)){*entry=updated.clone();}
+            // Не меняем порядок сохранённых проектов и не регистрируем временные копии.
+            write_json(&config_file("projects.json")?,&list)?;
+        }
         drop(guard);Ok(updated)
     }).await.map_err(|e|e.to_string())?
 }
@@ -740,8 +749,92 @@ fn runtime_info()->String { format!("{} / {}",std::env::consts::OS,std::env::con
 fn app_version(app:tauri::AppHandle)->String{app.package_info().version.to_string()}
 #[tauri::command]
 fn app_build_timestamp()->u64{option_env!("DBM_BUILD_TIMESTAMP").and_then(|v|v.parse().ok()).unwrap_or(0)}
-#[tauri::command]
-fn list_projects()->Result<Vec<Project>,String>{
+// Identity is the full, canonical checkout path. Origin is not a unique project ID.
+static PROJECTS_LOCK:Mutex<()>=Mutex::new(());
+fn path_identity(path:&Path)->String{
+    let p=path.canonicalize().unwrap_or_else(|_|path.to_path_buf());
+    external_path(&p).to_string_lossy().replace('/','\\').to_lowercase()
+}
+fn same_workspace(a:&Path,b:&Path)->bool{path_identity(a)==path_identity(b)}
+fn managed_workspace(path:&Path,parent:&Path)->bool{
+    // Match only the Builder-owned directory and its generated names.
+    let Some(name)=path.file_name().and_then(|v|v.to_str()) else{return false};
+    let Some((offset,_))=name.char_indices().nth(3) else{return false};
+    let (prefix,rest)=name.split_at(offset);
+    let Some(rest)=rest.strip_prefix('-') else{return false};
+    let mut parts=rest.split('-');
+    let Some(sha)=parts.next() else{return false};
+    let suffix=parts.next();
+    prefix.chars().count()==3&&sha.len()==8&&sha.bytes().all(|b|b.is_ascii_hexdigit())&&
+        suffix.is_none_or(|v|!v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit()))&&parts.next().is_none()&&
+        path.parent().is_some_and(|p|same_workspace(p,parent))
+}
+fn original_workspace(copy:&Path,parent:&Path)->Result<PathBuf,String>{
+    if !managed_workspace(copy,parent){return Err("Не служебная копия Builder".into())}
+    // Git itself identifies the primary worktree. No guessed origin/name match.
+    let worktrees=git(copy,&["worktree","list","--porcelain","-z"])?;
+    let primary=worktrees.split('\0').next().and_then(|v|v.strip_prefix("worktree ")).ok_or("Git не сообщил исходную папку")?;
+    let root=PathBuf::from(primary).canonicalize().map_err(|e|e.to_string())?;
+    if managed_workspace(&root,parent)||same_workspace(&root,copy){return Err("Исходная папка недоступна".into())}
+    let common=git(copy,&["rev-parse","--path-format=absolute","--git-common-dir"])?;
+    let other=git(&root,&["rev-parse","--path-format=absolute","--git-common-dir"])?;
+    if !same_workspace(Path::new(&common),Path::new(&other)){return Err("Git common-dir не совпадает".into())}
+    Ok(external_path(&root))
+}
+fn primary_projects(entries:Vec<Project>,parent:&Path)->Vec<Project>{
+    let mut result:Vec<Project>=Vec::new();
+    for entry in &entries{
+        let path=Path::new(&entry.workspace);
+        let candidate=if managed_workspace(path,parent){
+            let Ok(root)=original_workspace(path,parent) else{continue};
+            if let Some(saved)=entries.iter().find(|p|same_workspace(Path::new(&p.workspace),&root)){saved.clone()}
+            else{let Ok(p)=inspect(root.to_string_lossy().into_owned()) else{continue};p}
+        }else{entry.clone()};
+        if !result.iter().any(|p|same_workspace(Path::new(&p.workspace),Path::new(&candidate.workspace))){result.push(candidate)}
+    }
+    result
+}
+#[test]
+fn legacy_worktrees_recover_primary_without_merging_equal_origins_or_touching_files(){
+    let base=std::env::temp_dir().join(format!("dbm-workspace-recovery-{}",std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let root=base.join("selected").join("drmLLMstudio");
+    let other=base.join("other").join("drmLLMstudio");
+    let parent=base.join("worktrees");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&parent).unwrap();
+    git(&root,&["init","-b","main"]).unwrap();
+    git(&root,&["config","user.name","Fixture"]).unwrap();
+    git(&root,&["config","user.email","fixture@example.invalid"]).unwrap();
+    std::fs::write(root.join("main.rs"),"original").unwrap();
+    git(&root,&["add","."]).unwrap();
+    git(&root,&["commit","-m","old"]).unwrap();
+    let old=git(&root,&["rev-parse","HEAD"]).unwrap();
+    git(&root,&["remote","add","origin","https://example.invalid/drmLLMstudio.git"]).unwrap();
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    git(&root,&["clone","--",root.to_str().unwrap(),other.to_str().unwrap()]).unwrap();
+    git(&other,&["remote","set-url","origin","https://example.invalid/drmLLMstudio.git"]).unwrap();
+    let copies=[parent.join(format!("drm-{}",&old[..8])),parent.join(format!("drm-{}-1",&old[..8]))];
+    for copy in &copies{git(&root,&["worktree","add","--detach","--",copy.to_str().unwrap(),&old]).unwrap();}
+    std::fs::write(root.join("main.rs"),"modified").unwrap();
+    std::fs::write(root.join("notes.txt"),"untracked").unwrap();
+    let entries=vec![inspect(copies[1].to_string_lossy().into_owned()).unwrap(),
+        inspect(copies[0].to_string_lossy().into_owned()).unwrap(),inspect(other.to_string_lossy().into_owned()).unwrap()];
+    let before=git(&root,&["worktree","list","--porcelain"]).unwrap();
+    let recovered=primary_projects(entries,&parent);
+    assert_eq!(recovered.len(),2);
+    assert!(same_workspace(Path::new(&recovered[0].workspace),&root));
+    assert!(same_workspace(Path::new(&recovered[1].workspace),&other));
+    assert_eq!(recovered[0].branch,"main");
+    assert_eq!(recovered[0].sha,old);
+    assert!(recovered[0].dirty);
+    assert_eq!(git(&root,&["worktree","list","--porcelain"]).unwrap(),before);
+    assert_eq!(std::fs::read_to_string(root.join("main.rs")).unwrap(),"modified");
+    assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(),"untracked");
+    for copy in &copies{assert!(copy.is_dir());}
+    std::fs::remove_dir_all(base).unwrap();
+}
+fn read_project_entries()->Result<Vec<Project>,String>{
     match std::fs::read_to_string(config_file("projects.json")?){
         Ok(s)=>serde_json::from_str(&s).map_err(|e|e.to_string()),
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(vec![]),
@@ -749,20 +842,47 @@ fn list_projects()->Result<Vec<Project>,String>{
     }
 }
 #[tauri::command]
+async fn list_projects()->Result<Vec<Project>,String>{
+    tauri::async_runtime::spawn_blocking(move||Ok(primary_projects(read_project_entries()?,&config_file("worktrees")?))).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
 async fn save_project(workspace:String)->Result<Vec<Project>,String>{
     let p=inspect_project(workspace).await?;
-    let mut list=list_projects()?;
-    list.retain(|v|!v.workspace.eq_ignore_ascii_case(&p.workspace));
+    let _registry=PROJECTS_LOCK.lock().map_err(|e|e.to_string())?;
+    let parent=config_file("worktrees")?;
+    if managed_workspace(Path::new(&p.workspace),&parent){
+        return Err("Служебную копию нельзя добавить в список проектов. Выберите исходный репозиторий.".into())
+    }
+    let mut list=read_project_entries()?;
+    list.retain(|v|!same_workspace(Path::new(&v.workspace),Path::new(&p.workspace)));
     list.insert(0,p);
     write_json(&config_file("projects.json")?,&list)?;
-    Ok(list)
+    Ok(primary_projects(list,&parent))
 }
 #[tauri::command]
 fn remove_project(workspace:String)->Result<Vec<Project>,String>{
-    let mut list=list_projects()?;
-    list.retain(|p|!p.workspace.eq_ignore_ascii_case(&workspace));
+    let _registry=PROJECTS_LOCK.lock().map_err(|e|e.to_string())?;
+    let mut list=read_project_entries()?;
+    let parent=config_file("worktrees")?;
+    let target=Path::new(&workspace);
+    // Also forget aliases of this primary project, otherwise recovery would resurrect it.
+    list.retain(|p|{
+        let path=Path::new(&p.workspace);
+        !same_workspace(path,target)&&!original_workspace(path,&parent).is_ok_and(|root|same_workspace(&root,target))
+    });
     write_json(&config_file("projects.json")?,&list)?;
-    Ok(list)
+    Ok(primary_projects(list,&parent))
+}
+#[tauri::command]
+async fn cleanup_service_projects(confirmed:bool)->Result<Vec<Project>,String>{
+    if !confirmed{return Err("Требуется подтверждение очистки списка".into())}
+    tauri::async_runtime::spawn_blocking(move||{
+        let _registry=PROJECTS_LOCK.lock().map_err(|e|e.to_string())?;
+        let list=primary_projects(read_project_entries()?,&config_file("worktrees")?);
+        // Only registry metadata: never remove/prune worktrees or user files.
+        write_json(&config_file("projects.json")?,&list)?;
+        Ok(list)
+    }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 fn load_settings()->Result<Settings,String>{
@@ -3386,9 +3506,10 @@ fn main(){
                         let workspace=workspace.to_string_lossy().to_string();
                         std::thread::spawn(move||{
                             std::thread::sleep(Duration::from_secs(5));
-                            let script=format!("{}{}window.__DBM_CI_AUTORUN?.({{workspace:{},requestedProfile:{}}});",
+                            let script=format!("{}{}{}window.__DBM_CI_AUTORUN?.({{workspace:{},requestedProfile:{}}});",
                                 if std::env::var("DBM_CI_WARM_PAIR").as_deref()==Ok("1"){"window.__DBM_CI_WARM_PAIR=true;"}else{""},
                                 if std::env::var("DBM_CI_VERSION_CASE").as_deref()==Ok("true"){"window.__DBM_CI_VERSION_CASE=true;"}else{""},
+                                if std::env::var("DBM_CI_RESTART_CHECK").as_deref()==Ok("true"){"window.__DBM_CI_RESTART_CHECK=true;"}else{""},
                                 serde_json::to_string(&workspace).unwrap_or_else(|_|"null".to_string()),
                                 serde_json::to_string(&std::env::var("DBM_CI_GUI_PROFILE").unwrap_or_default()).unwrap_or_else(|_|"null".to_string()));
                             if let Err(error)=window.eval(&script){
@@ -3403,7 +3524,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,cleanup_service_projects,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]

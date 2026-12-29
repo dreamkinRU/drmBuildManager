@@ -158,6 +158,34 @@ try {
         if((& git -C $original show :main.rs) -ne 'staged original'){throw 'Staged bytes changed'}
         if((Get-Content (Join-Path $original 'notes.txt') -Raw) -ne 'untracked original'){throw 'Untracked bytes changed'}
         if(Test-Path (Join-Path $original 'gui-fixture-launched.txt')){throw 'Build touched original checkout'}
+        if(@($gui.recoveredProjects).Count -ne 2){throw 'Legacy project recovery proof missing'}
+        $count=@(& git -C $original worktree list --porcelain | Where-Object { $_ -like 'worktree *' }).Count
+        if($count -ne 3){throw "Unexpected new worktree: $count"}
+        # Restart the exact same candidate, without another compile or build.
+        Stop-Process -Id $p.Id -Force
+        $p.WaitForExit()
+        $restartProof=Join-Path (Resolve-Path $Evidence).Path 'workspace-restart.json'
+        $priorEvidence=$env:DBM_CI_GUI_EVIDENCE
+        try {
+          $env:DBM_CI_CAPTURE=$null
+          $env:DBM_CI_GUI_EVIDENCE=$restartProof
+          $env:DBM_CI_RESTART_CHECK='true'
+          Remove-Item $restartProof -ErrorAction SilentlyContinue
+          $p=Start-Process -FilePath $resolved -WorkingDirectory (Split-Path $resolved) -PassThru
+          $restartDeadline=(Get-Date).AddSeconds(120)
+          while(!(Test-Path $restartProof) -and (Get-Date) -lt $restartDeadline){
+            if($p.HasExited){throw "Restart exited: $($p.ExitCode)"}
+            Start-Sleep -Milliseconds 250
+          }
+          if(!(Test-Path $restartProof)){throw 'Restart evidence missing'}
+          $restart=Get-Content $restartProof -Raw | ConvertFrom-Json
+          if(!$restart.pass -or $restart.workspace -ne $original -or $restart.sha -ne $gui.before.sha -or $restart.branch -ne 'main'){throw "Restart workspace regression: $($restart.error)"}
+          if(@(& git -C $original worktree list --porcelain | Where-Object { $_ -like 'worktree *' }).Count -ne $count){throw 'Restart created new worktree'}
+        } finally {
+          $env:DBM_CI_GUI_EVIDENCE=$priorEvidence
+          $env:DBM_CI_RESTART_CHECK=$null
+        }
+
       }elseif ($sha -ne $gui.after.sha) { throw 'Git HEAD does not match GUI evidence' }
     }
     Write-Host "GUI acceptance PASS: $($gui.project.name) / profile $($gui.profile.id) / $($gui.progress)"
@@ -178,3 +206,4 @@ try {
   $env:DBM_CI_CAPTURE=$old
   if($p -and !$p.HasExited){Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue}
 }
+

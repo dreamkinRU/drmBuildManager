@@ -57,6 +57,32 @@ Remove-Item (Join-Path $root 'profiles/gui-fixture') -Recurse -Force -ErrorActio
 Remove-Item (Join-Path $root 'profiles/drmllmstudio') -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $root 'profiles/drmbuildmanager') -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $root 'projects.json') -Force -ErrorAction SilentlyContinue
+if($Dirty){
+  # Legacy registry contains service worktrees first, without the primary entry.
+  # The same-name independent clone has the same origin and must survive recovery.
+  & git -C $workspace fetch origin main
+  if($LASTEXITCODE){throw 'fixture fetch failed'}
+  $copies=Join-Path $root 'worktrees'
+  New-Item -ItemType Directory -Force $copies | Out-Null
+  $copyOld=Join-Path $copies ("ver-"+$old.Substring(0,8))
+  $copyTarget=Join-Path $copies ("ver-"+$target.Substring(0,8))
+  & git -C $workspace worktree add --detach -- $copyOld $old
+  if($LASTEXITCODE){throw 'old service worktree failed'}
+  & git -C $workspace worktree add --detach -- $copyTarget $target
+  if($LASTEXITCODE){throw 'target service worktree failed'}
+  & git -C $workspace update-ref -d refs/remotes/origin/main
+  if($LASTEXITCODE){throw 'tracking reset failed'}
+  $other=Join-Path $root 'same-name/version-workspace-dirty'
+  New-Item -ItemType Directory -Force (Split-Path $other) | Out-Null
+  & git clone --branch main $origin $other
+  if($LASTEXITCODE){throw 'same name repository clone failed'}
+  $legacy=@(
+    @{workspace=$copyTarget;origin=$origin;sha=$target;branch='HEAD';dirty=$false},
+    @{workspace=$copyOld;origin=$origin;sha=$old;branch='HEAD';dirty=$false},
+    @{workspace=$other;origin=$origin;sha=$target;branch='main';dirty=$false}
+  ) | ConvertTo-Json -Depth 4
+  [IO.File]::WriteAllText((Join-Path $root 'projects.json'),$legacy,[Text.UTF8Encoding]::new($false))
+}
 $proof=Join-Path $root "version-gui-acceptance$suffix.json"
 "DBM_CI_GUI_WORKSPACE=$workspace" >> $env:GITHUB_ENV
 "DBM_CI_GUI_EVIDENCE=$proof" >> $env:GITHUB_ENV
