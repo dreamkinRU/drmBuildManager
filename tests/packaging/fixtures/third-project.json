@@ -1,0 +1,32 @@
+{
+  "repository": "example/third-project",
+  "sourceRef": "refs/remotes/origin/main",
+  "target": "x86_64-pc-windows-msvc",
+  "steps": [
+    {
+      "cwd": ".",
+      "operation": "process",
+      "executable": "cargo",
+      "args": [
+        "+1.100.1",
+        "build",
+        "--release",
+        "--locked"
+      ],
+      "verification": "NOT VERIFIED",
+      "source": "Синтетический проект для проверки контракта",
+      "execution": "NOT RUN"
+    }
+  ],
+  "outputs": [
+    {
+      "kind": "desktop",
+      "path": "target/release/third-project.exe",
+      "verification": "NOT VERIFIED",
+      "execution": "NOT RUN"
+    }
+  ],
+  "prerequisites": {
+    "rust": "1.100.1"
+  }
+}
