@@ -1753,15 +1753,107 @@ fn provisioning_fast_path_fails_closed_when_missing_or_mismatched(){
     assert!(!portable_tools_ready_at(&root,true,""));
     std::fs::remove_dir_all(&root).unwrap();
 }
+// Проверяем только необходимость установки. Результат не заменяет проверку
+// фактического PATH сборки, версий и SHA-256 в verify_toolchain.
 #[cfg(windows)]
-fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter,native:bool,node_version:&str)->Result<(),String>{
+fn installed_tools_ready(
+    deps: &Path,
+    path: &std::ffi::OsStr,
+    native: bool,
+    node_version: &str,
+    rust: &str,
+    probe: impl Fn(&Path, &[&str]) -> ProbeResult,
+) -> bool {
+    // Установщик умеет восстанавливать частичный portable Rust. Не обходим его.
+    if rust != "1.100.1" || deps.join("rust").try_exists().unwrap_or(true) { return false; }
+    let find = |name: &str| std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute()).map(|dir| dir.join(name)).find(|p| p.is_file());
+    if find("cargo.exe").is_none() || find("rustc.exe").is_none() { return false; }
+    let Some(rustup) = find("rustup.exe") else { return false; };
+    if native {
+        for (dir, exe) in [("cmake/bin", "cmake.exe"), ("ninja", "ninja.exe")] {
+            if !deps.join(dir).join(exe).is_file() && find(exe).is_none() { return false; }
+        }
+    }
+    if !node_version.is_empty() {
+        let local = deps.join("node/node.exe");
+        let node = if local.is_file() {
+            if !deps.join("node/npm.cmd").is_file() { return false; }
+            local
+        } else {
+            let Some(node) = find("node.exe") else { return false; };
+            if find("npm.cmd").is_none() { return false; }
+            node
+        };
+        let expected = format!("v{}", node_version.trim_start_matches('v'));
+        if probe(&node, &["--version"]) != ProbeResult::Version(expected) { return false; }
+    }
+    // rustup run без --install не устанавливает недостающий toolchain.
+    matches!(probe(&rustup, &["run", rust, "rustc", "--version"]),
+        ProbeResult::Version(v) if v.starts_with(&format!("rustc {rust} ")))
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn installed_tools_require_real_pins_and_preserve_provisioning_fallback() {
+    let root = std::env::temp_dir().join(format!("dbm-installed-{}", std::process::id()));
+    let bin = root.join("bin");
+    let deps = root.join("dependencies");
+    std::fs::create_dir_all(&bin).unwrap();
+    for exe in ["cargo.exe","rustc.exe","rustup.exe","node.exe","npm.cmd","cmake.exe","ninja.exe"] {
+        std::fs::write(bin.join(exe), b"fixture").unwrap();
+    }
+    let path = std::env::join_paths([&bin]).unwrap();
+    let check = |node: &str, rust: &str, answer: ProbeResult| {
+        installed_tools_ready(&deps, &path, true, node, rust, |exe, args| {
+            if exe == bin.join("node.exe").as_path() {
+                assert_eq!(args, ["--version"]);
+                return ProbeResult::Version("v22.23.5".into());
+            }
+            assert_eq!(exe, bin.join("rustup.exe").as_path());
+            assert_eq!(args, ["run", "1.100.1", "rustc", "--version"]);
+            match &answer {
+                ProbeResult::Version(v) => ProbeResult::Version(v.clone()),
+                _ => ProbeResult::TimedOut,
+            }
+        })
+    };
+    let valid = || ProbeResult::Version("rustc 1.100.1 (fixture)".into());
+    let ready = || check("22.23.5", "1.100.1", valid());
+    assert!(ready());
+    assert!(!check("22.23.4", "1.100.1", valid()));
+    assert!(!check("22.23.5", "1.100.2", valid()));
+    assert!(!check("22.23.5", "1.100.1", ProbeResult::TimedOut));
+    assert!(!check("22.23.5", "1.100.1", ProbeResult::Version("rustc 1.100.10 (fixture)".into())));
+    std::fs::remove_file(bin.join("ninja.exe")).unwrap();
+    assert!(!ready());
+    std::fs::create_dir_all(deps.join("ninja")).unwrap();
+    std::fs::write(deps.join("ninja/ninja.exe"), b"fixture").unwrap();
+    assert!(ready());
+    std::fs::create_dir_all(deps.join("rust")).unwrap();
+    assert!(!ready());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter,native:bool,node_version:&str,rust:&str)->Result<(),String>{
     let deps=config_file("dependencies")?;
     std::fs::create_dir_all(&deps).map_err(|e|e.to_string())?;
-    // Only skip provisioning if the entire pinned portable bundle is present.
-    // The full version/SHA/environment verification still runs in verify_toolchain.
     if portable_build_tools_ready(native,node_version){
         report("info","Toolchain: portable bundle present; provisioning subprocess skipped (full verification follows)".into(),0);
         return Ok(())
+    }
+    let probe = |exe:&Path,args:&[&str]| {
+        if state.lock().map_or(true, |s| s.cancel) { return ProbeResult::Missing; }
+        let Some(path) = exe.to_str() else { return ProbeResult::Missing; };
+        probe_version_with_timeout(path, args, Duration::from_secs(3))
+    };
+    let installed = std::env::var_os("PATH").is_some_and(|path|
+        installed_tools_ready(&deps, &path, native, node_version, rust, probe));
+    if state.lock().map_err(|e|e.to_string())?.cancel { return Err("Остановлено пользователем".into()); }
+    if installed {
+        report("info","Toolchain: установленные инструменты найдены. Установка пропущена, далее полная проверка версий и SHA-256.".into(),0);
+        return Ok(());
     }
     let script=include_str!("prepare-build-tools.ps1");
     let mut cmd=Command::new("powershell.exe");
@@ -2254,7 +2346,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     #[cfg(windows)]
     if build.repository.is_some() && !build.steps.iter().any(|s|s.env.contains_key("LIBCLANG_PATH")){
         let node=build.prerequisites.get("nodeVersionFile").map(|file|std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())).transpose()?.unwrap_or_default();
-        prepare_build_tools(&state,&report,!node.trim().is_empty(),node.trim())?;
+        prepare_build_tools(&state,&report,!node.trim().is_empty(),node.trim(),build.prerequisites.get("rust").map_or("",String::as_str))?;
     }
     report("timing",format!("Performance: dependency preparation (without clang) {} ms",profile_started.elapsed().as_millis()),0);
     let clang_started=std::time::Instant::now();
@@ -2263,7 +2355,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
         Some(hint)=>{
             let version=match build.prerequisites.get("nodeVersionFile"){Some(file)=>std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())?,None=>String::new()};
-            prepare_build_tools(&state,&report,true,version.trim())?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
+            prepare_build_tools(&state,&report,true,version.trim(),build.prerequisites.get("rust").map_or("",String::as_str))?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
         None=>None
     };
     report("timing",format!("Performance: clang/dependency preparation {} ms",clang_started.elapsed().as_millis()),0);
@@ -2782,7 +2874,13 @@ fn probe_version_with_timeout(executable:&str,args:&[&str],timeout:Duration)->Pr
         Ok(file)=>file,
         Err(error)=>return ProbeResult::Failed(format!("Не удалось создать временный файл версии: {error}")),
     };
-    let mut child=match Command::new(executable).args(args)
+    let mut command=Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child=match command.args(args)
         .stdout(Stdio::from(file)).stderr(Stdio::null()).spawn(){
         Ok(child)=>child,
         Err(error)=>{

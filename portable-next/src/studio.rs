@@ -20,7 +20,7 @@ pub(crate) const STABLE_FILES:&[&str]=&[
 ];
 
 pub(crate) fn profile_name(id:&str)->String{
-    if id==ID {"Studio v0.1.37 · готовый Runtime".into()}else{id.into()}
+    if id==ID {"Studio v0.1.37 · Stable".into()}else{id.into()}
 }
 
 pub(crate) fn install(folder:&Path)->Result<(),String>{
