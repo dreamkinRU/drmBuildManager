@@ -478,11 +478,6 @@ async function updateVersion(mode='inPlace'){
  lock(true);try{if(!await refreshGitSnapshot())return;}finally{lock(false);}
  const workspace=active.workspace,expectedSha=active.sha,dirty=active.dirty;
  const separate=mode==='separate';
- if(dirty&&!separate){
-  $('localChanges').open=true;
-  const message='Папка не изменена. Сохраните локальные изменения в Git и проверьте ревизии снова либо явно откройте отдельную копию.';
-  hint(message);log(message+' '+workspace);return;
- }
  if(sourceFolder(active)!==active.workspace){hint('Это временная копия. Вернитесь к исходному проекту.');return;}
  if(!separate&&!matchingUpstream(active,checked)){hint('Текущая ветка сохранена. Для другой ревизии явно откройте отдельную копию.');return;}
  updating=true;lock(true);
@@ -490,8 +485,17 @@ async function updateVersion(mode='inPlace'){
   const target=await invoke('resolve_project_revision',{workspace,target:checked.sha});
   if(target!==checked.sha)throw Error('Целевая ревизия изменилась. Проверьте новые ревизии ещё раз.');
   if(target===expectedSha){await refreshProfiles(selectedProfile);log('Git update: already at '+target);hint('Уже установлена актуальная версия '+target.slice(0,12)+'.');return;}
+  if(dirty&&!separate){
+   const matches=await invoke('check_staged_update',{workspace,expectedSha,target,targetRef:checked.ref});
+   if(!matches){
+    $('localChanges').open=true;
+    const message='Папка не изменена: локальные изменения не совпадают с целевой ревизией. Сохраните их в Git и проверьте ревизии снова либо явно откройте отдельную копию.';
+    hint(message);log(message+' '+workspace+' · '+(active.changedPaths||[]).join('; '));return;
+   }
+   log('Git: добавленные локальные файлы уже совпадают с целевой ревизией; доступно безопасное обновление на месте.');
+  }
   const action=separate?'Временно открыть отдельную чистую рабочую копию в Builder':'Обновить текущую папку и ветку (только fast-forward)';
-  const preservation=separate?'Исходная папка '+displayPath(workspace)+' останется без изменений. При перезапуске откроется исходный проект.':'Папка и ветка останутся прежними.';
+  const preservation=separate?'Исходная папка '+displayPath(workspace)+' останется без изменений. При перезапуске откроется исходный проект.':'Папка и ветка останутся прежними.'+(dirty?' Добавленные файлы уже совпадают с целевой ревизией и будут приняты Git без потери содержимого.':'');
   const compatible=availableProfiles.some(p=>p.sourceSha?.toLowerCase()===target.toLowerCase());
   if(!window.confirm(action+' с '+expectedSha.slice(0,12)+' на '+target+formatRevisionVersion(checked.version)+'? '+preservation+(compatible?'':' Для этой ревизии пока нет профиля сборки; исходники можно обновить, но сборка будет заблокирована.')))return;
   const preferred=selectedProfile;
@@ -619,6 +623,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'){hideTooltip();close
  * Activated by Rust only when CI=true and a local Git fixture is supplied. */
 window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
  const versionCase=window.__DBM_CI_VERSION_CASE===true;
+ const matchingStagedCase=window.__DBM_CI_MATCHING_STAGED_CASE===true;
  const proof={pass:false,scenario:versionCase?'native-version-manager-git-update-build':'native-webview-git-profile-build-launch-events',workspace};
  const until=async(predicate,label,timeout=90000)=>{
   const deadline=Date.now()+timeout;
@@ -645,7 +650,7 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   }
   if(versionCase){
     const original=await invoke('inspect_project',{workspace});
-    if(original.dirty){
+    if(original.dirty&&!matchingStagedCase){
       const recovered=await invoke('list_projects');
       if(recovered.length!==2||!recovered.some(p=>sameWorkspace(p.workspace,workspace))||recovered.some(p=>/[\\/]worktrees[\\/]/i.test(p.workspace)))throw Error('Legacy project recovery failed');
       proof.recoveredProjects=recovered.map(p=>p.workspace);
@@ -683,8 +688,8 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
       proof.oneClickEnabled=!$('updateProject').disabled;
       proof.oneClickLabel=$('updateProject').textContent;
       if(!proof.oneClickEnabled||proof.oneClickLabel!=='Обновить рабочую копию')throw new Error('Dashboard working-copy update button unavailable');
-      const updateButton=active.dirty?$('openCopy'):$('updateProject');
-      if(active.dirty){
+      const updateButton=active.dirty&&!matchingStagedCase?$('openCopy'):$('updateProject');
+      if(active.dirty&&!matchingStagedCase){
        $('updateProject').click();
        await until(()=>!busy&&!updating&&$('localChanges').open,'dirty in-place guard',70000);
        if(active.workspace!==workspace||active.sha!==before||updateButton.hidden||updateButton.disabled)throw Error('Dirty source guard failed');
@@ -708,7 +713,11 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
     proof.confirmations=confirms;proof.cancelConfirmations=cancelConfirmations;
     proof.after={sha:active.sha,branch:active.branch,dirty:active.dirty};
     proof.buildWorkspace=displayPath(active.workspace);
-    if(proof.before.dirty){const original=await invoke('inspect_project',{workspace});proof.originalAfter={sha:original.sha,branch:original.branch,dirty:original.dirty};if(original.sha!==before||original.branch!==proof.before.branch||!original.dirty||active.workspace===original.workspace)throw new Error('Original dirty workspace not preserved');}
+    if(proof.before.dirty&&!matchingStagedCase){const original=await invoke('inspect_project',{workspace});proof.originalAfter={sha:original.sha,branch:original.branch,dirty:original.dirty};if(original.sha!==before||original.branch!==proof.before.branch||!original.dirty||active.workspace===original.workspace)throw new Error('Original dirty workspace not preserved');}
+    if(matchingStagedCase){
+      proof.matchingStagedAccepted=proof.before.dirty&&!active.dirty&&sameWorkspace(active.workspace,workspace)&&active.branch==='main'&&active.sha===target;
+      if(!proof.matchingStagedAccepted)throw Error('Matching staged addition did not update original main');
+    }
     proof.profileAfter=selectedProfile;
     proof.postUpdateCompatible=availableProfiles.some(v=>v.compatible&&v.sourceSha===target);
     proof.cardsAfter=[...$('versionCards').querySelectorAll('.version-card strong')].map(e=>e.textContent);

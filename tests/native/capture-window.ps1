@@ -1,6 +1,6 @@
 param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Evidence)
 $ErrorActionPreference='Stop'
-$stem=if ($env:DBM_CI_DIRTY_CASE -eq 'true') {'dirty-worktree-native'} elseif ($env:DBM_CI_VERSION_CASE -eq 'true') {'version-manager-native'} else {'native-window'}
+$stem=if ($env:DBM_CI_DIRTY_CASE -eq 'true') {'dirty-worktree-native'} elseif ($env:DBM_CI_MATCHING_STAGED_CASE -eq 'true') {'matching-staged-native'} elseif ($env:DBM_CI_VERSION_CASE -eq 'true') {'version-manager-native'} else {'native-window'}
 $png=Join-Path (Resolve-Path $Evidence).Path "$stem.png"
 $meta=Join-Path $Evidence "$stem-evidence.json"
 $old=$env:DBM_CI_CAPTURE
@@ -186,6 +186,11 @@ try {
           $env:DBM_CI_RESTART_CHECK=$null
         }
 
+      }elseif ($env:DBM_CI_MATCHING_STAGED_CASE -eq 'true'){
+        $original=$env:DBM_CI_GUI_WORKSPACE
+        if(!$gui.matchingStagedAccepted -or $sha -ne $gui.after.sha -or $gui.after.branch -ne 'main' -or $gui.buildWorkspace -ne $original){throw 'Matching staged update did not preserve original main'}
+        if((Get-Content (Join-Path $original 'docs/quality/UI_ACCEPTANCE_v0.1.23.ps1') -Raw) -ne 'identical acceptance script'){throw 'Matching staged file bytes changed'}
+        if(@(& git -C $original worktree list --porcelain | Where-Object { $_ -like 'worktree *' }).Count -ne 1){throw 'Matching staged update created worktree'}
       }elseif ($sha -ne $gui.after.sha) { throw 'Git HEAD does not match GUI evidence' }
     }
     Write-Host "GUI acceptance PASS: $($gui.project.name) / profile $($gui.profile.id) / $($gui.progress)"

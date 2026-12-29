@@ -322,6 +322,17 @@ jobs:
         if: steps.scope.outputs.regression == 'true'
         shell: pwsh
         run: ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Real update button absorbs matching staged upstream addition
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: |
+          ./tests/native/prepare-version-fixture.ps1 -Evidence portable-dist -MatchingStaged
+          $env:DBM_CI_GUI_WORKSPACE=(Resolve-Path portable-dist/version-workspace-matching-staged).Path
+          $env:DBM_CI_GUI_EVIDENCE=(Join-Path (Resolve-Path portable-dist).Path 'version-gui-acceptance-matching-staged.json')
+          $env:DBM_CI_VERSION_CASE='true'
+          $env:DBM_CI_DIRTY_CASE='false'
+          $env:DBM_CI_MATCHING_STAGED_CASE='true'
+          ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Capture layout preview (static browser render)
         if: steps.scope.outputs.regression == 'true'
         continue-on-error: true

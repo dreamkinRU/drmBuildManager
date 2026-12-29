@@ -1,7 +1,8 @@
-param([Parameter(Mandatory=$true)][string]$Evidence,[switch]$Dirty)
+param([Parameter(Mandatory=$true)][string]$Evidence,[switch]$Dirty,[switch]$MatchingStaged)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path $Evidence).Path
-$suffix=if($Dirty){'-dirty'}else{''}
+if($Dirty -and $MatchingStaged){throw 'Choose exactly one dirty fixture type'}
+$suffix=if($Dirty){'-dirty'}elseif($MatchingStaged){'-matching-staged'}else{''}
 $origin=Join-Path $root "version-origin$suffix.git"
 $workspace=Join-Path $root "version-workspace$suffix"
 $source=Join-Path $root "version-source$suffix"
@@ -29,6 +30,16 @@ fn main(){
   std::fs::write(here.parent().unwrap().join("gui-fixture-launched.txt"),"launched").unwrap();
 }
 '@,[Text.UTF8Encoding]::new($false))
+if($MatchingStaged){
+  $rel='docs/quality/UI_ACCEPTANCE_v0.1.23.ps1'
+  foreach($dir in @($source,$workspace)){
+    $file=Join-Path $dir $rel
+    New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
+    [IO.File]::WriteAllText($file,'identical acceptance script',[Text.UTF8Encoding]::new($false))
+    & git -C $dir add -- $rel
+    if($LASTEXITCODE){throw 'matching staged fixture could not be staged'}
+  }
+}
 & git -C $source add main.rs
 & git -C $source commit -m 'Recommended compilable version'
 if($LASTEXITCODE) {throw 'new commit failed'}
@@ -88,4 +99,5 @@ $proof=Join-Path $root "version-gui-acceptance$suffix.json"
 "DBM_CI_GUI_EVIDENCE=$proof" >> $env:GITHUB_ENV
 "DBM_CI_VERSION_CASE=true" >> $env:GITHUB_ENV
 "DBM_CI_DIRTY_CASE=$($Dirty.IsPresent.ToString().ToLowerInvariant())" >> $env:GITHUB_ENV
+"DBM_CI_MATCHING_STAGED_CASE=$($MatchingStaged.IsPresent.ToString().ToLowerInvariant())" >> $env:GITHUB_ENV
 Write-Host "Version fixture: $old -> $target; origin $origin"

@@ -477,6 +477,42 @@ async fn resolve_project_revision(workspace:String,target:String)->Result<String
         resolve_revision(root,&target,is_sha)
     }).await.map_err(|e|e.to_string())?
 }
+// Only staged additions already present with exactly the same Git blob and mode
+// in the checked target can become clean by fast-forward. Do not ignore tracked
+// modifications, unknown untracked files, unstaged changes or merge conflicts.
+fn staged_additions_match_target(root:&Path,origin:&str,target:&str)->Result<bool,String>{
+    if !revision_is_sha(target)?{return Ok(false)}
+    let untracked=git(root,&["ls-files","-z","--others","--exclude-standard"])?;
+    if !unexpected_generated_paths(origin,&untracked).is_empty(){return Ok(false)}
+    if !git(root,&["diff","--name-only","-z","--no-ext-diff","--ignore-submodules=none","--"])?.is_empty(){return Ok(false)}
+    let staged=git(root,&["diff","--cached","--name-status","-z","--no-renames","--no-ext-diff","--ignore-submodules=none","HEAD","--"])?;
+    if staged.is_empty(){return Ok(false)}
+    let mut fields=staged.split_terminator('\0');
+    let mut paths=Vec::new();
+    while let Some(status)=fields.next(){
+        let path=fields.next().ok_or("Некорректный список изменений Git")?;
+        if status!="A"||path.is_empty()||path.contains('\u{fffd}'){return Ok(false)}
+        paths.push(format!(":(literal){path}"));
+    }
+    // Compare index entries to the target, not filesystem filenames alone.
+    // Git diff also compares modes. Any nonzero result/error denies the exception.
+    let mut args=vec!["diff","--cached","--quiet","--no-ext-diff","--ignore-submodules=none",target,"--"];
+    args.extend(paths.iter().map(String::as_str));
+    Ok(git(root,&args).is_ok())
+}
+#[tauri::command]
+async fn check_staged_update(workspace:String,expected_sha:String,target:String,target_ref:String)->Result<bool,String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let p=inspect(workspace)?;
+        let root=Path::new(&p.workspace);
+        if p.sha!=expected_sha||!p.dirty||p.branch=="HEAD"||target_ref.strip_prefix("refs/remotes/origin/")!=Some(p.branch.as_str())||target==p.sha{
+            return Ok(false)
+        }
+        if !revision_is_sha(&target)?||resolve_revision(root,&target_ref,false)?!=target{return Ok(false)}
+        if git(root,&["merge-base","--is-ancestor",&p.sha,&target]).is_err(){return Ok(false)}
+        staged_additions_match_target(root,&p.origin,&target)
+    }).await.map_err(|e|e.to_string())?
+}
 // For an explicitly checked upstream of the current branch, preserve its
 // identity. A diverged branch is never silently detached or reset.
 fn update_clean_checkout(root:&Path,branch:&str,current_sha:&str,resolved:&str,target_ref:Option<&str>)->Result<(),String>{
@@ -528,6 +564,55 @@ fn revision_version_and_clean_branch_update_are_commit_bound(){
     assert_eq!(git(&root,&["rev-parse","--abbrev-ref","HEAD"]).unwrap(),"main");
     std::fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn staged_already_in_upstream_can_fast_forward_without_worktree(){
+    let root=std::env::temp_dir().join(format!("dbm-staged-upstream-{}",std::process::id()));
+    let _=std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("docs/quality")).unwrap();
+    git(&root,&["init","-b","main"]).unwrap();
+    git(&root,&["config","user.name","Fixture"]).unwrap();
+    git(&root,&["config","user.email","fixture@example.invalid"]).unwrap();
+    std::fs::write(root.join("tracked.txt"),b"base").unwrap();
+    git(&root,&["add","."]).unwrap();
+    git(&root,&["commit","-m","old"]).unwrap();
+    let old=git(&root,&["rev-parse","HEAD"]).unwrap();
+    git(&root,&["switch","-c","future"]).unwrap();
+    let rel="docs/quality/UI_ACCEPTANCE_v0.1.23.ps1";
+    std::fs::write(root.join(rel),b"same script").unwrap();
+    git(&root,&["add",rel]).unwrap();
+    git(&root,&["commit","-m","upstream acceptance script"]).unwrap();
+    let target=git(&root,&["rev-parse","HEAD"]).unwrap();
+    git(&root,&["update-ref","refs/remotes/origin/main",&target]).unwrap();
+    git(&root,&["switch","main"]).unwrap();
+    std::fs::create_dir_all(root.join("docs/quality")).unwrap();
+    std::fs::write(root.join(rel),b"local divergent script").unwrap();
+    git(&root,&["add",rel]).unwrap();
+    let origin="https://github.com/dreamkinRU/drmLLMstudio.git";
+    assert!(!staged_additions_match_target(&root,origin,&target).unwrap());
+    std::fs::write(root.join(rel),b"same script").unwrap();
+    git(&root,&["add",rel]).unwrap();
+    std::fs::write(root.join(rel),b"unstaged edit").unwrap();
+    assert!(!staged_additions_match_target(&root,origin,&target).unwrap());
+    std::fs::write(root.join(rel),b"same script").unwrap();
+    std::fs::write(root.join("notes.txt"),b"untracked user data").unwrap();
+    assert!(!staged_additions_match_target(&root,origin,&target).unwrap());
+    std::fs::remove_file(root.join("notes.txt")).unwrap();
+    std::fs::write(root.join("tracked.txt"),b"changed tracked file").unwrap();
+    git(&root,&["add","tracked.txt"]).unwrap();
+    assert!(!staged_additions_match_target(&root,origin,&target).unwrap());
+    git(&root,&["restore","--source=HEAD","--staged","--worktree","--","tracked.txt"]).unwrap();
+    assert!(inspect(root.to_string_lossy().into_owned()).unwrap().dirty);
+    assert!(staged_additions_match_target(&root,origin,&target).unwrap());
+    let worktrees=git(&root,&["worktree","list","--porcelain"]).unwrap();
+    update_clean_checkout(&root,"main",&old,&target,Some("refs/remotes/origin/main")).unwrap();
+    assert_eq!(git(&root,&["rev-parse","HEAD"]).unwrap(),target);
+    assert_eq!(git(&root,&["rev-parse","--abbrev-ref","HEAD"]).unwrap(),"main");
+    let after_worktrees=git(&root,&["worktree","list","--porcelain"]).unwrap();
+    assert_eq!(after_worktrees.lines().filter(|l|l.starts_with("worktree ")).collect::<Vec<_>>(),worktrees.lines().filter(|l|l.starts_with("worktree ")).collect::<Vec<_>>());
+    assert_eq!(std::fs::read(root.join(rel)).unwrap().as_slice(),b"same script");
+    assert!(!inspect(root.to_string_lossy().into_owned()).unwrap().dirty);
+    std::fs::remove_dir_all(root).unwrap();
+}
 #[tauri::command]
 async fn update_project(workspace:String,expected_sha:String,target:String,confirmed:bool,expected_dirty:Option<bool>,target_ref:Option<String>,allow_worktree:Option<bool>,state:tauri::State<'_,AppState>)->Result<Project,String>{
     if !confirmed{return Err("Требуется подтверждение обновления".into())}
@@ -552,7 +637,9 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         }
         let current=inspect(p.workspace.clone())?;
         if current.dirty!=p.dirty||current.sha!=expected_sha||current.branch!=p.branch||current.origin!=p.origin{return Err(format!("Рабочая копия изменилась во время получения данных. Изменённые пути: {}",current.changed_paths.join("; ")))}
-        if current.dirty && !separate{return Err(format!("Есть локальные изменения (первые 10 путей): {}",current.changed_paths.join("; ")))}
+        if current.dirty && !separate && !staged_additions_match_target(root,&current.origin,&resolved)?{
+            return Err(format!("Есть локальные изменения, не совпадающие с целевой ревизией (первые 10 путей): {}",current.changed_paths.join("; ")))
+        }
         let updated=if separate {
             // Never stash, reset, clean or switch a checkout containing local work.
             std::fs::create_dir_all(&parent).map_err(|e|e.to_string())?;
@@ -3506,10 +3593,11 @@ fn main(){
                         let workspace=workspace.to_string_lossy().to_string();
                         std::thread::spawn(move||{
                             std::thread::sleep(Duration::from_secs(5));
-                            let script=format!("{}{}{}window.__DBM_CI_AUTORUN?.({{workspace:{},requestedProfile:{}}});",
+                            let script=format!("{}{}{}{}window.__DBM_CI_AUTORUN?.({{workspace:{},requestedProfile:{}}});",
                                 if std::env::var("DBM_CI_WARM_PAIR").as_deref()==Ok("1"){"window.__DBM_CI_WARM_PAIR=true;"}else{""},
                                 if std::env::var("DBM_CI_VERSION_CASE").as_deref()==Ok("true"){"window.__DBM_CI_VERSION_CASE=true;"}else{""},
                                 if std::env::var("DBM_CI_RESTART_CHECK").as_deref()==Ok("true"){"window.__DBM_CI_RESTART_CHECK=true;"}else{""},
+                                if std::env::var("DBM_CI_MATCHING_STAGED_CASE").as_deref()==Ok("true"){"window.__DBM_CI_MATCHING_STAGED_CASE=true;"}else{""},
                                 serde_json::to_string(&workspace).unwrap_or_else(|_|"null".to_string()),
                                 serde_json::to_string(&std::env::var("DBM_CI_GUI_PROFILE").unwrap_or_default()).unwrap_or_else(|_|"null".to_string()));
                             if let Err(error)=window.eval(&script){
@@ -3524,7 +3612,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,cleanup_service_projects,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,check_staged_update,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,cleanup_service_projects,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]

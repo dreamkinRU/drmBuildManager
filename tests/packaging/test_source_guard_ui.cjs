@@ -11,7 +11,7 @@ const latestSha = 'b'.repeat(40);
 const project = {workspace:'G:\\Mega\\git\\drmLLMstudio', origin:'https://github.com/dreamkinRU/drmLLMstudio.git', sha, branch:'main', dirty:false, commitDate:'2026-12-24T18:40:00Z', version:'0.1.18'};
 const profile = {id:'drmllmstudio', name:'drmllmstudio', sourceSha:sha, compatible:true, steps:12};
 
-function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait, available=[profile],saved=[],storage=new Map(),byPath=null,updateReply=null}={}) {
+function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait, available=[profile],saved=[],storage=new Map(),byPath=null,updateReply=null,stagedMatches=false}={}) {
   const calls = [], confirmations = [], nodes = new Map(), events = new Map();
   class Element {
     constructor(){this.textContent='';this.value='';this.dataset={};this.style={};this.options=[];this.children=[];this.classList={toggle(){}};}
@@ -28,10 +28,11 @@ function harness({current=project, confirm=false, startError, inspectError, upda
       core:{async invoke(name,args){calls.push({name,args});
         switch(name){
           case 'inspect_project': if(inspectError)throw Error(inspectError);return {...(byPath?.get(args.workspace)||current)};
+          case 'check_staged_update': return stagedMatches;
           case 'resolve_project_revision': if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return args.target;
           case 'check_build_remote_main': throw Error('Network calls forbidden in local build');
           case 'start_build': if(startError)throw Error(startError);return;
-          case 'update_project': if(updateError)throw Error(updateError);if(updateReply)return {...updateReply};current={...current,sha:args.target,workspace:args.expectedDirty?'G:\\worktrees\\studio':current.workspace,branch:args.expectedDirty?'HEAD':current.branch,version:args.target===latestSha?'0.1.38':current.version,dirty:false};return {...current};
+          case 'update_project': if(updateError)throw Error(updateError);if(updateReply)return {...updateReply};current={...current,sha:args.target,workspace:args.allowWorktree?'G:\\worktrees\\studio':current.workspace,branch:args.allowWorktree?'HEAD':current.branch,version:args.target===latestSha?'0.1.38':current.version,dirty:false};return {...current};
           case 'git_revisions': return ['refs/remotes/origin/main'];
           case 'sync_release_profile': return 'fixture';
           case 'latest_remote_revision': return {ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z',version:'0.1.38'};
@@ -298,6 +299,24 @@ test('Обычное обновление изменённой папки не �
  assert.equal(h.confirmations.length,0);
  await h.get('openCopy').onclick();
  assert.equal(h.calls.find(c=>c.name==='update_project').args.allowWorktree,true);
+});
+test('Совпадающий добавленный файл обновляется в исходном main без worktree',async()=>{
+ const original={...project,dirty:true,changedPaths:['A docs/quality/UI_ACCEPTANCE_v0.1.23.ps1']};
+ const h=harness({current:original,confirm:true,stagedMatches:true});h.seed();
+ await h.get('sourceSync').onclick();
+ await h.get('updateProject').onclick();
+ const check=h.calls.find(c=>c.name==='check_staged_update');
+ const update=h.calls.find(c=>c.name==='update_project');
+ assert.equal(check.args.workspace,original.workspace);
+ assert.equal(check.args.target,latestSha);
+ assert.equal(update.args.allowWorktree,false);
+ assert.equal(update.args.expectedDirty,true);
+ assert.equal(h.run('active.workspace'),original.workspace);
+ assert.equal(h.run('active.branch'),'main');
+ assert.equal(h.run('active.sha'),latestSha);
+ assert.equal(h.run('active.dirty'),false);
+ assert.equal(h.confirmations.length,1);
+ assert.match(h.confirmations[0],/совпадают с целевой ревизией/);
 });
 test('История переживает перезапуск, привязана к папке и origin и не разрешает обновление',async()=>{
  const h=harness();h.seed();
