@@ -584,7 +584,7 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         };
         if updated.sha!=resolved||updated.dirty{return Err("Результат не соответствует подтверждённому SHA или рабочая копия изменена.".into())}
         if !separate {
-            if !same_workspace(Path::new(&updated.workspace),root){return Err("Обновление изменило путь рабочей папки".into())}
+            if !same_workspace(Path::new(&updated.workspace),root)||updated.branch!=p.branch{return Err("Обновление изменило путь или ветку рабочей папки".into())}
             let _registry=PROJECTS_LOCK.lock().map_err(|e|e.to_string())?;
             let mut list=read_project_entries()?;
             if let Some(entry)=list.iter_mut().find(|v|same_workspace(Path::new(&v.workspace),root)){*entry=updated.clone();}
@@ -753,7 +753,7 @@ fn app_build_timestamp()->u64{option_env!("DBM_BUILD_TIMESTAMP").and_then(|v|v.p
 static PROJECTS_LOCK:Mutex<()>=Mutex::new(());
 fn path_identity(path:&Path)->String{
     let p=path.canonicalize().unwrap_or_else(|_|path.to_path_buf());
-    external_path(&p).to_string_lossy().replace('/','\\').to_lowercase()
+    external_path(&p).to_string_lossy().replace('/',"\\").to_lowercase()
 }
 fn same_workspace(a:&Path,b:&Path)->bool{path_identity(a)==path_identity(b)}
 fn managed_workspace(path:&Path,parent:&Path)->bool{
