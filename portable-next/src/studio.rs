@@ -101,12 +101,12 @@ pub(crate) fn verify_asset_038(path:&Path,sha:Option<&String>)->Result<(),String
     verify_asset_release(path,sha,PIN_038,SHA_038,TAG_038)
 }
 
-fn verify_asset_release(path:&Path,sha:Option<&String>,pin_bytes:&[u8],sha:&str,tag:&str)->Result<(),String>{
+fn verify_asset_release(path:&Path,sha:Option<&String>,pin_bytes:&[u8],source_sha:&str,tag:&str)->Result<(),String>{
     let pin:serde_json::Value=serde_json::from_slice(pin_bytes).map_err(|e|e.to_string())?;
     let name=path.file_name().and_then(|v|v.to_str()).ok_or("Недопустимое имя файла")?;
     let asset=&pin["assets"][name];
     let meta=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;
-    if pin["tag"]!=tag || pin["sourceSha"]!=sha || !meta.is_file() || meta.len()==0 ||
+    if pin["tag"]!=tag || pin["sourceSha"]!=source_sha || !meta.is_file() || meta.len()==0 ||
         asset["size"].as_u64()!=Some(meta.len()) || sha.is_none() ||
         asset["sha256"].as_str()!=sha.map(String::as_str) {
         return Err(format!("Повреждение Runtime {tag} — {name}"))
