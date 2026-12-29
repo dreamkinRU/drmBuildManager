@@ -1,6 +1,7 @@
 const $=id=>document.getElementById(id);
 const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
 let remoteTarget=null,remoteWorkspace='',appRunning=false,releaseAvailable=false,settingsWrite=Promise.resolve();
+let clickStarted=0,measurement=null;
 let buildCacheEvidence={cached:0,skipped:0};const recentBuildOutcomes=[];
 const folderStates=new Map();let profiles=[],active=null,settings={theme:'dark',outputDirectory:'',closeOnSuccess:false,nativeJobs:0,productionBuild:false,previewUpdates:false},busy=false,building=false,lastStep=0,outputInfo=null,lastResult='Ожидание',availableProfiles=[],selectedProfile='',profileError='',buildStartedAt=0,buildFinishedAt=0,stopRequested=false,stepTimings=[],updating=false,appUpdating=false,gitStatusError='';
 function name(path){return (path||'').split(/[\\/]/).filter(Boolean).pop()||path;}
@@ -80,7 +81,7 @@ function renderBuildIntelligence(){
  if(!summary||!list)return;
  if(!recentBuildOutcomes.length){summary.textContent='Фактические данные появятся после завершённой операции. Прогноз без измерений не строится.';return;}
  const last=recentBuildOutcomes[0];
- summary.textContent=last.result+' · '+last.elapsedMs+' мс от запроса до события завершения · SHA cache hits: '+last.cached+' · пропущено: '+last.skipped+'. Время готовности окна Studio отдельно не измерено.';
+ summary.textContent=last.result+' · '+last.elapsedMs+' мс от запроса до события завершения · SHA cache hits: '+last.cached+' · пропущено: '+last.skipped+'. Подготовка до команды '+(last.measure?.preparationMs??'—')+' мс · профиль '+(last.measure?.profileMs??'—')+' мс · от клика до окна '+(last.measure?.windowMs??'нет замера')+(last.measure?.windowMs!=null?' мс':'')+(last.measure?.ninja.length?' · '+last.measure.ninja.join(' · '):'');
  list.replaceChildren();
  for(const outcome of recentBuildOutcomes){
   const item=document.createElement('p');
@@ -89,11 +90,27 @@ function renderBuildIntelligence(){
  }
 }
 function recordBuildOutcome(result){
- recentBuildOutcomes.unshift({result,elapsedMs:Math.max(0,buildFinishedAt-buildStartedAt),cached:buildCacheEvidence.cached,skipped:buildCacheEvidence.skipped});
+ recentBuildOutcomes.unshift({result,measure:measurement,elapsedMs:Math.max(0,buildFinishedAt-buildStartedAt),cached:buildCacheEvidence.cached,skipped:buildCacheEvidence.skipped});
  if(recentBuildOutcomes.length>5)recentBuildOutcomes.length=5;
  renderBuildIntelligence();
 }
 
+
+async function observeWindow(sample){
+ const limit=Date.now()+30000;
+ while(measurement===sample&&Date.now()<limit){
+  let visible;
+  try{visible=await invoke('launched_window_visible');}catch{return;}
+  if(visible==null||measurement!==sample)return;
+  if(visible){
+   sample.windowMs=Math.max(0,Date.now()-sample.click);
+   log('Первое видимое окно Studio через '+sample.windowMs+' мс от клика');
+   renderBuildIntelligence();
+   return;
+  }
+  await new Promise(resolve=>setTimeout(resolve,80));
+ }
+}
 
 async function refreshReleaseChannels(){
  const button=$('releaseChannelRefresh'),status=$('releaseChannelStatus');
@@ -351,7 +368,7 @@ async function inspect(save=false){const workspace=$('workspace').value.trim();i
 async function loadProject(workspace){if(busy||building)return;$('workspace').value=workspace;await inspect(false);await refreshFolders();navigate('projects');}
 async function browse(){if(busy||building)return;try{const workspace=await invoke('choose_workspace');if(workspace){$('workspace').value=workspace;navigate('projects');await inspect(true);await refreshFolders();}}catch(e){log('Ошибка диалога: '+String(e));}}
 async function chooseOutput(){try{const output=await invoke('choose_output');if(output)$('output').value=output;}catch(e){$('settingsHint').textContent=String(e);}}
-async function runBuild(launch=true){if(!active||!compatibleProfile()||active.dirty||profileError||gitStatusError||building||busy||updating||appUpdating||appRunning)return;building=true;stopRequested=false;buildStartedAt=Date.now();buildFinishedAt=0;stepTimings=[];buildCacheEvidence={cached:0,skipped:0};lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildCurrentOperation').textContent='Подготовка · '+name(active.workspace);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile+' · SHA '+active.sha+formatRevisionVersion(active.version));$('stepLabel').textContent='Проверка среды';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch,expectedSha:active.sha});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;buildFinishedAt=Date.now();lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));await reconcileBuildError();render();navigate('build');}}
+async function runBuild(launch=true){if(!active||!selectedProfile||profileError||building||busy||updating||appUpdating||appRunning)return;building=true;stopRequested=false;buildStartedAt=Date.now();measurement={click:clickStarted||buildStartedAt,preparationMs:Math.max(0,buildStartedAt-(clickStarted||buildStartedAt)),profileMs:null,windowMs:null,ninja:[],watchWindow:launch&&selectedProfile.startsWith('drmllmstudio')};buildFinishedAt=0;stepTimings=[];buildCacheEvidence={cached:0,skipped:0};lastResult='Запуск сборки';lastStep=0;navigate('build');$('buildCurrentOperation').textContent='Подготовка · '+name(active.workspace);$('buildStatus').textContent='Подготовка сборки…';log('Запрос сборки: '+active.workspace+' · '+selectedProfile+' · SHA '+active.sha+formatRevisionVersion(active.version));$('stepLabel').textContent='Проверка среды';$('overviewProgress').style.width='3%';refreshBuildClock();render();try{await invoke('start_build',{workspace:active.workspace,profileId:selectedProfile,launch:launch,expectedSha:active.sha});log('Команда принята движком; ожидаем события компилятора.');render();}catch(e){building=false;buildFinishedAt=Date.now();lastResult='Ошибка запуска';$('buildCurrentOperation').textContent='Ошибка: '+String(e);log('Запуск не удался: '+String(e));await reconcileBuildError();render();navigate('build');}}
 async function stopBuild(){if(!building){if(appRunning){try{await invoke('stop_launched_app');appRunning=false;render();log('Запущенное приложение остановлено');}catch(e){log(String(e));}}return;}if(stopRequested)return;stopRequested=true;$('buildCurrentOperation').textContent='Останавливаем текущий процесс и дочерние процессы…';render();try{await invoke('stop_build');log('Запрошена остановка процесса; ожидаем завершения Job Object.');}catch(e){stopRequested=false;log('Ошибка Stop: '+String(e));$('buildCurrentOperation').textContent='Ошибка остановки: '+String(e);render();}}
 function applyTheme(){document.documentElement.dataset.theme=settings.theme==='system'?'dark':settings.theme;}
 async function saveSettings(){settings={theme:$('theme').value,outputDirectory:$('output').value.trim(),closeOnSuccess:$('closeOnSuccess').checked,nativeJobs:Number($('nativeJobs').value),productionBuild:$('productionBuild').checked,previewUpdates:$('previewUpdates').checked};try{await invoke('save_settings',{settings});applyTheme();$('settingsHint').textContent='Настройки сохранены.';}catch(e){$('settingsHint').textContent=String(e);}}
@@ -396,7 +413,7 @@ $('quickUpdate').onclick=updateVersion;
 $('overviewInspect').onclick=()=>active&&loadProject(active.workspace).then(()=>navigate('overview'));
 $('overviewBuildOnly').onclick=()=>buildWithUpdate(false);
 $('overviewStop').onclick=stopBuild;$('overviewLogs').onclick=()=>setFullLog($('details').hidden);
-$('buildProfileSelect').onchange=e=>{selectedProfile=e.target.value;profileError='';const p=availableProfiles.find(p=>p.id===selectedProfile);if(p&&!p.compatible)profileError='Профиль привязан к другой ревизии проекта.';refreshOutput();render();};
+$('buildProfileSelect').onchange=e=>{selectedProfile=e.target.value;profileError='';remoteTarget=null;remoteWorkspace='';$('revisionChoice').value='';const p=availableProfiles.find(p=>p.id===selectedProfile);if(p&&!p.compatible)profileError='Профиль привязан к другой ревизии проекта.';refreshOutput();render();};
 async function removeListedProject(workspace){if(busy||building||updating||appUpdating||appRunning)return;const dialog=$('removeDialog');$('removeName').textContent=name(workspace);dialog.returnValue='cancel';const accepted=await new Promise(resolve=>{dialog.addEventListener('close',()=>resolve(dialog.returnValue==='accept'),{once:true});dialog.showModal();});if(!accepted||busy||building||updating||appUpdating||appRunning)return;lock(true);try{profiles=await invoke('remove_project',{workspace});folderStates.delete(workspace);log('Удалён из списка: '+workspace);if(active?.workspace===workspace){active=null;remoteTarget=null;remoteWorkspace='';outputInfo=null;availableProfiles=[];selectedProfile='';profileError='';$('workspace').value='';lastResult='Ожидание';for(const id of ['title','branch','sha','origin'])$(id).textContent='—';status('Не выбран');}closeRepoPicker();render();}catch(e){log(String(e));}finally{lock(false);}}
 function closeRepoPicker(){$('repoOptions').hidden=true;$('repoTrigger').setAttribute?.('aria-expanded','false');}
 function renderRepoPicker(){const list=$('repoOptions'),trigger=$('repoTrigger');trigger.textContent=(active?name(active.workspace):'Выберите проект')+' ▾';trigger.disabled=busy||building||updating||appUpdating||appRunning;if(trigger.disabled)closeRepoPicker();list.replaceChildren();for(const p of profiles){const row=document.createElement('div');row.className='repo-row';const choose=document.createElement('button');choose.className='secondary repo-select';choose.textContent=name(p.workspace);choose.dataset.tooltip=p.workspace;choose.onclick=()=>{closeRepoPicker();loadProject(p.workspace);};const remove=document.createElement('button');remove.className='repo-delete';remove.textContent='';remove.className+=' trash-icon';remove.dataset.tooltip='Удалить из списка (файлы останутся)';remove.setAttribute?.('aria-label','Удалить '+name(p.workspace)+' из списка');remove.onclick=()=>removeListedProject(p.workspace);row.append(choose,remove);list.append(row);}const add=document.createElement('button');add.className='secondary';add.textContent='＋ Новый проект';add.onclick=()=>{closeRepoPicker();browse();};list.append(add);}
@@ -422,6 +439,13 @@ async function init(){
   const listen=window.__TAURI__.event?.listen;
   if(listen)await listen('builder-event',async({payload:e})=>{
    log(e.message);
+    if(measurement&&building){
+     const ms=e.message.match(/^Performance: complete profile (\d+) ms$/);
+     if(ms&&e.kind==='timing')measurement.profileMs=Number(ms[1]);
+     if(e.kind==='ninja')measurement.ninja.push(e.message);
+     if(e.kind==='step'&&measurement.firstStepMs==null)measurement.firstStepMs=Date.now()-measurement.click;
+     if(e.kind==='info'&&e.message.startsWith('Запущен ')&&measurement.watchWindow)void observeWindow(measurement);
+    }
     if(e.kind==='cached')buildCacheEvidence.cached++;
     if(e.kind==='skipped')buildCacheEvidence.skipped++;
    if(e.kind==='step'){lastStep=e.step;const count=availableProfiles.find(p=>p.id===selectedProfile)?.steps||1;$('stepLabel').textContent=e.step+' / '+count;$('buildCurrentOperation').textContent=e.message;const percent=Math.min(95,5+Math.floor((e.step-1)*90/count));$('overviewProgress').style.width=percent+'%';}
@@ -569,9 +593,24 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   try{
    // A selected compatible profile is explicit local build intent. No remote freshness dialog.
    window.confirm=()=>{throw new Error('Unexpected confirmation during compatible local build');};
+   const pair=window.__DBM_CI_WARM_PAIR===true;
+   proof.measurements=[];
+   for(let round=0;round<(pair?2:1);round++){
+   const previous=measurement;
    $('topBuild').click();
+   await until(()=>measurement!==previous||lastResult==='Ошибка запуска','start new measurement');
    await until(()=>building||['Готово','Ошибка','Ошибка запуска'].includes(lastResult),'GUI build start');
    await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
+   if(pair&&lastResult==='Готово'){
+    await until(()=>measurement.windowMs!=null,'visible Studio window',32000);
+    if(measurement.profileMs==null||buildCacheEvidence.cached+buildCacheEvidence.skipped!==choice.steps)throw Error('Missing warm proof');
+    if(round===0){
+     await invoke('stop_launched_app');appRunning=false;render();
+    }
+   }
+   proof.measurements.push({...measurement,...buildCacheEvidence});
+   if(lastResult!=='Готово')break;
+   }
   }finally{window.confirm=previousConfirm;}
   const eventLog=$('details').textContent;
   proof.status=lastResult;proof.progress=$('overviewProgress').style.width;
@@ -587,11 +626,11 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   proof.eventStepCount=(eventLog.match(modularCase?/ · process python\b/g:/ · process (rustc|cargo|npm)/g)||[]).length;
   proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&proof.liveLog&&proof.buildScreen&&proof.elapsedVisible&&proof.elapsedMs>=0&&proof.stepTimings.length===choice.steps+1&&
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
-   eventLog.includes('Результат:')&&(proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local'].includes(choice.id))&&
+   eventLog.includes('Результат:')&&(proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local','drmllmstudio-stable-037'].includes(choice.id))&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&proof.appUpdateLabel==='Обновить приложение'&&
    proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия'));
   if(!proof.pass){
-   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents:proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local'].includes(choice.id),overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия')};
+   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents:proof.eventStepCount>=1||['drmllmstudio','drmllmstudio-modular-local','drmllmstudio-stable-037'].includes(choice.id),overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия')};
    proof.failedChecks=Object.keys(checks).filter(key=>!checks[key]);
    proof.error='GUI evidence assertions failed: '+proof.failedChecks.join(', ');
   }

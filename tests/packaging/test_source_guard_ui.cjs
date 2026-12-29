@@ -267,3 +267,13 @@ test('Compiler display drops Cargo bookkeeping and keeps C++ diagnostics and pro
  assert.equal(clean('file.cpp(42): note: см. ссылку'),'file.cpp(42): note: см. ссылку');
  assert.equal(clean('file.cpp(42): error C1234: �'),'file.cpp(42): error C1234: �');
 });
+
+test('Build candidate stays bound to the displayed local SHA; mismatched Stable profile blocks build',()=>{
+ const h=harness();h.seed();
+ h.run("availableProfiles.push({id:'drmllmstudio-stable-037',sourceSha:'c'.repeat(40),compatible:false});selectedProfile='drmllmstudio-stable-037'");
+ assert.equal(h.run('compatibleProfile()'),undefined);
+ assert.equal(h.run('updateCandidate()'),null);
+ assert.equal(h.run("profileTarget(availableProfiles.find(p=>p.id==='drmllmstudio-stable-037'))"),'c'.repeat(40));
+ h.run("selectedProfile='drmllmstudio'");
+ assert.equal(h.run('compatibleProfile().id'),'drmllmstudio');
+});

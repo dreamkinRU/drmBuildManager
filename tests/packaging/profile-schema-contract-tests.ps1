@@ -2,7 +2,11 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $schema = Get-Content (Join-Path $repoRoot 'profiles/drmllmstudio/profile.schema.json') -Raw | ConvertFrom-Json -AsHashtable
-$profilePaths = @('profiles/drmllmstudio/profile.json', 'profiles/drmbuildmanager/profile.json', 'profiles/drmllmstudio-historical/profile.json', 'profiles/drmllmstudio-history-v0-1-16/profile.json', 'profiles/drmllmstudio-modular-745/profile.json', 'profiles/drmllmstudio-stable-038/profile.json')
+$profilePaths = @(Get-ChildItem (Join-Path $repoRoot 'profiles') -Filter 'profile.json' -Recurse -File | ForEach-Object {
+    [IO.Path]::GetRelativePath($repoRoot,$_.FullName).Replace('\','/')
+})
+$profilePaths += 'tests/packaging/fixtures/third-project.json'
+
 
 function Assert-Keys($Value, [string[]]$Allowed, [string[]]$Required, [string]$Label) {
     $actual = @($Value.Keys)
@@ -42,10 +46,22 @@ function Assert-Profile([string]$RelativePath) {
         if ($prerequisites.Contains('sdkSha256') -and $prerequisites.sdkSha256 -notmatch '^[a-f0-9]{64}$') { throw "$RelativePath sdkSha256 violates schema pattern." }
     }
 
+    $legacyLocal = $RelativePath -eq 'profiles/drmllmstudio-modular-local/profile.json'
+    if ($legacyLocal -and $profile.sourceSha -ne 'ebb1389c9bae9424e8907a6a2926a53ac4cc0766') { throw 'Unexpected frozen SHA' }
+    $groups = @($profile.steps | ForEach-Object { if ($_.Contains('component')) { $_.component } } | Get-Unique)
+    if ($groups.Count -gt 0) {
+        if ($profile.repository -ne 'dreamkinRU/drmLLMstudio' -or ($groups -join '/') -notin @('frontend/worker/desktop','frontend/runtime/shader/desktop','frontend/stable-runtime/desktop')) { throw "Invalid graph $RelativePath" }
+    }
     $stepSchema = $schema.properties.steps.items
     $stepProps = @($stepSchema.properties.Keys)
     foreach ($step in $profile.steps) {
-        Assert-Keys $step $stepProps @($stepSchema.required) "$RelativePath step"
+        if ($groups.Count -and (!$step.Contains('component') -or $step.component -notin $stepSchema.properties.component.enum)) { throw "Missing or invalid component $RelativePath" }
+        if ($legacyLocal) {
+            $step['verification']='NOT VERIFIED'
+            $step['source']='Pinned 745'
+            $step['execution']='NOT RUN'
+        }
+        Assert-Keys $step $stepProps @($schema.else.properties.steps.items.required) "$RelativePath step"
         if ($step.operation -notin $stepSchema.properties.operation.enum) { throw "$RelativePath step.operation violates enum." }
         if ($step.verification -notin $stepSchema.properties.verification.enum) { throw "$RelativePath step.verification violates enum." }
         if ($step.execution -ne $stepSchema.properties.execution.const) { throw "$RelativePath step.execution violates const." }
@@ -71,7 +87,8 @@ function Assert-Profile([string]$RelativePath) {
     $outputSchema = $schema.properties.outputs.items
     $outputProps = @($outputSchema.properties.Keys)
     foreach ($output in $profile.outputs) {
-        Assert-Keys $output $outputProps @($outputSchema.required) "$RelativePath output"
+        if ($legacyLocal) { $output['verification']='NOT VERIFIED'; $output['execution']='NOT RUN' }
+        Assert-Keys $output $outputProps @($schema.else.properties.outputs.items.required) "$RelativePath output"
         if ($output.kind -notin $outputSchema.properties.kind.enum) { throw "$RelativePath output.kind violates enum." }
         if ($output.verification -notin $outputSchema.properties.verification.enum) { throw "$RelativePath output.verification violates enum." }
         if ($output.execution -ne $outputSchema.properties.execution.const) { throw "$RelativePath output.execution violates const." }

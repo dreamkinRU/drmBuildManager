@@ -4,6 +4,8 @@ use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{B
 use tauri::{Emitter,Manager};
 mod app_update;
 mod build_graph;
+mod studio;
+mod window_probe;
 mod npm_watchdog;
 
 
@@ -267,7 +269,7 @@ fn git(path:&Path,args:&[&str])->Result<String,String> {
     if operation=="fetch"{return network_git(path,args,||false,|_|{})}
     let mut cmd=Command::new("git");
     cmd.current_dir(external_path(path)).args(args);
-    if matches!(operation,"rev-parse"|"remote"|"status"|"ls-files"|"for-each-ref"|"cat-file"|"diff"){
+    if matches!(operation,"show"|"rev-parse"|"remote"|"status"|"ls-files"|"for-each-ref"|"cat-file"|"diff"){
         cmd.env("GIT_OPTIONAL_LOCKS","0");
         return bounded_git_command(&mut cmd,operation,Duration::from_secs(60),||false,|_|{});
     }
@@ -319,12 +321,21 @@ fn inspect(workspace:String)->Result<Project,String> {
     let path=PathBuf::from(&workspace).canonicalize().map_err(|e|format!("Путь проекта {workspace}: {e}"))?;
     let root=PathBuf::from(git(&path,&["rev-parse","--show-toplevel"])?).canonicalize().map_err(|e|e.to_string())?;
     if path!=root{return Err("Выберите корневую папку Git-репозитория".into())}
-    let origin=git(&path,&["remote","get-url","origin"]).unwrap_or_else(|_|"Локальный репозиторий".into());
+    // Читаем независимые сведения параллельно. HEAD и дату берём из одного git show.
+    let (origin,branch,revision)=std::thread::scope(|scope| {
+        let origin=scope.spawn(||git(&path,&["remote","get-url","origin"]));
+        let branch=scope.spawn(||git(&path,&["rev-parse","--abbrev-ref","HEAD"]));
+        let rev=git(&path,&["show","-s","--format=%H%x09%cI","HEAD"]);
+        (origin.join(),branch.join(),rev)
+    });
+    let origin=origin.map_err(|_|"Git origin")?.unwrap_or_else(|_|"Локальный репозиторий".into());
+    let branch=branch.map_err(|_|"Git branch")??;
+    let revision=revision?;
+    let (sha,commit_date)=revision.split_once('\t').ok_or("Некорректная ревизия Git")?;
+    if !revision_is_sha(sha)?{return Err("Некорректный SHA Git".into())}
     let dirty=source_dirty(&path,&origin)?;
-    let sha=git(&path,&["rev-parse","HEAD"])?;
-    let commit_date=git(&path,&["show","-s","--format=%cI",&sha]).unwrap_or_default();
-    let version=commit_version(&path,&sha);
-    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha,dirty,commit_date,version})
+    let version=commit_version(&path,sha);
+    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch,sha:sha.into(),dirty,commit_date:commit_date.into(),version})
 }
 // Generated Studio paths are not user edits. Tracked changes are NEVER ignored.
 fn unexpected_generated_paths(origin:&str,untracked:&str)->Vec<String>{
@@ -802,6 +813,7 @@ fn profile_folder()->Result<PathBuf,String>{
  if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
  if std::fs::read(&path).map_err(|e|e.to_string())?!=bytes{return Err(format!("Профиль Studio v0.1.38 повреждён: {name}"))}
  }
+ studio::install(&folder)?;
  Ok(folder)
 }
 fn profile_file(id:&str)->Result<PathBuf,String>{
@@ -840,7 +852,7 @@ async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String
    Err(e)=>(String::new(),Some(format!("Профиль {id}: {e}"))),
   };
   let compatible=!source_sha.is_empty()&&source_sha.eq_ignore_ascii_case(&project.sha);
-  found.push(ProfileChoice{id:id.clone(),name:id,source_sha,source_ref,resolution_error,steps:build.steps.len(),compatible})
+  found.push(ProfileChoice{id:id.clone(),name:studio::profile_name(&id),source_sha,source_ref,resolution_error,steps:build.steps.len(),compatible})
  }
  }
  found.sort_by(|a,b|b.compatible.cmp(&a.compatible).then(a.name.cmp(&b.name)));Ok(found)
@@ -1219,6 +1231,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {notify("info",format!("Параллельность CMake: {value}"),0);}
     }
     let expected_sha=build.resolve_source_sha(&root)?;
+    studio::check_tag(&root,&build)?;
     if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",expected_sha,project.sha))}
     // A compatible local pin is the build target, not a claim that origin/main is current.
     // The profile, source tree, toolchain and output receipts are still checked as before.
@@ -1313,6 +1326,9 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             "source":{"workspace":project.workspace.clone(),"origin":project.origin.clone(),"branch":project.branch.clone(),"sha":project.sha.clone(),"dirty":project.dirty},
             "profile":{"id":profile_id.clone(),"sha256":profile_sha256.clone()},
             "steps":manifest_steps(&build,snapshot,result),
+            "localPreflightMs":preflight_ms,
+            "cacheDecisions":snapshot.iter().filter(|e|e["kind"]=="info" && e["message"].as_str().is_some_and(|s|s.starts_with("Cache decision: "))).map(|e|&e["message"]).collect::<Vec<_>>(),
+            "timings":snapshot.iter().filter(|e|e["kind"]=="timing" || e["kind"]=="ninja").collect::<Vec<_>>(),
             "artifacts":artifacts,
             "log":log_path.to_string_lossy(),
             "error":error,
@@ -1336,7 +1352,8 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         result=merge_run_error(result,format!("Ошибка сохранения журнала: {error}"));
         if manifest_written{let _=std::fs::remove_file(&manifest_path);}
     }
-    if result.is_ok() && launch {
+    let build_verified=result.is_ok();
+    if build_verified && launch {
         result=(||->Result<(),String>{
             if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Сборка остановлена".into())}
             let current=inspect(project.workspace.clone())?;
@@ -1358,9 +1375,9 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             let _=write_manifest(&result,&snapshot);
         }
     }
-    if result.is_err() && build.steps.iter().any(|s|!s.component.is_empty()){
+    if !build_verified && build.steps.iter().any(|s|!s.component.is_empty()){
         // Only receipt metadata is invalidated, not the native target cache.
-        if !build.steps.iter().any(|s|s.component=="runtime") {
+        if !build.steps.iter().any(|s|matches!(s.component.as_str(),"runtime"|"stable-runtime")||s.args.iter().any(|a|a==studio::MARKER_038)) {
             if let Ok(path)=safe_relative(&root,"apps/desktop/src-tauri/target/dbm-graph-v1.json"){let _=std::fs::remove_file(path);}
         }
     }
@@ -1630,7 +1647,7 @@ fn manifest_steps(build:&BuildProfile,events:&[serde_json::Value],result:&Result
             (Some(begin),None)=>("FAIL",Some(last.and_then(|event|event["elapsedMs"].as_u64()).unwrap_or(0).saturating_sub(begin["elapsedMs"].as_u64().unwrap_or(0))))
         }};
         let exit_code=if step.operation=="process"{if status=="PASS"{serde_json::json!(0)}else{process_exit_code(error,number)}}else{serde_json::Value::Null};
-        serde_json::json!({"operation":step.operation.clone(),"executable":step.executable.clone(),"args":step.args.clone(),"cwd":step.cwd.clone(),"status":status,"exitCode":exit_code,"durationMs":duration})
+        serde_json::json!({"component":step.component,"productionOnly":step.production_only,"operation":step.operation.clone(),"executable":step.executable.clone(),"args":step.args.clone(),"cwd":step.cwd.clone(),"status":status,"exitCode":exit_code,"durationMs":duration})
     }).collect()
 }
 fn file_sha256(path:&Path)->Result<String,String>{
@@ -1645,6 +1662,7 @@ fn file_sha256(path:&Path)->Result<String,String>{
 // Select the latest matching run, including failures. A failure invalidates
 // launch eligibility, and every artifact hash is rechecked before a launch.
 fn verified_receipt(project:&Project,profile_id:&str,profile_hash:&str,build:&BuildProfile)->Result<(),String>{
+    studio::check_tag(Path::new(&project.workspace),build)?;
     let logs=config_file("logs")?;
     let mut candidates=std::fs::read_dir(logs).map_err(|_|"Нет подтверждённой сборки; сначала соберите приложение".to_string())?
         .filter_map(Result::ok).map(|e|e.path()).filter(|p|p.file_name().is_some_and(|n|n.to_string_lossy().ends_with(".manifest.json"))).collect::<Vec<_>>();
@@ -1664,12 +1682,29 @@ fn verified_receipt(project:&Project,profile_id:&str,profile_hash:&str,build:&Bu
     Err("Нет подтверждённой сборки для проекта и профиля".into())
 }
 fn collect_artifacts(outputs:Vec<(PathBuf,u64)>)->Result<Vec<serde_json::Value>,String>{
-    outputs.into_iter().map(|(path,bytes)|{
-        let sha256=file_sha256(&path)?;
-        let current=std::fs::metadata(&path).map_err(|error|format!("{}: {error}",path.display()))?;
-        if current.len()!=bytes{return Err(format!("Результат изменился во время хеширования: {}",path.display()))}
+    // Каждый контрольный этап заново читает все байты. Порядок манифеста стабилен.
+    fn verify((path,bytes):&(PathBuf,u64))->Result<serde_json::Value,String>{
+        let sha256=file_sha256(path)?;
+        let current=std::fs::metadata(path).map_err(|error|format!("{}: {error}",path.display()))?;
+        if current.len()!=*bytes{return Err(format!("Результат изменился во время хеширования: {}",path.display()))}
         Ok(serde_json::json!({"path":path.to_string_lossy(),"bytes":bytes,"sha256":sha256}))
-    }).collect()
+    }
+    let mut result=Vec::with_capacity(outputs.len());
+    for chunk in outputs.chunks(4){
+        std::thread::scope(|scope|->Result<(),String>{
+            let jobs:Vec<_>=chunk.iter().skip(1).map(|item|
+                (item,std::thread::Builder::new().spawn_scoped(scope,move||verify(item)))).collect();
+            let first=verify(&chunk[0]);
+            let rest:Vec<_>=jobs.into_iter().map(|(item,job)|match job{
+                Ok(h)=>h.join().unwrap_or_else(|_|Err("Ошибка проверки SHA-256".into())),
+                Err(_)=>verify(item)
+            }).collect();
+            result.push(first?);
+            for item in rest {result.push(item?);}
+            Ok(())
+        })?;
+    }
+    Ok(result)
 }
 // Avoid touching identical sidecars: Cargo/Tauri can reuse unchanged build inputs.
 fn copy_if_changed(from:&Path,to:&Path)->std::io::Result<bool>{
@@ -1807,15 +1842,107 @@ fn provisioning_fast_path_fails_closed_when_missing_or_mismatched(){
     assert!(!portable_tools_ready_at(&root,true,""));
     std::fs::remove_dir_all(&root).unwrap();
 }
+// Проверяем только необходимость установки. Результат не заменяет проверку
+// фактического PATH сборки, версий и SHA-256 в verify_toolchain.
 #[cfg(windows)]
-fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter,native:bool,node_version:&str)->Result<(),String>{
+fn installed_tools_ready(
+    deps: &Path,
+    path: &std::ffi::OsStr,
+    native: bool,
+    node_version: &str,
+    rust: &str,
+    probe: impl Fn(&Path, &[&str]) -> ProbeResult,
+) -> bool {
+    // Установщик умеет восстанавливать частичный portable Rust. Не обходим его.
+    if rust != "1.100.1" || deps.join("rust").try_exists().unwrap_or(true) { return false; }
+    let find = |name: &str| std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute()).map(|dir| dir.join(name)).find(|p| p.is_file());
+    if find("cargo.exe").is_none() || find("rustc.exe").is_none() { return false; }
+    let Some(rustup) = find("rustup.exe") else { return false; };
+    if native {
+        for (dir, exe) in [("cmake/bin", "cmake.exe"), ("ninja", "ninja.exe")] {
+            if !deps.join(dir).join(exe).is_file() && find(exe).is_none() { return false; }
+        }
+    }
+    if !node_version.is_empty() {
+        let local = deps.join("node/node.exe");
+        let node = if local.is_file() {
+            if !deps.join("node/npm.cmd").is_file() { return false; }
+            local
+        } else {
+            let Some(node) = find("node.exe") else { return false; };
+            if find("npm.cmd").is_none() { return false; }
+            node
+        };
+        let expected = format!("v{}", node_version.trim_start_matches('v'));
+        if probe(&node, &["--version"]) != ProbeResult::Version(expected) { return false; }
+    }
+    // rustup run без --install не устанавливает недостающий toolchain.
+    matches!(probe(&rustup, &["run", rust, "rustc", "--version"]),
+        ProbeResult::Version(v) if v.starts_with(&format!("rustc {rust} ")))
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn installed_tools_require_real_pins_and_preserve_provisioning_fallback() {
+    let root = std::env::temp_dir().join(format!("dbm-installed-{}", std::process::id()));
+    let bin = root.join("bin");
+    let deps = root.join("dependencies");
+    std::fs::create_dir_all(&bin).unwrap();
+    for exe in ["cargo.exe","rustc.exe","rustup.exe","node.exe","npm.cmd","cmake.exe","ninja.exe"] {
+        std::fs::write(bin.join(exe), b"fixture").unwrap();
+    }
+    let path = std::env::join_paths([&bin]).unwrap();
+    let check = |node: &str, rust: &str, answer: ProbeResult| {
+        installed_tools_ready(&deps, &path, true, node, rust, |exe, args| {
+            if exe == bin.join("node.exe").as_path() {
+                assert_eq!(args, ["--version"]);
+                return ProbeResult::Version("v22.23.5".into());
+            }
+            assert_eq!(exe, bin.join("rustup.exe").as_path());
+            assert_eq!(args, ["run", "1.100.1", "rustc", "--version"]);
+            match &answer {
+                ProbeResult::Version(v) => ProbeResult::Version(v.clone()),
+                _ => ProbeResult::TimedOut,
+            }
+        })
+    };
+    let valid = || ProbeResult::Version("rustc 1.100.1 (fixture)".into());
+    let ready = || check("22.23.5", "1.100.1", valid());
+    assert!(ready());
+    assert!(!check("22.23.4", "1.100.1", valid()));
+    assert!(!check("22.23.5", "1.100.2", valid()));
+    assert!(!check("22.23.5", "1.100.1", ProbeResult::TimedOut));
+    assert!(!check("22.23.5", "1.100.1", ProbeResult::Version("rustc 1.100.10 (fixture)".into())));
+    std::fs::remove_file(bin.join("ninja.exe")).unwrap();
+    assert!(!ready());
+    std::fs::create_dir_all(deps.join("ninja")).unwrap();
+    std::fs::write(deps.join("ninja/ninja.exe"), b"fixture").unwrap();
+    assert!(ready());
+    std::fs::create_dir_all(deps.join("rust")).unwrap();
+    assert!(!ready());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+fn prepare_build_tools(state:&Arc<Mutex<JobState>>,report:&Reporter,native:bool,node_version:&str,rust:&str)->Result<(),String>{
     let deps=config_file("dependencies")?;
     std::fs::create_dir_all(&deps).map_err(|e|e.to_string())?;
-    // Only skip provisioning if the entire pinned portable bundle is present.
-    // The full version/SHA/environment verification still runs in verify_toolchain.
     if portable_build_tools_ready(native,node_version){
         report("info","Toolchain: portable bundle present; provisioning subprocess skipped (full verification follows)".into(),0);
         return Ok(())
+    }
+    let probe = |exe:&Path,args:&[&str]| {
+        if state.lock().map_or(true, |s| s.cancel) { return ProbeResult::Missing; }
+        let Some(path) = exe.to_str() else { return ProbeResult::Missing; };
+        probe_version_with_timeout(path, args, Duration::from_secs(3))
+    };
+    let installed = std::env::var_os("PATH").is_some_and(|path|
+        installed_tools_ready(&deps, &path, native, node_version, rust, probe));
+    if state.lock().map_err(|e|e.to_string())?.cancel { return Err("Остановлено пользователем".into()); }
+    if installed {
+        report("info","Toolchain: установленные инструменты найдены. Установка пропущена, далее полная проверка версий и SHA-256.".into(),0);
+        return Ok(());
     }
     let script=include_str!("prepare-build-tools.ps1");
     let mut cmd=Command::new("powershell.exe");
@@ -2308,7 +2435,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     #[cfg(windows)]
     if build.repository.is_some() && !build.steps.iter().any(|s|s.env.contains_key("LIBCLANG_PATH")){
         let node=build.prerequisites.get("nodeVersionFile").map(|file|std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())).transpose()?.unwrap_or_default();
-        prepare_build_tools(&state,&report,!node.trim().is_empty(),node.trim())?;
+        prepare_build_tools(&state,&report,!node.trim().is_empty(),node.trim(),build.prerequisites.get("rust").map_or("",String::as_str))?;
     }
     report("timing",format!("Performance: dependency preparation (without clang) {} ms",profile_started.elapsed().as_millis()),0);
     let clang_started=std::time::Instant::now();
@@ -2317,7 +2444,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     let clang=match build.steps.iter().find_map(|s|s.env.get("LIBCLANG_PATH")){
         Some(hint)=>{
             let version=match build.prerequisites.get("nodeVersionFile"){Some(file)=>std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())?,None=>String::new()};
-            prepare_build_tools(&state,&report,true,version.trim())?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
+            prepare_build_tools(&state,&report,true,version.trim(),build.prerequisites.get("rust").map_or("",String::as_str))?;let p=prepare_clang(hint,&state,&report)?;report("info",format!("LLVM LIBCLANG_PATH: {}",p.display()),0);Some(p)},
         None=>None
     };
     report("timing",format!("Performance: clang/dependency preparation {} ms",clang_started.elapsed().as_millis()),0);
@@ -2388,15 +2515,15 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                 report("timing",format!("Performance: component {} cache decision {} ms; hit={}",current_group,cache_started.elapsed().as_millis(),group_cached),i+1);
             }
         }
-        if group_cached {
-            report("step",format!("{}/{} · {}: проверенный кэш",i+1,total,step.component),i+1);
-            report("cached",format!("{}: SHA входов и результатов совпали",step.component),i+1);
-            report("timing",format!("Шаг {}/{}: 0 мс (кэш)",i+1,total),i+1);continue
-        }
         if step.production_only && !production {
             report("step",format!("{}/{} · Production only",i+1,total),i+1);
             report("skipped","Fast: тестовый шаг не выполнялся".into(),i+1);
             report("timing",format!("Шаг {}/{}: 0 мс (пропущен)",i+1,total),i+1);continue
+        }
+        if group_cached {
+            report("step",format!("{}/{} · {}: проверенный кэш",i+1,total,step.component),i+1);
+            report("cached",format!("{}: SHA входов и результатов совпали",step.component),i+1);
+            report("timing",format!("Шаг {}/{}: 0 мс (кэш)",i+1,total),i+1);continue
         }
         report("step",format!("{}/{} · {} {} {}",i+1,total,step.operation,step.executable,step.args.join(" ")),i+1);
         let cwd=safe_relative(&root,&step.cwd)?;
@@ -2440,7 +2567,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     report("info",format!("Native Doctor: Ninja {} at {}; CMake {}",decode_output(&result.stdout).trim(),ninja.display(),cmake.display()),i+1);
                 }
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
-                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else if arg=="__DBM_STABLE_038_RUNTIME__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-stable-038/stable_runtime_038.py")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
+                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_STABLE_RUNTIME__" {studio::runtime_script()}else if arg=="__DBM_STABLE_038_RUNTIME__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-stable-038/stable_runtime_038.py")).to_string_lossy().into_owned())}else if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
                 let native=step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL");
                 let target=step.env.get("CARGO_TARGET_DIR").filter(|_|native).map(|p|cwd.join(p));
                 let before=target.as_deref().and_then(ninja_objects);
@@ -2595,7 +2722,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                         (Some(old),Some(new)) if !new.is_empty()=>format!("Ninja · новых или обновлённых объектов: {} · записей после сборки: {}",object_delta(&old,&new),new.len()),
                         _=>"Ninja · нет полных данных .ninja_log для сравнения".to_string()
                     };
-                    report("info",message,i+1);
+                    report("ninja",message,i+1);
                 }
                 if !status.success(){
                     if step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
@@ -2836,7 +2963,13 @@ fn probe_version_with_timeout(executable:&str,args:&[&str],timeout:Duration)->Pr
         Ok(file)=>file,
         Err(error)=>return ProbeResult::Failed(format!("Не удалось создать временный файл версии: {error}")),
     };
-    let mut child=match Command::new(executable).args(args)
+    let mut command=Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child=match command.args(args)
         .stdout(Stdio::from(file)).stderr(Stdio::null()).spawn(){
         Ok(child)=>child,
         Err(error)=>{
@@ -3232,7 +3365,8 @@ fn main(){
                         let workspace=workspace.to_string_lossy().to_string();
                         std::thread::spawn(move||{
                             std::thread::sleep(Duration::from_secs(5));
-                            let script=format!("{}window.__DBM_CI_AUTORUN?.({{workspace:{},requestedProfile:{}}});",
+                            let script=format!("{}{}window.__DBM_CI_AUTORUN?.({{workspace:{},requestedProfile:{}}});",
+                                if std::env::var("DBM_CI_WARM_PAIR").as_deref()==Ok("1"){"window.__DBM_CI_WARM_PAIR=true;"}else{""},
                                 if std::env::var("DBM_CI_VERSION_CASE").as_deref()==Ok("true"){"window.__DBM_CI_VERSION_CASE=true;"}else{""},
                                 serde_json::to_string(&workspace).unwrap_or_else(|_|"null".to_string()),
                                 serde_json::to_string(&std::env::var("DBM_CI_GUI_PROFILE").unwrap_or_default()).unwrap_or_else(|_|"null".to_string()));
@@ -3248,7 +3382,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,update_project,launched_app_running,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
