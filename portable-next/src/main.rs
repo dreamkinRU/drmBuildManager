@@ -1398,7 +1398,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     }
     if !build_verified && build.steps.iter().any(|s|!s.component.is_empty()){
         // Only receipt metadata is invalidated, not the native target cache.
-        if !build.steps.iter().any(|s|matches!(s.component.as_str(),"runtime"|"stable-runtime")||s.args.iter().any(|a|a==studio::MARKER_038)) {
+        if !build.steps.iter().any(|s|matches!(s.component.as_str(),"runtime"|"stable-runtime")||s.args.iter().any(|a|a==studio::MARKER_038||a==studio::LOCAL_MARKER)) {
             if let Ok(path)=safe_relative(&root,"apps/desktop/src-tauri/target/dbm-graph-v1.json"){let _=std::fs::remove_file(path);}
         }
     }
@@ -2588,7 +2588,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     report("info",format!("Native Doctor: Ninja {} at {}; CMake {}",decode_output(&result.stdout).trim(),ninja.display(),cmake.display()),i+1);
                 }
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
-                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_STABLE_RUNTIME__" {studio::runtime_script()}else if arg=="__DBM_STABLE_038_RUNTIME__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-stable-038/stable_runtime_038.py")).to_string_lossy().into_owned())}else if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
+                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_STABLE_RUNTIME__" {studio::runtime_script()}else if arg==studio::MARKER_038||arg==studio::LOCAL_MARKER {profile_folder().map(|p|external_path(&p.join("drmllmstudio-stable-038/stable_runtime_038.py")).to_string_lossy().into_owned())}else if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
                 let native=step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL");
                 let target=step.env.get("CARGO_TARGET_DIR").filter(|_|native).map(|p|cwd.join(p));
                 let before=target.as_deref().and_then(ninja_objects);

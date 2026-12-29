@@ -31,6 +31,14 @@ jobs:
           - profile: drmllmstudio-stable-038
             pin: studio-stable-038.json
             evidence: stable-038-native-evidence
+          - profile: drmllmstudio-local-8028501f
+            pin: studio-stable-038.json
+            desktop_sha: '8028501ff9be0f3fefe78aa6fbf3b6cea4298938'
+            evidence: drmllmstudio-local-8028501f-native-evidence
+          - profile: drmllmstudio-local-4cddb241
+            pin: studio-stable-038.json
+            desktop_sha: '4cddb241c9590df2bb2d097e0463176c86482de6'
+            evidence: drmllmstudio-local-4cddb241-native-evidence
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -123,7 +131,11 @@ jobs:
             git -C $workspace fetch origin "refs/tags/$($pin.tag):refs/tags/$($pin.tag)"
             if ($LASTEXITCODE -or (git -C $workspace rev-parse "refs/tags/$($pin.tag)^{commit}") -ne $pin.sourceSha) { throw 'Stable tag differs from pin' }
           }
-          git -C $workspace checkout --detach $pin.sourceSha
+          $desktopSha='${{ matrix.desktop_sha }}'
+          if (!$desktopSha) { $desktopSha=$pin.sourceSha }
+          if ($desktopSha -notmatch '^[a-f0-9]{40}$') { throw 'Invalid Desktop SHA' }
+          "DBM_CI_DESKTOP_SHA=$desktopSha" >> $env:GITHUB_ENV
+          git -C $workspace checkout --detach $desktopSha
           if ($LASTEXITCODE) { throw 'Pinned checkout failed' }
           "DBM_CI_GUI_WORKSPACE=$workspace" >> $env:GITHUB_ENV
           "DBM_CI_GUI_PROFILE=${{ matrix.profile }}" >> $env:GITHUB_ENV

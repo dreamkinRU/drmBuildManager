@@ -43,16 +43,21 @@ try {
       $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue
       if (!$studio) { throw 'Studio process not running after GUI launch' }
       $studio | Stop-Process -Force
-    } elseif ($gui.profile.id -in @('drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038')) {
-      $stable = $gui.profile.id -in @('drmllmstudio-stable-037','drmllmstudio-stable-038')
-      $suffix=if ($gui.profile.id -eq 'drmllmstudio-stable-038') {'038'} else {'037'}
+    } elseif ($gui.profile.id -in @('drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')) {
+      $stable = $gui.profile.id -in @('drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')
+      $suffix=if ($gui.profile.id -in @('drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')) {'038'} else {'037'}
       if ($stable) {
         $pin=Get-Content "tools/modular/studio-stable-$suffix.json" -Raw | ConvertFrom-Json
       } else {
         $pin=Get-Content tools/modular/studio-preview-745.json -Raw | ConvertFrom-Json
       }
       $root=$env:DBM_CI_GUI_WORKSPACE
-      if ($gui.project.sha -ne $pin.sourceSha -or (& git -C $root rev-parse HEAD).Trim() -ne $pin.sourceSha) { throw 'Local modular source mismatch' }
+      $desktopSha=$pin.sourceSha
+      if ($gui.profile.id -in @('drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')) {
+        $desktopSha=$env:DBM_CI_DESKTOP_SHA
+        if ($desktopSha -notmatch '^[a-f0-9]{40}$' -or $gui.profile.id -ne ('drmllmstudio-local-'+$desktopSha.Substring(0,8))) { throw 'Wrong Desktop pin' }
+      }
+      if ($gui.project.sha -ne $desktopSha -or $gui.profile.sha -ne $desktopSha -or (& git -C $root rev-parse HEAD).Trim() -ne $desktopSha) { throw 'Local modular source mismatch' }
       $package=Join-Path $root 'target/dbm-modular-local/candidate'
       $frozenNames=@('drm-stdio-local-worker.exe','ggml-base.dll','ggml-cpu.dll','ggml-vulkan.dll','ggml.dll','llama-common.dll','llama.dll','drm-shaders.pack')
       if ($stable) {
@@ -78,7 +83,7 @@ try {
         Start-Sleep -Seconds 3
         $studio.Refresh()
         if ($studio.HasExited -or !$studio.MainWindowHandle) { throw 'Local Studio exited or window disappeared' }
-        @{status='PASS';sourceSha=$pin.sourceSha;path=$expected;pid=$studio.Id;windowTitle=$studio.MainWindowTitle;sha256=(Get-FileHash -LiteralPath $expected -Algorithm SHA256).Hash.ToLowerInvariant()} | ConvertTo-Json | Set-Content (Join-Path $Evidence 'local-modular-launch.json')
+        @{status='PASS';sourceSha=$desktopSha;runtimeSha=$pin.sourceSha;path=$expected;pid=$studio.Id;windowTitle=$studio.MainWindowTitle;sha256=(Get-FileHash -LiteralPath $expected -Algorithm SHA256).Hash.ToLowerInvariant()} | ConvertTo-Json | Set-Content (Join-Path $Evidence 'local-modular-launch.json')
       } finally { Stop-Process -Id $studio.Id -Force -ErrorAction SilentlyContinue }
     } elseif ($gui.profile.id -eq 'drmllmstudio-modular-745') {
       $pin=Get-Content (Join-Path (Split-Path $resolved) 'profiles/drmllmstudio-modular-745/studio-preview-745.json') -Raw | ConvertFrom-Json

@@ -36,15 +36,50 @@ const STABLE_FILES_038:&[&str]=&[
 ];
 pub(crate) const MARKER_038:&str="__DBM_STABLE_038_RUNTIME__";
 
+const LOCAL_038:[(&str,&str);2]=[
+    ("drmllmstudio-local-8028501f","8028501ff9be0f3fefe78aa6fbf3b6cea4298938"),
+    ("drmllmstudio-local-4cddb241","4cddb241c9590df2bb2d097e0463176c86482de6"),
+];
+pub(crate) const LOCAL_MARKER:&str="__DBM_LOCAL_038_RUNTIME__";
+
+fn local_profile(sha:&str)->Result<Vec<u8>,String>{
+    let mut recipe:serde_json::Value=serde_json::from_slice(PROFILE_038).map_err(|e|e.to_string())?;
+    recipe["sourceSha"]=serde_json::json!(sha);
+    for step in recipe["steps"].as_array_mut().ok_or("Нет шагов Studio")? {
+        step["source"]=serde_json::json!(format!("Studio {sha} / Runtime {TAG_038} {SHA_038}"));
+        if let Some(args)=step["args"].as_array_mut(){
+            for arg in args.iter_mut(){
+                if arg.as_str()==Some(MARKER_038){*arg=serde_json::json!(LOCAL_MARKER);}
+            }
+        }
+    }
+    serde_json::to_vec_pretty(&recipe).map_err(|e|e.to_string())
+}
+
+fn valid_source(profile:&BuildProfile,release:&str)->bool{
+    if profile.steps.iter().any(|s|s.args.iter().any(|a|a==LOCAL_MARKER)){
+        return release==SHA_038 && profile.source_ref.is_none()
+            && LOCAL_038.iter().any(|(_,sha)|profile.source_sha.as_deref()==Some(*sha));
+    }
+    profile.source_sha.as_deref()==Some(release)
+}
+
 pub(crate) fn profile_name(id:&str)->String{
+    for (local,sha) in LOCAL_038 {
+        if id==local{return format!("Studio · {} · Runtime 0.1.38",&sha[..8])}
+    }
     if id==ID {"Studio v0.1.37 · Stable".into()}else if id==ID_038 {"Studio v0.1.38 · Stable".into()}else{id.into()}
 }
 
 pub(crate) fn install(folder:&Path)->Result<(),String>{
     use std::{fs,io::Write};
-    for (dir,kit,id) in [
-        (folder.join(ID),[("profile.json",PROFILE),("studio-stable-037.json",PIN),("stable_runtime.py",SCRIPT)],ID),
-        (folder.join(ID_038),[("profile.json",PROFILE_038),("studio-stable-038.json",PIN_038),("stable_runtime_038.py",SCRIPT_038)],ID_038)] {
+    let mut kits=vec![
+        (ID,vec![("profile.json",PROFILE),("studio-stable-037.json",PIN),("stable_runtime.py",SCRIPT)]),
+        (ID_038,vec![("profile.json",PROFILE_038),("studio-stable-038.json",PIN_038),("stable_runtime_038.py",SCRIPT_038)])];
+    let local=LOCAL_038.iter().map(|(id,sha)|local_profile(sha).map(|data|(*id,data))).collect::<Result<Vec<_>,String>>()?;
+    for (id,data) in &local{kits.push((*id,vec![("profile.json",data.as_slice())]));}
+    for (id,kit) in kits {
+        let dir=folder.join(id);
         fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
         for (name,data) in kit {
             let path=dir.join(name);
@@ -67,7 +102,7 @@ pub(crate) fn runtime_script()->Result<String,String>{
 fn stable_release(profile:&BuildProfile)->Option<(&'static str,&'static str,&'static str,&'static [&'static str],&'static str,&'static [u8])>{
     if profile.steps.iter().any(|s|s.component=="stable-runtime") {
         Some((SHA,TAG,DESKTOP,STABLE_FILES,"stable-runtime",PIN))
-    } else if profile.steps.iter().any(|s|s.args.iter().any(|a|a==MARKER_038)) {
+    } else if profile.steps.iter().any(|s|s.args.iter().any(|a|a==MARKER_038||a==LOCAL_MARKER)) {
         Some((SHA_038,TAG_038,DESKTOP_038,STABLE_FILES_038,"worker",PIN_038))
     } else {
         None
@@ -76,7 +111,7 @@ fn stable_release(profile:&BuildProfile)->Option<(&'static str,&'static str,&'st
 
 pub(crate) fn check_stable_profile(profile:&BuildProfile)->Result<(),String>{
     let Some((sha,tag,desktop,files,_,_))=stable_release(profile) else {return Ok(())};
-    if profile.source_sha.as_deref()!=Some(sha) || profile.release_tag.as_deref()!=Some(tag)
+    if !valid_source(profile,sha) || profile.release_tag.as_deref()!=Some(tag)
         || profile.outputs.len()!=8 || !profile.outputs.iter().any(|o|o.kind=="desktop" && o.path==desktop)
         || !files.iter().all(|p|profile.outputs.iter().any(|o|o.path==*p && o.kind=="asset")) {
         return Err("Не совпадают ревизия, тег или состав Studio Stable".into())
@@ -216,10 +251,10 @@ impl Plan {
         }
         let names=order.iter().map(String::as_str).collect::<Vec<_>>();
         let stable=names==vec!["frontend","stable-runtime","desktop"];
-        let stable_038=!stable && profile.steps.iter().any(|s|s.args.iter().any(|a|a==MARKER_038));
+        let stable_038=!stable && profile.steps.iter().any(|s|s.args.iter().any(|a|a==MARKER_038||a==LOCAL_MARKER));
         if stable || stable_038 {
             check_stable_profile(profile)?;
-            if stable_038 && (profile.source_sha.as_deref()!=Some(SHA_038) || profile.release_tag.as_deref()!=Some(TAG_038) || names!=vec!["frontend","worker","desktop"]) {
+            if stable_038 && (!valid_source(profile,SHA_038) || profile.release_tag.as_deref()!=Some(TAG_038) || names!=vec!["frontend","worker","desktop"]) {
                 return Err("Runtime v0.1.38 requires exact Studio source, tag and component order".into())
             }
         }
@@ -304,6 +339,19 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_desktop_is_pinned_independently_of_stable_runtime(){
+        for (_,sha) in LOCAL_038{
+            let mut profile:BuildProfile=serde_json::from_slice(&local_profile(sha).unwrap()).unwrap();
+            assert!(Plan::parse(&profile).is_ok());
+            assert_eq!(stable_release(&profile).unwrap().0,SHA_038);
+            profile.source_sha=Some("f".repeat(40));
+            assert!(Plan::parse(&profile).is_err());
+            let mut stable:BuildProfile=serde_json::from_slice(PROFILE_038).unwrap();
+            stable.source_sha=Some(sha.into());
+            assert!(Plan::parse(&stable).is_err());
+        }
+    }
     #[test]
     fn stable_identity_and_dependency_order_are_mandatory(){
         let mut profile:BuildProfile=serde_json::from_slice(PROFILE).unwrap();
