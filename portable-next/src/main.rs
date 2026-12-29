@@ -177,7 +177,7 @@ mod process_tree {
 
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
-struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool, #[serde(default)] commit_date:String }
+struct Project { workspace:String, origin:String, branch:String, sha:String, dirty:bool, #[serde(default)] commit_date:String, #[serde(default)] version:Option<String> }
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Settings { theme:String, output_directory:String, close_on_success:bool, #[serde(default)] native_jobs:u8,
@@ -298,13 +298,33 @@ fn git_preflight_captures_output_and_failure(){
     cmd.args(["/d","/c","echo fixture-error 1>&2 & exit /b 7"]);
     assert!(bounded_git_command(&mut cmd,"fixture",Duration::from_secs(10),||false,|_|{}).unwrap_err().contains("fixture-error"));
 }
+// Versions are properties of the displayed commit, not the installed Builder
+// or a profile pinned to another revision. Never read a dirty working file.
+fn commit_version(root:&Path,sha:&str)->Option<String>{
+    if sha.len()!=40||!sha.bytes().all(|b|b.is_ascii_hexdigit()){return None}
+    for path in ["apps/desktop/src-tauri/tauri.conf.json","portable-next/tauri.conf.json","src-tauri/tauri.conf.json","tauri.conf.json","package.json"]{
+        let object=format!("{sha}:{path}");
+        if let Ok(value)=git(root,&["show","--end-of-options",&object]){
+            if let Ok(json)=serde_json::from_str::<serde_json::Value>(&value){
+                if let Some(version)=json.get("version").and_then(|v|v.as_str()){
+                    let version=version.trim();
+                    if !version.is_empty(){return Some(version.to_string())}
+                }
+            }
+        }
+    }
+    None
+}
 fn inspect(workspace:String)->Result<Project,String> {
     let path=PathBuf::from(&workspace).canonicalize().map_err(|e|format!("Путь проекта {workspace}: {e}"))?;
     let root=PathBuf::from(git(&path,&["rev-parse","--show-toplevel"])?).canonicalize().map_err(|e|e.to_string())?;
     if path!=root{return Err("Выберите корневую папку Git-репозитория".into())}
     let origin=git(&path,&["remote","get-url","origin"]).unwrap_or_else(|_|"Локальный репозиторий".into());
     let dirty=source_dirty(&path,&origin)?;
-    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha:git(&path,&["rev-parse","HEAD"])?,dirty,commit_date:git(&path,&["show","-s","--format=%cI","HEAD"]).unwrap_or_default()})
+    let sha=git(&path,&["rev-parse","HEAD"])?;
+    let commit_date=git(&path,&["show","-s","--format=%cI",&sha]).unwrap_or_default();
+    let version=commit_version(&path,&sha);
+    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:git(&path,&["rev-parse","--abbrev-ref","HEAD"])?,sha,dirty,commit_date,version})
 }
 // Generated Studio paths are not user edits. Tracked changes are NEVER ignored.
 fn unexpected_generated_paths(origin:&str,untracked:&str)->Vec<String>{
@@ -312,7 +332,7 @@ fn unexpected_generated_paths(origin:&str,untracked:&str)->Vec<String>{
     let repo=origin.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/');
     let studio=matches!(repo,"dreamkinru/drmllmstudio"|"https://github.com/dreamkinru/drmllmstudio"|"git@github.com:dreamkinru/drmllmstudio"|"ssh://git@github.com/dreamkinru/drmllmstudio");
     let builder=matches!(repo,"dreamkinru/drmbuildmanager"|"https://github.com/dreamkinru/drmbuildmanager"|"git@github.com:dreamkinru/drmbuildmanager"|"ssh://git@github.com/dreamkinru/drmbuildmanager");
-    untracked.split('\0').filter(|p|!p.is_empty()).filter(|p| !(studio && (p.starts_with(".dbm-vk/") || *p=="apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe" || p.starts_with("apps/desktop/src-tauri/permissions/") || matches!(*p,"apps/desktop/dist-skin/index.html"|"apps/desktop/dist-skin/app.css"|"apps/desktop/dist-skin/app.js")) || builder && p.starts_with("portable-next/target/"))).map(str::to_owned).collect()
+    untracked.split('\0').filter(|p|!p.is_empty()).filter(|p| !(studio && (p.starts_with(".dbm-vk/") || matches!(*p,"apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"|"apps/desktop/src-tauri/binaries/ggml-base.dll"|"apps/desktop/src-tauri/binaries/ggml-cpu.dll"|"apps/desktop/src-tauri/binaries/ggml-vulkan.dll"|"apps/desktop/src-tauri/binaries/ggml.dll"|"apps/desktop/src-tauri/binaries/llama-common.dll"|"apps/desktop/src-tauri/binaries/llama.dll") || p.starts_with("apps/desktop/src-tauri/permissions/") || matches!(*p,"apps/desktop/dist-skin/index.html"|"apps/desktop/dist-skin/app.css"|"apps/desktop/dist-skin/app.js")) || builder && p.starts_with("portable-next/target/"))).map(str::to_owned).collect()
 }
 fn source_changes(root:&Path,origin:&str)->Result<Vec<String>,String>{
     let tracked=git(root,&["status","--porcelain","--untracked-files=no"])?;
@@ -330,6 +350,9 @@ fn generated_studio_paths_are_filtered_without_hiding_source(){
         assert_eq!(unexpected_generated_paths(origin,&format!("{generated}apps/desktop/src/new.ts\0")),vec!["apps/desktop/src/new.ts".to_string()]);
     }
     assert_eq!(unexpected_generated_paths("https://github.com/other/drmLLMstudio",generated).len(),5);
+    let runtime="apps/desktop/src-tauri/binaries/ggml-base.dll\0apps/desktop/src-tauri/binaries/llama.dll\0apps/desktop/src-tauri/binaries/user.dll\0";
+    assert_eq!(unexpected_generated_paths("https://github.com/dreamkinRU/drmLLMstudio",runtime),vec!["apps/desktop/src-tauri/binaries/user.dll".to_string()]);
+    assert_eq!(unexpected_generated_paths("https://github.com/other/drmLLMstudio",runtime).len(),3);
 }
 fn fetch_source_refs(root:&Path)->Result<Vec<String>,String>{
         git(root,&["fetch","--prune","--tags","origin","+refs/heads/*:refs/remotes/origin/*"])?;
@@ -381,13 +404,13 @@ async fn git_revisions(workspace:String)->Result<Vec<String>,String>{
 }
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
-struct RevisionDetails { #[serde(rename="ref")] reference:String, sha:String, date:String }
+struct RevisionDetails { #[serde(rename="ref")] reference:String, sha:String, date:String, version:Option<String> }
 fn local_revision_details(root:&Path,target:&str)->Result<RevisionDetails,String>{
     revision_is_sha(target)?;
     let value=git(root,&["show","-s","--format=%H%x09%cI","--end-of-options",&format!("{target}^{{commit}}")])?;
     let (sha,date)=value.split_once('\t').ok_or("Некорректные данные ревизии")?;
     if !revision_is_sha(sha)?{return Err("Некорректный SHA".into())}
-    Ok(RevisionDetails{reference:target.into(),sha:sha.into(),date:date.into()})
+    Ok(RevisionDetails{reference:target.into(),sha:sha.into(),date:date.into(),version:commit_version(root,sha)})
 }
 #[tauri::command]
 async fn revision_details(workspace:String,target:String)->Result<RevisionDetails,String>{
@@ -424,8 +447,58 @@ async fn resolve_project_revision(workspace:String,target:String)->Result<String
         resolve_revision(root,&target,is_sha)
     }).await.map_err(|e|e.to_string())?
 }
+// For an explicitly checked upstream of the current branch, preserve its
+// identity. A diverged branch is never silently detached or reset.
+fn update_clean_checkout(root:&Path,branch:&str,current_sha:&str,resolved:&str,target_ref:Option<&str>)->Result<(),String>{
+    if current_sha==resolved{return Ok(())}
+    if branch!="HEAD"&&target_ref.and_then(|reference|reference.strip_prefix("refs/remotes/origin/"))==Some(branch){
+        git(root,&["merge-base","--is-ancestor",current_sha,resolved]).map_err(|_|"Локальная ветка не может быть обновлена fast-forward. Сохраните локальные коммиты и выберите отдельную ревизию.")?;
+        git(root,&["-c","core.hooksPath=/dev/null","merge","--ff-only","--no-edit","--no-overwrite-ignore",resolved])?;
+    }else{
+        git(root,&["-c","core.hooksPath=/dev/null","switch","--detach","--no-overwrite-ignore",resolved])?;
+    }
+    Ok(())
+}
+#[test]
+fn revision_version_and_clean_branch_update_are_commit_bound(){
+    let root=std::env::temp_dir().join(format!("dbm-revision-identity-{}",std::process::id()));
+    let _=std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("apps/desktop/src-tauri")).unwrap();
+    git(&root,&["init","-b","main"]).unwrap();
+    git(&root,&["config","user.name","Fixture"]).unwrap();
+    git(&root,&["config","user.email","fixture@example.invalid"]).unwrap();
+    let config=root.join("apps/desktop/src-tauri/tauri.conf.json");
+    std::fs::write(&config,r#"{"version":"0.1.23"}"#).unwrap();
+    git(&root,&["add","."]).unwrap();
+    git(&root,&["commit","-m","old"]).unwrap();
+    let old=git(&root,&["rev-parse","HEAD"]).unwrap();
+    git(&root,&["switch","-c","future"]).unwrap();
+    std::fs::write(&config,r#"{"version":"0.1.38"}"#).unwrap();
+    git(&root,&["commit","-am","latest"]).unwrap();
+    let latest=git(&root,&["rev-parse","HEAD"]).unwrap();
+    git(&root,&["update-ref","refs/remotes/origin/main",&latest]).unwrap();
+    git(&root,&["switch","main"]).unwrap();
+    std::fs::write(&config,r#"{"version":"999.0.0"}"#).unwrap();
+    let local=inspect(root.to_string_lossy().into_owned()).unwrap();
+    assert!(local.dirty);
+    assert_eq!(local.version.as_deref(),Some("0.1.23"));
+    let remote=local_revision_details(&root,"refs/remotes/origin/main").unwrap();
+    assert_eq!(remote.sha,latest);
+    assert_eq!(remote.version.as_deref(),Some("0.1.38"));
+    assert_eq!(git(&root,&["rev-parse","HEAD"]).unwrap(),old);
+    git(&root,&["restore","--","apps/desktop/src-tauri/tauri.conf.json"]).unwrap();
+    update_clean_checkout(&root,"main",&old,&latest,Some("refs/remotes/origin/main")).unwrap();
+    let updated=inspect(root.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(updated.sha,latest);
+    assert_eq!(updated.branch,"main");
+    assert_eq!(updated.version.as_deref(),Some("0.1.38"));
+    assert!(!updated.dirty);
+    assert!(update_clean_checkout(&root,"main",&latest,&old,Some("refs/remotes/origin/main")).is_err());
+    assert_eq!(git(&root,&["rev-parse","HEAD"]).unwrap(),latest);
+    std::fs::remove_dir_all(root).unwrap();
+}
 #[tauri::command]
-async fn update_project(workspace:String,expected_sha:String,target:String,confirmed:bool,expected_dirty:Option<bool>,state:tauri::State<'_,AppState>)->Result<Project,String>{
+async fn update_project(workspace:String,expected_sha:String,target:String,confirmed:bool,expected_dirty:Option<bool>,target_ref:Option<String>,state:tauri::State<'_,AppState>)->Result<Project,String>{
     if !confirmed{return Err("Требуется подтверждение обновления".into())}
     let shared=state.0.clone();
     tauri::async_runtime::spawn_blocking(move||{
@@ -438,8 +511,13 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         let is_sha=revision_is_sha(&target)?;
         if !is_sha{git(root,&["fetch","origin"])?;}
         let resolved=resolve_revision(root,&target,is_sha)?;
+        if let Some(reference)=target_ref.as_deref(){
+            if revision_is_sha(reference)?||resolve_revision(root,reference,false)?!=resolved{
+                return Err("Проверенная ссылка изменилась. Получите новые ревизии повторно.".into())
+            }
+        }
         let current=inspect(p.workspace.clone())?;
-        if current.dirty!=p.dirty||current.sha!=expected_sha{return Err("Рабочая копия изменилась во время получения данных".into())}
+        if current.dirty!=p.dirty||current.sha!=expected_sha||current.branch!=p.branch{return Err("Рабочая копия изменилась во время получения данных".into())}
         let updated=if p.dirty {
             // Never stash, reset, clean or switch a checkout containing local work.
             let parent=config_file("worktrees")?;
@@ -467,9 +545,10 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
             if created.sha!=resolved||created.dirty{return Err("Отдельная рабочая копия не прошла проверку".into())}
             created
         }else{
-            git(root,&["-c","core.hooksPath=/dev/null","switch","--detach","--no-overwrite-ignore",&resolved])?;
+            update_clean_checkout(root,&p.branch,&p.sha,&resolved,target_ref.as_deref())?;
             inspect(p.workspace.clone())?
         };
+        if updated.sha!=resolved||updated.dirty{return Err("Результат не соответствует подтверждённому SHA или рабочая копия изменена.".into())}
         let mut list=list_projects()?;list.retain(|v|!v.workspace.eq_ignore_ascii_case(&updated.workspace));if p.dirty&&!list.iter().any(|v|v.workspace.eq_ignore_ascii_case(&p.workspace)){list.push(p.clone());}list.insert(0,updated.clone());write_json(&config_file("projects.json")?,&list)?;
         drop(guard);Ok(updated)
     }).await.map_err(|e|e.to_string())?
@@ -710,6 +789,18 @@ fn profile_folder()->Result<PathBuf,String>{
  let path=local.join(name);
  if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
  if std::fs::read(&path).map_err(|e|e.to_string())? != bytes {return Err(format!("Локальный модульный профиль повреждён: {name}"))}
+ }
+ // Independent profile for the current accepted Studio source, never overwrite
+ // the older release-pinned profile during Git synchronization.
+ let stable=folder.join("drmllmstudio-stable-038");
+ std::fs::create_dir_all(&stable).map_err(|e|e.to_string())?;
+ for (name,bytes) in [
+ ("profile.json",include_bytes!("../../profiles/drmllmstudio-stable-038/profile.json").as_slice()),
+ ("stable_runtime_038.py",include_bytes!("../../tools/modular/stable_runtime_038.py").as_slice()),
+ ("studio-stable-038.json",include_bytes!("../../tools/modular/studio-stable-038.json").as_slice())] {
+ let path=stable.join(name);
+ if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
+ if std::fs::read(&path).map_err(|e|e.to_string())?!=bytes{return Err(format!("Профиль Studio v0.1.38 повреждён: {name}"))}
  }
  Ok(folder)
 }
@@ -2349,7 +2440,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     report("info",format!("Native Doctor: Ninja {} at {}; CMake {}",decode_output(&result.stdout).trim(),ninja.display(),cmake.display()),i+1);
                 }
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
-                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
+                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else if arg=="__DBM_STABLE_038_RUNTIME__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-stable-038/stable_runtime_038.py")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
                 let native=step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL");
                 let target=step.env.get("CARGO_TARGET_DIR").filter(|_|native).map(|p|cwd.join(p));
                 let before=target.as_deref().and_then(ninja_objects);

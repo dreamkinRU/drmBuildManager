@@ -77,6 +77,8 @@ jobs:
           if ($errors.Count -gt 0) { throw ($errors | Out-String) }
       - name: Test frozen local module cache and tamper recovery
         run: python tests/packaging/test_local_modular.py
+      - name: Test pinned Studio v0.1.38 runtime cache and integrity
+        run: python tests/packaging/test_stable_runtime_038.py
       - name: Test modular import contracts
         run: python tests/packaging/test_modular_import.py
       - name: Verify actual pinned Studio modular release

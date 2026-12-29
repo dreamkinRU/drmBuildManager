@@ -132,6 +132,7 @@ pub(crate) struct Graph {
     backup: PathBuf,
     production: bool,
     modular: bool,
+    stable_038: bool,
 }
 
 impl Graph {
@@ -147,18 +148,29 @@ impl Graph {
         }
         let names=order.iter().map(String::as_str).collect::<Vec<_>>();
         let modular=names==vec!["frontend","runtime","shader","desktop"];
+        let stable_038=profile.steps.iter().any(|s|s.args.iter().any(|a|a=="__DBM_STABLE_038_RUNTIME__"));
+        if stable_038 && (profile.source_sha.as_deref()!=Some("e87b15867672b87f578d87f13bb13114972c3edb") || profile.release_tag.as_deref()!=Some("v0.1.38") || modular){
+            return Err("Runtime v0.1.38 requires exact Studio source and tag".into())
+        }
+        let env=if stable_038{format!("{env}:{}:{}",digest(include_bytes!("../../tools/modular/stable_runtime_038.py")),digest(include_bytes!("../../tools/modular/studio-stable-038.json")))}else{env};
         if modular && profile.source_sha.as_deref()!=Some("ebb1389c9bae9424e8907a6a2926a53ac4cc0766"){return Err("Frozen modular runtime requires exact Studio source 745".into());}
         if !modular && names!=vec!["frontend","worker","desktop"] { return Err("Invalid component dependency order".into()); }
         let root=root.canonicalize().map_err(|e|e.to_string())?;
         let tree=git(&root,&["ls-tree","-r","--full-tree","HEAD"])?;
-        let file=safe_relative(&root,if modular {"apps/desktop/src-tauri/target/dbm-graph-modular-local-v1.json"} else {"apps/desktop/src-tauri/target/dbm-graph-v1.json"})?;
+        let file=safe_relative(&root,if stable_038 {"apps/desktop/src-tauri/target/dbm-graph-stable-038-v1.json"} else if modular {"apps/desktop/src-tauri/target/dbm-graph-modular-local-v1.json"} else {"apps/desktop/src-tauri/target/dbm-graph-v1.json"})?;
         let records=std::fs::read(&file).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
         let unique=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
         let backup=safe_relative(&root,&format!("apps/desktop/src-tauri/target/dbm-backups/{unique}"))?;
-        Ok(Some(Self{root,tree,env,records,file,backup,production,modular}))
+        Ok(Some(Self{root,tree,env,records,file,backup,production,modular,stable_038}))
     }
     fn component_paths(&self,name:&str)->&'static [&'static str]{
-        if self.modular && name=="desktop" { &["target/dbm-modular-local/candidate/drmLLMstudio.exe"] } else { paths(name) }
+        if self.stable_038 {
+            match name {
+                "worker"=>&["target/dbm-stable-038/candidate/drm-stdio-local-worker.exe","target/dbm-stable-038/candidate/ggml-base.dll","target/dbm-stable-038/candidate/ggml-cpu.dll","target/dbm-stable-038/candidate/ggml-vulkan.dll","target/dbm-stable-038/candidate/ggml.dll","target/dbm-stable-038/candidate/llama-common.dll","target/dbm-stable-038/candidate/llama.dll"],
+                "desktop"=>&["target/dbm-stable-038/candidate/drmLLMstudio.exe","apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe","apps/desktop/src-tauri/binaries/ggml-base.dll","apps/desktop/src-tauri/binaries/ggml-cpu.dll","apps/desktop/src-tauri/binaries/ggml-vulkan.dll","apps/desktop/src-tauri/binaries/ggml.dll","apps/desktop/src-tauri/binaries/llama-common.dll","apps/desktop/src-tauri/binaries/llama.dll"],
+                _=>paths(name)
+            }
+        } else if self.modular && name=="desktop" { &["target/dbm-modular-local/candidate/drmLLMstudio.exe"] } else { paths(name) }
     }
     fn modular_budget(&self) -> Result<(),String> {
         let mut bytes=0u64;
@@ -178,7 +190,7 @@ impl Graph {
         if self.modular && matches!(name,"shader"|"desktop") { self.modular_budget()?; }
         let mut result=BTreeMap::new();
         let mut pending = self.component_paths(name);
-        if !self.modular && matches!(name, "worker" | "desktop") {
+        if !self.modular && !self.stable_038 && matches!(name, "worker" | "desktop") {
             if let [first, second] = pending {
                 result = hash_exe_pair(&self.root, first, second)?;
                 pending = &[];
@@ -188,6 +200,13 @@ impl Graph {
             let path=safe_relative(&self.root,p)?;
             if matches!(name,"runtime"|"shader") && !std::fs::metadata(&path).is_ok_and(|m|m.is_file() && m.len()>0) { return Err(format!("Missing or empty modular artifact: {p}")); }
             hash_path(&self.root,&path,&mut result)?;
+            if self.stable_038 && name=="worker" {
+                let pin:serde_json::Value=serde_json::from_slice(include_bytes!("../../tools/modular/studio-stable-038.json")).map_err(|e|e.to_string())?;
+                let asset=path.file_name().and_then(|n|n.to_str()).ok_or("Invalid Stable asset name")?;
+                if pin["assets"][asset]["sha256"].as_str()!=result.get(*p).map(String::as_str) || pin["assets"][asset]["size"].as_u64()!=Some(std::fs::metadata(&path).map_err(|e|e.to_string())?.len()){
+                    return Err(format!("Stable v0.1.38 asset differs from release: {asset}"))
+                }
+            }
             if self.modular && matches!(name,"runtime"|"shader") {
                 let pin:serde_json::Value=serde_json::from_slice(include_bytes!("../../tools/modular/studio-preview-745.json")).map_err(|e|e.to_string())?;
                 let asset=path.file_name().and_then(|n|n.to_str()).ok_or("Invalid frozen asset name")?;
