@@ -4,6 +4,9 @@ on:
     paths:
       - 'profiles/drmllmstudio-modular-local/**'
       - 'profiles/drmllmstudio-stable-037/**'
+      - 'profiles/drmllmstudio-stable-038/**'
+      - 'tools/modular/stable_runtime_038.py'
+      - 'tools/modular/studio-stable-038.json'
       - 'tools/modular/stable_runtime.py'
       - 'tools/modular/studio-stable-037.json'
       - 'portable-next/src/studio.rs'
@@ -25,6 +28,9 @@ jobs:
           - profile: drmllmstudio-stable-037
             pin: studio-stable-037.json
             evidence: stable-037-native-evidence
+          - profile: drmllmstudio-stable-038
+            pin: studio-stable-038.json
+            evidence: stable-038-native-evidence
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -113,7 +119,7 @@ jobs:
           $workspace=Join-Path $env:RUNNER_TEMP 'studio-modular-local'
           git clone --filter=blob:none --no-checkout "https://github.com/$($pin.repository).git" $workspace
           if ($LASTEXITCODE) { throw 'Clone failed' }
-          if ($pin.tag -eq 'v0.1.37') {
+          if ($pin.tag -in @('v0.1.37','v0.1.38')) {
             git -C $workspace fetch origin "refs/tags/$($pin.tag):refs/tags/$($pin.tag)"
             if ($LASTEXITCODE -or (git -C $workspace rev-parse "refs/tags/$($pin.tag)^{commit}") -ne $pin.sourceSha) { throw 'Stable tag differs from pin' }
           }
@@ -144,7 +150,7 @@ jobs:
           Remove-Item (Join-Path $root 'native-window.png'),(Join-Path $root 'native-window-evidence.json') -Force
           $env:DBM_CI_GUI_EVIDENCE=Join-Path $root 'warm-gui.json'
           $env:DBM_CI_SMART_SKIP='true'
-          if ($env:DBM_CI_GUI_PROFILE -eq 'drmllmstudio-stable-037') {
+          if ($env:DBM_CI_GUI_PROFILE -in @('drmllmstudio-stable-037','drmllmstudio-stable-038')) {
             $env:DBM_OFFLINE='1'
             $env:GIT_ALLOW_PROTOCOL='file'
             $env:CARGO_NET_OFFLINE='true'

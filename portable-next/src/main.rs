@@ -341,7 +341,7 @@ fn inspect(workspace:String)->Result<Project,String> {
 fn unexpected_generated_paths(origin:&str,untracked:&str)->Vec<String>{
     let origin=origin.trim().to_ascii_lowercase();
     let repo=origin.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/');
-    let studio=matches!(repo,"dreamkinru/drmllmstudio"|"https://github.com/dreamkinru/drmllmstudio"|"git@github.com:dreamkinru/drmllmstudio"|"ssh://git@github.com/dreamkinru/drmllmstudio");
+    let studio=is_studio_repo(repo);
     let builder=matches!(repo,"dreamkinru/drmbuildmanager"|"https://github.com/dreamkinru/drmbuildmanager"|"git@github.com:dreamkinru/drmbuildmanager"|"ssh://git@github.com/dreamkinru/drmbuildmanager");
     untracked.split('\0').filter(|p|!p.is_empty()).filter(|p| !(studio && (p.starts_with(".dbm-vk/") || matches!(*p,"apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"|"apps/desktop/src-tauri/binaries/ggml-base.dll"|"apps/desktop/src-tauri/binaries/ggml-cpu.dll"|"apps/desktop/src-tauri/binaries/ggml-vulkan.dll"|"apps/desktop/src-tauri/binaries/ggml.dll"|"apps/desktop/src-tauri/binaries/llama-common.dll"|"apps/desktop/src-tauri/binaries/llama.dll") || p.starts_with("apps/desktop/src-tauri/permissions/") || matches!(*p,"apps/desktop/dist-skin/index.html"|"apps/desktop/dist-skin/app.css"|"apps/desktop/dist-skin/app.js")) || builder && p.starts_with("portable-next/target/"))).map(str::to_owned).collect()
 }
@@ -436,8 +436,26 @@ async fn latest_remote_revision(workspace:String)->Result<Option<RevisionDetails
         let p=inspect(workspace)?;
         let root=Path::new(&p.workspace);
         let refs=git(root,&["for-each-ref","--sort=-committerdate","--format=%(refname)","refs/remotes/origin"])?;
-        refs.lines().find(|r|!r.ends_with("/HEAD")).map(|r|local_revision_details(root,r)).transpose()
+        preferred_remote_ref(&p.origin,&refs).map(|r|local_revision_details(root,r)).transpose()
     }).await.map_err(|e|e.to_string())?
+}
+fn is_studio_repo(repo:&str)->bool{
+    matches!(repo,"dreamkinru/drmllmstudio"|"https://github.com/dreamkinru/drmllmstudio"|"git@github.com:dreamkinru/drmllmstudio"|"ssh://git@github.com/dreamkinru/drmllmstudio")
+}
+fn preferred_remote_ref<'a>(origin:&str,refs:&'a str)->Option<&'a str>{
+    let origin=origin.trim().to_ascii_lowercase();
+    let repo=origin.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/');
+    let studio=is_studio_repo(repo);
+    if studio {
+        if let Some(main)=refs.lines().find(|r|*r=="refs/remotes/origin/main"){return Some(main)}
+    }
+    refs.lines().find(|r|!r.ends_with("/HEAD"))
+}
+#[test]
+fn studio_updates_prefer_main_over_newer_feature(){
+    let refs="refs/remotes/origin/feature\nrefs/remotes/origin/main";
+    assert_eq!(preferred_remote_ref("https://github.com/dreamkinRU/drmLLMstudio.git",refs),Some("refs/remotes/origin/main"));
+    assert_eq!(preferred_remote_ref("https://github.com/other/demo.git",refs),Some("refs/remotes/origin/feature"));
 }
 fn revision_is_sha(target:&str)->Result<bool,String>{
     let is_sha=target.len()==40&&target.bytes().all(|b|b.is_ascii_hexdigit());

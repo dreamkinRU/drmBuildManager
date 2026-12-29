@@ -185,6 +185,10 @@ test('Latest compatible profile is selected and builds the exact updated copy, n
  assert.equal(h.run('active.sha'),latestSha);
  assert.equal(h.run('remoteWorkspace'),h.run('active.workspace'));
  assert.equal(h.get('topBuild').disabled,false);
+ assert.equal(h.get('currentName').textContent,'drmLLMstudio');
+ h.run('profiles=[active,seed.project];render()');
+ assert.match(h.run('pickerName(seed.project)'),/исходная папка/);
+ assert.match(h.run('pickerName(active)'),/bbbbbbbbbbbb/);
  const count=h.calls.length;
  await h.run('buildWithUpdate(false)');
  const build=h.calls.find(c=>c.name==='start_build');
