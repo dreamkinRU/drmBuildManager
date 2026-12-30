@@ -46,6 +46,8 @@ def transient(error):
         error = error.reason
     if isinstance(error, ssl.SSLCertVerificationError):
         return False
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
     return isinstance(error, (TimeoutError, socket.timeout, ConnectionError,
                               http.client.IncompleteRead, http.client.RemoteDisconnected,
                               ssl.SSLEOFError, IncompleteTransfer))

@@ -8,6 +8,8 @@ from pathlib import Path
 import tempfile
 import unittest
 import ssl
+import socket
+import http.client
 import urllib.error
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -161,6 +163,24 @@ class ReliableRuntime(unittest.TestCase):
         self.assertTrue(all(call[0].endswith("/v0.1.38/" + self.name) for call in self.calls))
         for folder in ("cache", "candidate"):
             self.assertEqual((self.root / folder / self.name).read_bytes(), self.blobs[self.name])
+
+    def test_temporary_dns_and_incomplete_read_retry(self):
+        self.damage()
+        self.failures = [
+            urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "temporary DNS")),
+            http.client.IncompleteRead(b"partial"),
+        ]
+        self.run_materialize()
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.sleeps, [1, 2])
+
+    def test_permanent_dns_failure_stops(self):
+        self.damage()
+        self.failures = [urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "unknown host"))]
+        with self.assertRaises(RuntimeError):
+            self.run_materialize()
+        self.assertEqual(len(self.calls), 1)
+        self.assert_no_replacement()
 
     def test_three_timeouts_fail_preserving_old_files(self):
         self.damage()
