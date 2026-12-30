@@ -223,83 +223,8 @@ fn stop_launched_app()->Result<(),String>{
 }
 
 
-// Read-only Git checks and fetches must not block a build behind a hidden credential prompt.
-const GIT_FETCH_TIMEOUT:Duration=Duration::from_secs(90);
-fn bounded_git_command(cmd:&mut Command,operation:&str,timeout:Duration,cancel:impl Fn()->bool,progress:impl Fn(u64))->Result<String,String>{
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child,job)=process_tree::Job::spawn(cmd).map_err(|e|format!("Git {operation}: {e}"))?;
-    let mut stdout=child.stdout.take().ok_or("Git stdout unavailable")?;
-    let mut stderr=child.stderr.take().ok_or("Git stderr unavailable")?;
-    // Drain both streams concurrently, including large NUL-delimited status lists.
-    let out=std::thread::spawn(move||{let mut b=Vec::new();stdout.read_to_end(&mut b).map(|_|b)});
-    let err=std::thread::spawn(move||{let mut b=Vec::new();stderr.read_to_end(&mut b).map(|_|b)});
-    let started=std::time::Instant::now();
-    let mut next_heartbeat=12;
-    let result=loop{
-        if cancel(){break Err(format!("Git {operation}: остановлено пользователем"))}
-        match child.try_wait(){
-            Ok(Some(status))=>break Ok(status),
-            Err(e)=>break Err(format!("Git {operation}: {e}")),
-            Ok(None)=>{}
-        }
-        let elapsed=started.elapsed();
-        if elapsed>=timeout{break Err(format!("Git {operation}: превышено {} с. Проверьте сеть, доступ к репозиторию или состояние рабочей копии.",timeout.as_secs()))}
-        if elapsed.as_secs()>=next_heartbeat{progress(elapsed.as_secs());next_heartbeat+=12;}
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    // Closing a kill-on-close Job terminates remaining owned helpers as well.
-    // Avoid leaving a credential helper or child holding a pipe open on timeout.
-    drop(job);
-    let _=child.wait();
-    let stdout=out.join().map_err(|_|"Git stdout reader panicked")?.map_err(|e|e.to_string())?;
-    let stderr=err.join().map_err(|_|"Git stderr reader panicked")?.map_err(|e|e.to_string())?;
-    let status=result?;
-    if !status.success(){return Err(format!("Git {operation}: {}",String::from_utf8_lossy(&stderr).trim()))}
-    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
-}
-fn network_git(path:&Path,args:&[&str],cancel:impl Fn()->bool,progress:impl Fn(u64))->Result<String,String>{
-    let mut cmd=Command::new("git");
-    cmd.current_dir(external_path(path)).env("GIT_TERMINAL_PROMPT","0").env("GCM_INTERACTIVE","never")
-        .args(["-c","maintenance.auto=false","-c","gc.auto=0"]).args(args);
-    bounded_git_command(&mut cmd,args.first().copied().unwrap_or("network"),GIT_FETCH_TIMEOUT,cancel,progress)
-}
-fn git(path:&Path,args:&[&str])->Result<String,String> {
-    use std::os::windows::process::CommandExt;
-    let operation=args.first().copied().unwrap_or("command");
-    if operation=="fetch"{return network_git(path,args,||false,|_|{})}
-    let mut cmd=Command::new("git");
-    cmd.current_dir(external_path(path)).args(args);
-    if matches!(operation,"show"|"rev-parse"|"remote"|"status"|"ls-files"|"for-each-ref"|"cat-file"|"diff")||(operation=="worktree"&&args.get(1)==Some(&"list")){
-        cmd.env("GIT_OPTIONAL_LOCKS","0");
-        return bounded_git_command(&mut cmd,operation,Duration::from_secs(60),||false,|_|{});
-    }
-    // Do not forcibly interrupt working-tree mutations halfway through a transaction.
-    let out=cmd.creation_flags(0x08000000).output().map_err(|e|e.to_string())?;
-    if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())}
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
-#[test]
-fn git_preflight_reports_timeout_and_cancellation(){
-    let mut cmd=Command::new("cmd.exe");
-    cmd.args(["/d","/c","ping -n 60 127.0.0.1 >nul"]);
-    let start=std::time::Instant::now();
-    let err=bounded_git_command(&mut cmd,"fixture",Duration::from_millis(250),||false,|_|{}).unwrap_err();
-    assert!(err.contains("превышено"),"{err}");
-    assert!(start.elapsed()<Duration::from_secs(10));
-    let mut cmd=Command::new("cmd.exe");
-    cmd.args(["/d","/c","ping -n 60 127.0.0.1 >nul"]);
-    let err=bounded_git_command(&mut cmd,"fixture",Duration::from_secs(60),||true,|_|{}).unwrap_err();
-    assert!(err.contains("остановлено"),"{err}");
-}
-#[test]
-fn git_preflight_captures_output_and_failure(){
-    let mut cmd=Command::new("cmd.exe");
-    cmd.args(["/d","/c","echo verified"]);
-    assert_eq!(bounded_git_command(&mut cmd,"fixture",Duration::from_secs(10),||false,|_|{}).unwrap(),"verified");
-    let mut cmd=Command::new("cmd.exe");
-    cmd.args(["/d","/c","echo fixture-error 1>&2 & exit /b 7"]);
-    assert!(bounded_git_command(&mut cmd,"fixture",Duration::from_secs(10),||false,|_|{}).unwrap_err().contains("fixture-error"));
-}
+mod git_runner;
+use git_runner::*;
 // Versions are properties of the displayed commit, not the installed Builder
 // or a profile pinned to another revision. Never read a dirty working file.
 fn commit_version(root:&Path,sha:&str)->Option<String>{
@@ -339,33 +264,8 @@ fn inspect(workspace:String)->Result<Project,String> {
     let version=commit_version(&path,sha);
     Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch,sha:sha.into(),dirty,commit_date:commit_date.into(),version,changed_paths})
 }
-// Generated Studio paths are not user edits. Tracked changes are NEVER ignored.
-fn unexpected_generated_paths(origin:&str,untracked:&str)->Vec<String>{
-    let origin=origin.trim().to_ascii_lowercase();
-    let repo=origin.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/');
-    let studio=is_studio_repo(repo);
-    let builder=matches!(repo,"dreamkinru/drmbuildmanager"|"https://github.com/dreamkinru/drmbuildmanager"|"git@github.com:dreamkinru/drmbuildmanager"|"ssh://git@github.com/dreamkinru/drmbuildmanager");
-    untracked.split('\0').filter(|p|!p.is_empty()).filter(|p| !(studio && (p.starts_with(".dbm-vk/") || matches!(*p,"apps/desktop/src-tauri/binaries/drm-stdio-local-worker-x86_64-pc-windows-msvc.exe"|"apps/desktop/src-tauri/binaries/ggml-base.dll"|"apps/desktop/src-tauri/binaries/ggml-cpu.dll"|"apps/desktop/src-tauri/binaries/ggml-vulkan.dll"|"apps/desktop/src-tauri/binaries/ggml.dll"|"apps/desktop/src-tauri/binaries/llama-common.dll"|"apps/desktop/src-tauri/binaries/llama.dll") || p.starts_with("apps/desktop/src-tauri/permissions/") || matches!(*p,"apps/desktop/dist-skin/index.html"|"apps/desktop/dist-skin/app.css"|"apps/desktop/dist-skin/app.js")) || builder && p.starts_with("portable-next/target/"))).map(str::to_owned).collect()
-}
-fn source_changes(root:&Path,origin:&str)->Result<Vec<String>,String>{
-    let tracked=git(root,&["status","--porcelain","--untracked-files=no"])?;
-    let mut changes:Vec<String>=tracked.lines().map(str::to_owned).collect();
-    let untracked=git(root,&["ls-files","-z","--others","--exclude-standard"])?;
-    changes.extend(unexpected_generated_paths(origin,&untracked));
-    Ok(changes)
-}
-#[test]
-fn generated_studio_paths_are_filtered_without_hiding_source(){
-    let generated=".dbm-vk/release/test\0apps/desktop/dist-skin/index.html\0apps/desktop/dist-skin/app.css\0apps/desktop/dist-skin/app.js\0apps/desktop/src-tauri/permissions/autogenerated/test.toml\0";
-    for origin in ["https://github.com/dreamkinRU/drmLLMstudio.git","git@github.com:dreamkinRU/drmLLMstudio.git","ssh://git@github.com/dreamkinRU/drmLLMstudio.git"]{
-        assert!(unexpected_generated_paths(origin,generated).is_empty());
-        assert_eq!(unexpected_generated_paths(origin,&format!("{generated}apps/desktop/src/new.ts\0")),vec!["apps/desktop/src/new.ts".to_string()]);
-    }
-    assert_eq!(unexpected_generated_paths("https://github.com/other/drmLLMstudio",generated).len(),5);
-    let runtime="apps/desktop/src-tauri/binaries/ggml-base.dll\0apps/desktop/src-tauri/binaries/llama.dll\0apps/desktop/src-tauri/binaries/user.dll\0";
-    assert_eq!(unexpected_generated_paths("https://github.com/dreamkinRU/drmLLMstudio",runtime),vec!["apps/desktop/src-tauri/binaries/user.dll".to_string()]);
-    assert_eq!(unexpected_generated_paths("https://github.com/other/drmLLMstudio",runtime).len(),3);
-}
+mod source_guard;
+use source_guard::*;
 fn fetch_source_refs(root:&Path)->Result<Vec<String>,String>{
         git(root,&["fetch","--prune","--tags","origin","+refs/heads/*:refs/remotes/origin/*"])?;
         let refs=git(root,&["for-each-ref","--format=%(refname)","refs/heads","refs/remotes/origin","refs/tags"])?;
@@ -1435,6 +1335,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     let mut build:BuildProfile=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
     if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
     if build.repository.is_some() && project.dirty{return Err("Есть локальные изменения: требуется отдельный чистый worktree".into())}
+    let local_hash=local_inputs(&root,&build)?;
     let settings=load_settings()?;
     let jobs=settings.native_jobs;
     #[cfg(windows)]
@@ -1531,6 +1432,11 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             Err(error)=>result=Err(error)
         }
     }
+    if result.is_ok() && local_hash.is_some() {
+        result=local_inputs(&root,&build).and_then(|after| {
+            if after==local_hash { Ok(()) } else { Err("Локальные исходники изменились во время сборки".into()) }
+        });
+    }
     let mut artifacts=Vec::new();
     if result.is_ok(){
         match verify_outputs(&root,&build.outputs){
@@ -1551,7 +1457,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             "schemaVersion":1,
             "runId":run_id,
             "status":status,
-            "source":{"workspace":project.workspace.clone(),"origin":project.origin.clone(),"branch":project.branch.clone(),"sha":project.sha.clone(),"dirty":project.dirty},
+            "source":{"workspace":project.workspace.clone(),"origin":project.origin.clone(),"branch":project.branch.clone(),"sha":project.sha.clone(),"dirty":project.dirty,"localInputsSha256":local_hash.clone()},
             "profile":{"id":profile_id.clone(),"sha256":profile_sha256.clone()},
             "steps":manifest_steps(&build,snapshot,result),
             "localPreflightMs":preflight_ms,
@@ -1901,6 +1807,11 @@ fn verified_receipt(project:&Project,profile_id:&str,profile_hash:&str,build:&Bu
         if record["status"]!="PASS" || record["source"]["sha"].as_str()!=Some(project.sha.as_str()) ||
            record["profile"]["sha256"].as_str()!=Some(profile_hash) || (build.repository.is_some()&&project.dirty) {
             return Err("Последняя сборка не соответствует текущим исходникам и профилю".into())
+        }
+        if let Some(hash)=local_inputs(Path::new(&project.workspace),build)? {
+            if record["source"]["localInputsSha256"].as_str()!=Some(hash.as_str()) {
+                return Err("Локальные исходники изменились или отсутствует контрольная сумма. Повторите сборку".into());
+            }
         }
         let current=collect_artifacts(verify_outputs(Path::new(&project.workspace),&build.outputs)?)?;
         if record["artifacts"]!=serde_json::json!(current){return Err("Артефакты изменились после сборки".into())}
@@ -3778,6 +3689,10 @@ mod failure_injection_tests {
         assert!(result.is_ok(),"{result:?}");
         std::env::set_var("DBM_CONFIG_DIR",&f.config);
         let workspace=f.root.to_string_lossy().into_owned();
+        assert!(existing_output(workspace.clone(),"receipt".into()).is_ok());
+        std::fs::write(f.root.join("main.rs"),"fn main(){println!(\"new\");}").unwrap();
+        assert!(existing_output(workspace.clone(),"receipt".into()).is_err());
+        std::fs::write(f.root.join("main.rs"),"fn main(){}").unwrap();
         assert!(existing_output(workspace.clone(),"receipt".into()).is_ok());
         std::fs::write(f.root.join("fixture.exe"),b"changed").unwrap();
         assert!(existing_output(workspace,"receipt".into()).is_err());

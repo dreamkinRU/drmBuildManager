@@ -210,7 +210,10 @@ fn recipe_revision(name: &str) -> u32 {
 
 pub(crate) fn factors(name: &str, tree: &str, steps: &[BuildStep], environment: &str, deps: &[String], modular:bool) -> Result<BTreeMap<String,String>, String> {
     let steps: Vec<_> = steps.iter().filter(|s| s.component == name).map(|s| {
-        let env: BTreeMap<_,_> = s.env.iter().collect();
+        // Лимит потоков Cargo меняется по свободной памяти, состав продукта сохраняется.
+        let env: BTreeMap<_,_> = s.env.iter().filter(|(k,_)|
+            !(s.executable == "cargo" && k.as_str() == "CMAKE_BUILD_PARALLEL_LEVEL")
+        ).collect();
         serde_json::json!({"operation":s.operation,"cwd":s.cwd,"executable":s.executable,"args":s.args,
             "env":env,"to":s.to,"from":s.from,"productionOnly":s.production_only})
     }).collect();
@@ -372,4 +375,17 @@ mod tests {
         profile.steps[0].component="desktop".into();
         assert!(Plan::parse(&profile).is_err());
     }
+}
+
+#[test]
+fn worker_key_ignores_job_limit_but_tracks_compiler_flags() {
+    let inputs = |jobs: &str, flags: &str| {
+        let step: BuildStep = serde_json::from_value(serde_json::json!({
+            "component":"worker","operation":"process","cwd":".","executable":"cargo",
+            "env":{"CMAKE_BUILD_PARALLEL_LEVEL":jobs,"CXXFLAGS":flags}
+        })).unwrap();
+        factors("worker", "tree", &[step], "tools", &[], false).unwrap()
+    };
+    assert_eq!(inputs("1", "/O2"), inputs("4", "/O2"));
+    assert_ne!(inputs("1", "/O2"), inputs("1", "/Od"));
 }
