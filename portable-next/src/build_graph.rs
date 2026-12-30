@@ -42,6 +42,18 @@ pub(crate) fn quarantine(root: &Path, relative: &str, backup: &Path) -> Result<(
     std::fs::rename(&path,&target).map_err(|e|format!("Cannot preserve old output {}: {e}",path.display()))
 }
 
+// Копии Runtime служат входами Tauri. Сохраняем их время изменения
+// только после сверки с только что проверенным комплектом worker.
+fn reusable_copy(root:&Path, destination:&str, steps:&[BuildStep], worker:&Receipt)->Result<bool,String>{
+    if !destination.starts_with("apps/desktop/src-tauri/binaries/"){return Ok(false)}
+    let Some(step)=steps.iter().find(|s|s.component=="desktop" && s.operation=="copy" && s.to==destination && !s.production_only)
+        else{return Ok(false)};
+    let Some(expected)=worker.outputs.get(&step.from) else{return Ok(false)};
+    let path=safe_relative(root,destination)?;
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m|m.is_file() && m.len()>0){return Ok(false)}
+    Ok(file_sha256(&path)?.as_str()==expected.as_str())
+}
+
 pub(crate) struct Graph {
     root: PathBuf,
     tree: String,
@@ -82,8 +94,11 @@ impl Graph {
         // declared steps; no release or test gate is relaxed.
         if self.plan.immutable_runtime(name){
             if let Ok(outputs)=self.outputs(name){
-                self.records.insert(name.to_string(),Receipt{key:key.clone(),factors:self.pending.clone(),outputs});
-                self.save()?;
+                let verified=Receipt{key:key.clone(),factors:self.pending.clone(),outputs};
+                if self.records.get(name)!=Some(&verified){
+                    self.records.insert(name.to_string(),verified);
+                    self.save()?;
+                }
                 return Ok((key,!self.production,"Runtime 7/7 verified against immutable pin".into()));
             }
         }
@@ -102,7 +117,27 @@ impl Graph {
         if !matched {
             self.records.remove(name);
             self.save()?; // invalidate before touching any output
-            for p in self.plan.component_paths(name) { quarantine(&self.root,p,&self.backup)?; }
+            let paths=self.plan.component_paths(name);
+            if name=="desktop" && self.plan.immutable_runtime("worker") && !self.production {
+                let started=std::time::Instant::now();
+                let worker=self.records.get("worker").ok_or("Missing verified worker")?;
+                let mut args=vec!["ls-files","--"];
+                args.extend_from_slice(paths);
+                if !git(&self.root,&args)?.is_empty(){
+                    return Err("Отказ от изменения отслеживаемых файлов Desktop".into());
+                }
+                let mut reused=0;
+                for &p in paths {
+                    if reusable_copy(&self.root,p,steps,worker)? {
+                        reused+=1;
+                    } else {
+                        quarantine(&self.root,p,&self.backup)?;
+                    }
+                }
+                let detail=format!("{reason} · сохранено копий Runtime: {reused}/7 · подготовка Desktop: {} мс",started.elapsed().as_millis());
+                return Ok((key,false,detail));
+            }
+            for p in paths { quarantine(&self.root,p,&self.backup)?; }
         }
         Ok((key,matched && !self.production,reason))
     }
@@ -121,6 +156,29 @@ impl Graph {
 mod tests {
     use super::*;
     use super::studio::{paths,input_tree,factors};
+    #[test]
+    fn only_identical_pinned_sidecars_survive_desktop_miss(){
+        let dir=std::env::temp_dir().join(format!("dbm-copy-{}",std::process::id()));
+        let dest="apps/desktop/src-tauri/binaries/worker.exe";
+        let path=dir.join(dest);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let steps:Vec<BuildStep>=serde_json::from_value(serde_json::json!([{
+            "component":"desktop","operation":"copy","cwd":".","from":"candidate/worker.exe","to":dest
+        }])).unwrap();
+        let mut worker=Receipt{key:String::new(),factors:BTreeMap::new(),
+            outputs:BTreeMap::from([("candidate/worker.exe".into(),digest(b"valid"))])};
+        std::fs::write(&path,b"valid").unwrap();
+        assert!(reusable_copy(&dir,dest,&steps,&worker).unwrap());
+        assert!(!reusable_copy(&dir,"target/candidate/drmLLMstudio.exe",&steps,&worker).unwrap());
+        std::fs::write(&path,b"other").unwrap();
+        assert!(!reusable_copy(&dir,dest,&steps,&worker).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!reusable_copy(&dir,dest,&steps,&worker).unwrap());
+        std::fs::write(&path,b"valid").unwrap();
+        worker.outputs.clear();
+        assert!(!reusable_copy(&dir,dest,&steps,&worker).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn cache_tracks_recipe_not_application_version() {
         let initial=factors("worker","tree",&[],"tools",&[],false).unwrap();

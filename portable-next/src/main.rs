@@ -2715,6 +2715,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     let mut group_cached=false;
     let total=build.steps.len();
     let build_started=std::time::Instant::now();
+    let mut costs=std::collections::BTreeMap::<String,Duration>::new();
     report("info",format!("Профиль: {} шагов. Исходники остаются неизменными.",total),0);
     for (i,step) in build.steps.iter().enumerate(){
         if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Остановлено пользователем".into())}
@@ -3009,9 +3010,21 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
             }
             _=>return Err(format!("Операция профиля не поддерживается: {}",step.operation))
         }
-        report("timing",format!("Шаг {}/{}: {} мс",i+1,total,step_started.elapsed().as_millis()),i+1);
+        let elapsed=step_started.elapsed();
+        let operation=if step.operation=="process"{
+            let command=step.args.iter().find(|arg|!arg.starts_with('+')).map(String::as_str).unwrap_or("");
+            format!("{} {command}",step.executable)
+        }else{step.operation.clone()};
+        *costs.entry(format!("{} {operation}",step.component)).or_default()+=elapsed;
+        report("timing",format!("Шаг {}/{}: {} мс",i+1,total,elapsed.as_millis()),i+1);
     }
     if let Some(graph)=graph.as_mut(){if !current_group.is_empty()&&!group_cached{graph.finish(&current_group,group_key)?;}}
+    let step_total=costs.values().copied().sum::<Duration>();
+    let overhead=build_started.elapsed().saturating_sub(step_total);
+    let mut ranked=costs.into_iter().collect::<Vec<_>>();
+    ranked.sort_by_key(|(_,time)|std::cmp::Reverse(*time));
+    let breakdown=ranked.iter().map(|(name,time)|format!("{name} {} мс",time.as_millis())).collect::<Vec<_>>().join(" · ");
+    report("info",format!("Время операций: {} · граф, проверки и журнал {} мс",if breakdown.is_empty(){"нет выполненных команд"}else{breakdown.as_str()},overhead.as_millis()),total);
     report("timing",format!("Все шаги профиля: {} мс",build_started.elapsed().as_millis()),total);
     let output_started=std::time::Instant::now();
     for (path,bytes) in verify_outputs(&root,&build.outputs)? {
