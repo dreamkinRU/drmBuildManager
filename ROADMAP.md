@@ -1,6 +1,19 @@
 # drmBuildManager — Product First
 
-## Кандидат v0.1.30 — в подготовке (28.12.2026)
+## Актуальное состояние — 30.12.2026 (Preview v0.1.38, Stable v0.1.29)
+
+- [PR #95](https://github.com/dreamkinRU/drmBuildManager/pull/95) MERGED, продуктовый main `f8847d4cb8218007b994b905838743c4a1f6ff1c`. [Fast PR 52743123585](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52743123585), [Native 52743123528](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52743123528), [Main Fast 52752159496](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52752159496) PASS; Production PR SKIPPED по scope, не PASS.
+- [Preview v0.1.38](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview) опубликован штатно из Fast artifact 18237724014, [Protected Preview delivery 52755673478](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52755673478) SUCCESS. Все четыре SHA-256 публичных assets совпадают с Release Gate. EXE `d8253202ddad6f7c3cdb515cf7bbc64179c0626ab56d2c624cf010e025e485e8`; update.json `13d930d5c0936514a4cf75c4bd72edf59fb8746e6596ddb7e44628b4d32e1b94`. [Delivery evidence 18242844132](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52755673478/artifacts/18242844132), независимо скачанный ZIP SHA-256 `36cac5e064a5bb491c36f400d6a79b83dd87d274e360ce48f4b6ccc18561a1a4`. Durable backup 18243161555. Zero Rebuild: 0 Builder, 0 Studio compilations.
+- Реальное Windows CI обновление Stable 0.1.29 → Preview 0.1.38: нажатие кнопки, явное согласие/отмена, замена только EXE, restart health ack, настройки/проекты/логи и неизменные профили, fallback, noFurtherUpdate — PASS. Отдельная физическая проверка владельцем Windows 10 — NOT RUN; не подменять CI.
+- [Stable v0.1.29](https://github.com/dreamkinRU/drmBuildManager/releases/tag/latest) неизменён, 4/4 SHA-256 сохранены. EXE `08b9e803945b7e20455e51cec56d73e381e51597c2b6cdd75682b98103472a7c`; update.json `37e26dfb1cd66443be8294fe0b86b1151eb89118908cf34907d315eae4313528`. **P0 [#96](https://github.com/dreamkinRU/drmBuildManager/issues/96)**: Stable Promotion старого формата не поддерживает generic Protected Preview receipt; специальный путь 0.1.29 закреплён на исторических SHA. Сначала физическая приёмка и совместимый защищённый preflight; не обходить gate, не пересобирать и не повторять старую публикацию.
+- **P1 [#51](https://github.com/dreamkinRU/drmBuildManager/issues/51) OPEN**: CI warm engine pairs (мс): stable038 845/850, stable037 819/865, local4cddb 683/692, local802850 728/662. Click-to-window 2216–2828 мс. Это fixture, не замер владельца; first-run restored=false, межмашинное восстановление кэша не доказано. Физические два warm-профиля на v0.1.38 необходимы, кэши сохранять.
+- **P1 [#45](https://github.com/dreamkinRU/drmBuildManager/issues/45) OPEN/PARTIAL**: Studio [#541](https://github.com/dreamkinRU/drmLLMstudio/pull/541) merged владельцем; на исправленном HEAD `cd5269736909664c5532c158bb22e13f7f82b777` Fast/Production/Scope PASS, 51/51 локальных тестов. Разрешённый Runtime+Shader CI 52734319296 остановился до cargo build из-за Windows env lookup; исправление уже в Studio main. Новый целевой compile/pack — только отдельное разрешение; 8 бинарных assets и физический Vulkan NOT_RUN. Shader Freeze, существующие профили и кэши не менять.
+
+Ниже — исторические снимки. Актуальный статус релизов и очередь определяет раздел выше.
+
+---
+
+## Исторический снимок — кандидат v0.1.30 (28.12.2026)
 
 - [PR #78](https://github.com/dreamkinRU/drmBuildManager/pull/78) интегрирован в `main` (`b300da6c`): Environment Doctor различает MISSING, ERROR, TIMEOUT и OK; Fast PR [52314810535](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52314810535) PASS. PR #69 закрыт без merge как дубль.
 - Версия кандидата повышена согласованно в Cargo.toml, Cargo.lock и tauri.conf.json. Stable и Preview остаются v0.1.29. Новый EXE требует собственного Fast и точного SHA-256; физическая приёмка и публикация не выполнены. Не переименовывать старый EXE в новую версию.
