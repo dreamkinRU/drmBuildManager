@@ -1,5 +1,12 @@
 # drmBuildManager — Product First
 
+## Решения владельца — 29.12.2026
+
+- **Релиз 0.1.33/0.1.34 — NEXT.** Интеграция PR #85 (Preview 0.1.33) и PR #86 (P0 · 0.1.34, запрет подмены ревизии), затем Fast CI → Production. Публикация разрешена владельцем после успешных гейтов.
+- **#51 Instant Build — OPEN, цель смягчена до ≤1500 мс** полного warm-профиля (вместо прежних ≤1000 мс). Достижение ≤1500 мс на сопоставимых warm-замерах текущего EXE закрывает вопрос. SHA-256, инвалидация, кэши, cold provisioning и Production сохраняются без ослабления.
+- **#45 Modular Build Graph B — PARTIAL.** Доказать независимую локальную компиляцию Runtime/Shader Studio; сейчас Worker и шесть DLL берутся из опубликованного релиза того же SHA.
+- **Environment Doctor, Build Intelligence, Release Control Center — WAIT**, приоритет без изменений.
+
 ## Кандидат v0.1.30 — в подготовке (28.12.2026)
 
 - [PR #78](https://github.com/dreamkinRU/drmBuildManager/pull/78) интегрирован в `main` (`b300da6c`): Environment Doctor различает MISSING, ERROR, TIMEOUT и OK; Fast PR [52314810535](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52314810535) PASS. PR #69 закрыт без merge как дубль.
