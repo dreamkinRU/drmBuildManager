@@ -947,7 +947,8 @@ fn profile_folder()->Result<PathBuf,String>{
 fn profile_file(id:&str)->Result<PathBuf,String>{
  if id.is_empty() || id.len()>100 || !id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_'){return Err("Недопустимый ID профиля".into())}
  let file=profile_folder()?.join(id).join("profile.json");
- if !file.is_file(){return Err(format!("Профиль не найден: {id}"))}Ok(file)
+ if !file.is_file(){return Err(format!("Профиль не найден: {id}"))}
+ studio::validate_generated_profile_file(id,&file)?;Ok(file)
 }
 #[tauri::command]
 async fn sync_release_profile(workspace:String,state:tauri::State<'_,AppState>)->Result<String,String>{
@@ -957,9 +958,30 @@ async fn sync_release_profile(workspace:String,state:tauri::State<'_,AppState>)-
  if guard.running||guard.updating{return Err("Сборка или обновление выполняется".into())}
  let project=inspect(workspace)?;
  let folder=profile_folder()?;
- let current=read_profile("drmllmstudio")?;
- if !current.matches_repository(&project.origin){return Ok("Другой репозиторий".into())}
- app_update::sync_studio_profile(&folder,Path::new(&project.workspace))
+ let repo=project.origin.trim().to_ascii_lowercase();
+ if !is_studio_repo(repo.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/')){return Ok("Другой репозиторий".into())}
+ let root=Path::new(&project.workspace);
+ let mut revisions=vec![project.sha.clone()];
+ if let Ok(sha)=git(root,&["rev-parse","--verify","--end-of-options","refs/remotes/origin/main^{commit}"]){
+    if !revisions.contains(&sha){revisions.insert(0,sha);}
+ }
+ let mut messages=Vec::new();
+ let mut verified=false;
+ for sha in revisions {
+    match studio::prepare_release_profile(&folder,root,&sha){
+        Ok(message)=>{verified=true;messages.push(message);},
+        Err(error)=>messages.push(format!("Профиль {}: {error}",&sha[..12])),
+    }
+ }
+ // Keep the historical channel available, without letting it replace the
+ // exact local or checked release profile.
+ if !verified{
+    match app_update::sync_studio_profile(&folder,root){
+        Ok(message)=>messages.push(message),
+        Err(error)=>messages.push(format!("Исторический профиль: {error}")),
+    }
+ }
+ Ok(messages.join(" · "))
  }).await.map_err(|e|e.to_string())?
 }
 fn read_profile(id:&str)->Result<BuildProfile,String>{serde_json::from_str(&std::fs::read_to_string(profile_file(id)?).map_err(|e|e.to_string())?).map_err(|e|e.to_string())}
@@ -968,6 +990,13 @@ async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String
  tauri::async_runtime::spawn_blocking(move||{
  let project=inspect(workspace)?;let mut found=Vec::new();let folder=profile_folder()?;
  if !folder.exists(){return Ok(found)}
+ #[cfg(windows)]
+ {
+    let origin=project.origin.trim().to_ascii_lowercase();
+    if is_studio_repo(origin.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/')){
+        prewarm_studio_msvc();
+    }
+ }
  for entry in std::fs::read_dir(folder).map_err(|e|e.to_string())?{
  let entry=entry.map_err(|e|e.to_string())?;
  if !entry.file_type().map_err(|e|e.to_string())?.is_dir(){continue}
@@ -979,14 +1008,24 @@ async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String
    Ok(sha)=>(sha,None),
    Err(e)=>(String::new(),Some(format!("Профиль {id}: {e}"))),
   };
-  let compatible=!source_sha.is_empty()&&source_sha.eq_ignore_ascii_case(&project.sha);
-  found.push(ProfileChoice{id:id.clone(),name:studio::profile_name(&id),source_sha,source_ref,resolution_error,steps:build.steps.len(),compatible})
+  let mut resolution_error=resolution_error;
+  let matching=!source_sha.is_empty()&&source_sha.eq_ignore_ascii_case(&project.sha);
+  // A recipe with the right SHA but invalid tag/contract must not enable
+  // Build or Launch. Check current release, not every unrelated old profile.
+  if matching{
+   if let Err(error)=studio::check_tag(Path::new(&project.workspace),&build){resolution_error=Some(error);}
+  }
+  let compatible=matching&&resolution_error.is_none();
+  let label=if studio::is_release_profile(&build){
+    format!("Studio {} · {}",build.release_tag.as_deref().unwrap_or("?"),source_sha.get(..12).unwrap_or("—"))
+  }else{studio::profile_name(&id)};
+  found.push(ProfileChoice{id:id.clone(),name:label,source_sha,source_ref,resolution_error,steps:build.steps.len(),compatible})
  }
  }
  found.sort_by(|a,b|b.compatible.cmp(&a.compatible).then(a.name.cmp(&b.name)));Ok(found)
  }).await.map_err(|e|e.to_string())?
 }
-#[derive(Deserialize)]
+#[derive(Deserialize,Serialize)]
 #[serde(rename_all="camelCase")]
 struct BuildProfile {
     #[serde(default)] repository:Option<String>,
@@ -1029,7 +1068,7 @@ impl BuildProfile {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize,Serialize)]
 struct BuildOutput {kind:String,path:String}
 #[derive(Deserialize,Serialize)]
 #[serde(rename_all="camelCase")]
@@ -1511,7 +1550,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     }
     if !build_verified && build.steps.iter().any(|s|!s.component.is_empty()){
         // Only receipt metadata is invalidated, not the native target cache.
-        if !build.steps.iter().any(|s|matches!(s.component.as_str(),"runtime"|"stable-runtime")||s.args.iter().any(|a|a==studio::MARKER_038||a==studio::LOCAL_MARKER)) {
+        if !build.steps.iter().any(|s|matches!(s.component.as_str(),"runtime"|"stable-runtime")||s.args.iter().any(|a|studio::is_038_marker(a))) {
             if let Ok(path)=safe_relative(&root,"apps/desktop/src-tauri/target/dbm-graph-v1.json"){let _=std::fs::remove_file(path);}
         }
     }
@@ -2235,7 +2274,34 @@ fn msvc_cache_miss_reason(previous:&MsvcActivation,vc:&Path,inherited:&[(String,
     None
 }
 #[cfg(windows)]
+static MSVC_DISCOVERY:Mutex<()>=Mutex::new(());
+
+#[cfg(windows)]
+fn prewarm_studio_msvc(){
+    // Only on Studio selection. Never wait on the UI or start provisioning.
+    static START:std::sync::Once=std::sync::Once::new();
+    START.call_once(||{
+        let _=std::thread::Builder::new().name("studio-msvc".into()).spawn(||{
+            let Ok(_guard)=MSVC_DISCOVERY.try_lock() else{return};
+            let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
+            if !cache.lock().is_ok_and(|entry|entry.is_none()){return}
+            let quiet:Reporter=Arc::new(|_,_,_|{});
+            // Failures are not cached. The build always validates or retries.
+            let _=msvc_activation_locked(&quiet);
+        });
+    });
+}
+
+#[cfg(windows)]
 fn msvc_activation_cached(report:&Reporter)->Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>{
+    let started=std::time::Instant::now();
+    let _guard=MSVC_DISCOVERY.lock().map_err(|_|"MSVC discovery lock poisoned")?;
+    report("timing",format!("Performance: MSVC discovery wait {} ms",started.elapsed().as_millis()),0);
+    msvc_activation_locked(report)
+}
+
+#[cfg(windows)]
+fn msvc_activation_locked(report:&Reporter)->Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>{
     let inherited=msvc_inherited();
     let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
     let previous=cache.lock().map_err(|_|"MSVC activation cache poisoned")?.clone();
@@ -2496,20 +2562,29 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
         let node=scope.spawn(||->Result<Option<(String,Vec<(&str,Result<String,String>)>)>,String>{
             let Some(node_file)=build.prerequisites.get("nodeVersionFile") else{return Ok(None)};
             let expected=std::fs::read_to_string(safe_relative(root,node_file)?).map_err(|e|e.to_string())?;
-            let actual=probe("node",&["--version"])?;
+            // All five read the same finalized environment; npm --version
+            // does not depend on the result of the separate Node probe.
+            // Join every reader before returning even on a wrong Node version.
+            let started=std::time::Instant::now();
+            let (actual,results)=std::thread::scope(|inner|{
+                let handles=["npm.cmd","python","cmake","ninja"].into_iter()
+                    .map(|tool|(tool,std::thread::Builder::new().spawn_scoped(inner,move ||probe(tool,&["--version"]))))
+                    .collect::<Vec<_>>();
+                let actual=probe("node",&["--version"]);
+                let results=handles.into_iter().map(|(tool,handle)|{
+                    let result=match handle {
+                        Ok(handle)=>handle.join().unwrap_or_else(|_|Err(format!("Проверка {tool}: поток завершился аварийно"))),
+                        Err(_)=>probe(tool,&["--version"]),
+                    };
+                    (tool,result)
+                }).collect::<Vec<_>>();
+                (actual,results)
+            });
+            report("timing",format!("Performance: toolchain node fanout {} ms",started.elapsed().as_millis()),0);
+            let actual=actual?;
             if actual.trim_start_matches('v')!=expected.trim().trim_start_matches('v'){
                 return Err(format!("Нужен Node.js {}, обнаружен {actual}. Установите указанную версию Node.js.",expected.trim()))
             }
-            // These four probes are independent; join all before returning.
-            let results=std::thread::scope(|inner|{
-                let handles=["npm.cmd","python","cmake","ninja"].into_iter()
-                    .map(|tool|(tool,inner.spawn(move ||probe(tool,&["--version"]))))
-                    .collect::<Vec<_>>();
-                handles.into_iter().map(|(tool,handle)|{
-                    let result=handle.join().unwrap_or_else(|_|Err(format!("Проверка {tool}: поток завершился аварийно")));
-                    (tool,result)
-                }).collect::<Vec<_>>()
-            });
             Ok(Some((actual,results)))
         });
         let vulkan=scope.spawn(||->Result<Option<String>,String>{
@@ -2706,7 +2781,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
                     report("info",format!("Native Doctor: Ninja {} at {}; CMake {}",decode_output(&result.stdout).trim(),ninja.display(),cmake.display()),i+1);
                 }
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
-                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_STABLE_RUNTIME__" {studio::runtime_script()}else if arg==studio::MARKER_038||arg==studio::LOCAL_MARKER {profile_folder().map(|p|external_path(&p.join("drmllmstudio-stable-038/stable_runtime_038.py")).to_string_lossy().into_owned())}else if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
+                let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_STABLE_RUNTIME__" {studio::runtime_script()}else if studio::is_038_marker(&arg) {profile_folder().map(|p|external_path(&p.join("drmllmstudio-stable-038/stable_runtime_038.py")).to_string_lossy().into_owned())}else if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
                 let native=step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL");
                 let target=step.env.get("CARGO_TARGET_DIR").filter(|_|native).map(|p|cwd.join(p));
                 let before=target.as_deref().and_then(ninja_objects);
@@ -2950,7 +3025,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
 async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool,expected_sha:String)->Result<(),String>{
     {
         let mut job=state.0.lock().map_err(|e|e.to_string())?;
-        if job.running||job.updating{return Err("Сборка или обновление приложения уже выполняется".into())}
+        if job.running||job.updating||launched_app_running()?{return Err("Сборка, обновление или запущенное приложение уже выполняется".into())}
         job.running=true;job.cancel=false;
     }
     let current=state.0.clone();
@@ -3044,13 +3119,18 @@ async fn output_info(workspace:String,profile_id:String)->Result<OutputInfo,Stri
  }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-async fn launch_existing(workspace:String,profile_id:String,state:tauri::State<'_,AppState>)->Result<(),String>{
+async fn launch_existing(workspace:String,profile_id:String,expected_sha:String,state:tauri::State<'_,AppState>)->Result<(),String>{
  let shared=state.0.clone();
  tauri::async_runtime::spawn_blocking(move||{
   let guard=shared.lock().map_err(|e|e.to_string())?;
   if guard.running||guard.updating{return Err("Сборка или обновление приложения выполняется".into())}
-  let (exe,build)=existing_output(workspace,profile_id)?;
+  let project=inspect(workspace.clone())?;
+  if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err("Ревизия изменилась после выбора запуска. Проверьте проект.".into())}
+  let (exe,build)=existing_output(workspace.clone(),profile_id)?;
+  if !build.resolve_source_sha(Path::new(&project.workspace))?.eq_ignore_ascii_case(&expected_sha){return Err("Профиль не соответствует выбранной ревизии".into())}
  verify_release_tag(&exe,&build)?;
+ let current=inspect(workspace)?;
+ if current.sha!=project.sha||current.origin!=project.origin||current.dirty!=project.dirty||current.workspace!=project.workspace{return Err("Рабочая копия изменилась во время проверки запуска".into())}
  if !exe.is_file()||!exe.extension().and_then(|v|v.to_str()).map(|v|v.eq_ignore_ascii_case("exe")).unwrap_or(false){return Err("EXE не найден".into())}
  launch_tracked_app(&exe)?;Ok(())
  }).await.map_err(|e|e.to_string())?
@@ -3504,11 +3584,12 @@ fn main(){
                         let workspace=workspace.to_string_lossy().to_string();
                         std::thread::spawn(move||{
                             std::thread::sleep(Duration::from_secs(5));
-                            let script=format!("{}{}{}{}window.__DBM_CI_AUTORUN?.({{workspace:{},requestedProfile:{}}});",
+                            let script=format!("{}{}{}{}{}window.__DBM_CI_AUTORUN?.({{workspace:{},requestedProfile:{}}});",
                                 if std::env::var("DBM_CI_WARM_PAIR").as_deref()==Ok("1"){"window.__DBM_CI_WARM_PAIR=true;"}else{""},
                                 if std::env::var("DBM_CI_VERSION_CASE").as_deref()==Ok("true"){"window.__DBM_CI_VERSION_CASE=true;"}else{""},
                                 if std::env::var("DBM_CI_RESTART_CHECK").as_deref()==Ok("true"){"window.__DBM_CI_RESTART_CHECK=true;"}else{""},
                                 if std::env::var("DBM_CI_MATCHING_STAGED_CASE").as_deref()==Ok("true"){"window.__DBM_CI_MATCHING_STAGED_CASE=true;"}else{""},
+                                if std::env::var("DBM_CI_PROFILE_READY_CASE").as_deref()==Ok("restart"){"window.__DBM_CI_PROFILE_READY_CASE='restart';"}else if std::env::var("DBM_CI_PROFILE_READY_CASE").as_deref()==Ok("initial"){"window.__DBM_CI_PROFILE_READY_CASE='initial';"}else{""},
                                 serde_json::to_string(&workspace).unwrap_or_else(|_|"null".to_string()),
                                 serde_json::to_string(&std::env::var("DBM_CI_GUI_PROFILE").unwrap_or_default()).unwrap_or_else(|_|"null".to_string()));
                             if let Err(error)=window.eval(&script){

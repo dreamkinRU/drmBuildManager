@@ -16,8 +16,37 @@ IDENTITY = re.compile(r"(?m)^\[info\] \[step 0\] Builder v(\d+\.\d+\.\d+) · PID
 PROBE = re.compile(r"(?m)^\[timing\] \[step 0\] Performance: toolchain (probe|hash) (\S+) (\d+) ms$")
 HIT = re.compile(r"(?m)^\[timing\] \[step (\d+)\] Performance: component (\S+) cache decision (\d+) ms; hit=(true|false)$")
 CACHED = re.compile(r"(?m)^\[cached\] \[step (\d+)\] (\S+): SHA входов и результатов совпали$")
-LAUNCH = re.compile(r"(?m)^\[info\] \[step 12\] Запущен .+$")
 GROUP_STEPS = {"frontend": [1, 2, 3], "worker": [4, 5, 6, 7], "desktop": [8, 9, 10, 11, 12]}
+GROUP_038 = {"frontend": [1, 2, 3], "worker": [4], "desktop": list(range(5, 16))}
+GROUP_037 = {"frontend": [1, 2, 3], "stable-runtime": [4], "desktop": [5, 6, 7]}
+GROUP_MODULAR = {"frontend": [1, 2, 3], "runtime": [4], "shader": [5], "desktop": [6, 7, 8]}
+RUNTIME_FILES = {"drm-stdio-local-worker.exe", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll",
+                 "ggml.dll", "llama-common.dll", "llama.dll"}
+TARGET_MS = 1500
+
+
+def profile_contract(profile_id, source_sha):
+    # The supported shapes are pinned product profiles, not inferred from
+    # whatever components happen to appear in an untrusted log.
+    if profile_id in ("drmllmstudio", "drmllmstudio-historical"):
+        return GROUP_STEPS, 3, 10, None, {"msvc", "glslc", "libclang"}
+    if profile_id == "drmllmstudio-stable-037":
+        require(source_sha == "270aa252c51de0e52eddd7946573d5f5ef02513a", "Wrong Stable 037 source")
+        return GROUP_037, 8, None, "studio-stable-037.json", {"msvc"}
+    if profile_id == "drmllmstudio-modular-local":
+        require(source_sha == "ebb1389c9bae9424e8907a6a2926a53ac4cc0766", "Wrong modular source")
+        return GROUP_MODULAR, 9, None, "studio-preview-745.json", {"msvc"}
+    static = {
+        "drmllmstudio-stable-038": "e87b15867672b87f578d87f13bb13114972c3edb",
+        "drmllmstudio-local-8028501f": "8028501ff9be0f3fefe78aa6fbf3b6cea4298938",
+        "drmllmstudio-local-4cddb241": "4cddb241c9590df2bb2d097e0463176c86482de6",
+    }
+    require(profile_id in static or profile_id == "drmllmstudio-release-" + source_sha,
+            "Unsupported Studio profile")
+    if profile_id in static:
+        require(source_sha == static[profile_id], "Wrong pinned 038 source")
+    return GROUP_038, 8, 13, "studio-stable-038.json", {"msvc"}
+
 SIMPLE_TIMINGS = {
     "dependencyPreparationWithoutClangMs": "dependency preparation (without clang)",
     "clangDependencyPreparationMs": "clang/dependency preparation",
@@ -68,26 +97,43 @@ def read_run(log_path, expected_version, expected_sha):
     require(manifest.get("status") == "PASS" and manifest.get("error") is None, "Build is not PASS")
     require(source.get("dirty") is False and SHA1.fullmatch(source.get("sha", "")), "Source is dirty or not pinned")
     require(isinstance(source.get("workspace"), str) and source["workspace"], "No source workspace")
-    require(profile.get("id") == "drmllmstudio" and SHA256.fullmatch(profile.get("sha256", "")), "Not the 12-step Studio profile")
+    require(isinstance(profile.get("id"), str) and SHA256.fullmatch(profile.get("sha256", "")),
+            "Invalid Studio profile identity")
+    groups, output_count, production_step, pin, expected_hashes = profile_contract(profile["id"], source["sha"])
     steps = manifest["steps"]
-    # Старые журналы содержат 12 CACHED. В новой схеме только cargo test (#10) пропущен.
-    explicit = len(steps) == 12 and steps[9].get("productionOnly") is True
+    total = sum(len(numbers) for numbers in groups.values())
+    require(len(steps) == total, f"Expected {total} steps for the Studio profile")
+    explicit = production_step is not None and steps[production_step - 1].get("productionOnly") is True
+    # Older 12-step receipts predate the explicit Production-only flag.
+    if groups == GROUP_038:
+        require(explicit, "Missing Production-only proof for current profile")
     if explicit:
-        require(steps[9].get("executable") == "cargo" and "test" in steps[9].get("args", [])
-                and "[skipped] [step 10] Fast: тестовый шаг не выполнялся" in log, "Missing Production-only proof")
-    require(len(steps) == 12 and all(step.get("status") == ("SKIPPED" if explicit and n == 10 else "CACHED")
-            and step.get("durationMs") == 0 for n, step in enumerate(steps, 1)),
-            "Expected 12 CACHED steps or 11 CACHED and a verified Production-only skip")
-    expected_cached = [(n, comp) for comp, numbers in GROUP_STEPS.items() for n in numbers if not explicit or n != 10]
+        test = steps[production_step - 1]
+        require(test.get("executable") == "cargo" and "test" in test.get("args", [])
+                and f"[skipped] [step {production_step}] Fast: тестовый шаг не выполнялся" in log,
+                "Missing Production-only proof")
+    expected_cached = []
+    for component, numbers in groups.items():
+        for n in numbers:
+            step = steps[n - 1]
+            if groups != GROUP_STEPS or "component" in step:
+                require(step.get("component") == component, "Manifest component mismatch")
+            skip = explicit and n == production_step
+            require(step.get("productionOnly") is not True or skip, "Unexpected Production-only step")
+            require(step.get("status") == ("SKIPPED" if skip else "CACHED") and step.get("durationMs") == 0,
+                    f"Expected {total} CACHED steps or a verified Production-only skip")
+            if not skip:
+                expected_cached.append((n, component))
     actual_cached = [(int(n), c) for n, c in CACHED.findall(log)]
-    require(actual_cached == expected_cached, "Log does not confirm the same 12 SHA-verified cache decisions")
+    require(actual_cached == expected_cached, f"Log does not confirm the same {total} SHA-verified cache decisions")
     hits = HIT.findall(log)
-    require([(int(n), c, hit) for n, c, _, hit in hits] == [(1, "frontend", "true"), (4, "worker", "true"), (8, "desktop", "true")],
-            "Three verified component cache hits required")
+    require([(int(n), c, hit) for n, c, _, hit in hits] ==
+            [(numbers[0], component, "true") for component, numbers in groups.items()],
+            "Verified component cache hits required")
     require(manifest.get("toolVersionsStatus") == "RECORDED" and manifest.get("toolVersions"),
             "Missing actual tool versions")
     artifacts = manifest["artifacts"]
-    require(len(artifacts) == 3, "Expected three Studio output receipts")
+    require(len(artifacts) == output_count, f"Expected {output_count} Studio output receipts")
     artifact_map = {}
     for artifact in artifacts:
         path = artifact["path"]
@@ -97,7 +143,40 @@ def read_run(log_path, expected_version, expected_sha):
         require(isinstance(size, int) and not isinstance(size, bool) and size > 0 and SHA256.fullmatch(digest),
                 "Output receipt lacks SHA-256 or positive byte count")
         artifact_map[path] = (size, digest)
-    require(len(LAUNCH.findall(log)) == 1 and not re.search(r"(?m)^\[error\] \[step \d+\] (?:Build failed|Launch rejected):", log),
+    if pin:
+        expected_assets = RUNTIME_FILES | {"drmLLMstudio.exe"}
+        if groups == GROUP_MODULAR:
+            expected_assets |= {"drm-shaders.pack"}
+        # Reject foreign project paths and duplicate filenames, not just
+        # duplicate path strings. Windows paths are case-insensitive.
+        # Canonical Windows paths may use the extended-length prefix.
+        def normal(path):
+            value = ntpath.normcase(ntpath.normpath(path))
+            if value.startswith("\\\\?\\unc\\"):
+                return "\\\\" + value[8:]
+            if value.startswith("\\\\?\\"):
+                return value[4:]
+            return value
+        normalized = normal(source["workspace"])
+        prefix = {"studio-stable-037.json": "target/dbm-stable-037/candidate",
+                  "studio-stable-038.json": "target/dbm-stable-038/candidate",
+                  "studio-preview-745.json": "target/dbm-modular-local/candidate"}[pin]
+        directory = normal(ntpath.join(normalized, prefix))
+        pinned = json.loads((Path(__file__).resolve().parents[1] / "modular" / pin).read_text(encoding="utf-8"))["assets"]
+        by_name = {}
+        for path, receipt in artifact_map.items():
+            value = normal(path)
+            require(value.startswith(normalized.rstrip("\\") + "\\"), "Output outside source workspace")
+            require(ntpath.dirname(value) == directory, "Output outside declared candidate directory")
+            name = ntpath.basename(path)
+            require(name not in by_name, "Duplicate output filename")
+            by_name[name] = receipt
+        require(set(by_name) == expected_assets, "Unexpected Studio output inventory")
+        for name in expected_assets - {"drmLLMstudio.exe"}:
+            require(by_name[name] == (pinned[name]["size"], pinned[name]["sha256"]),
+                    f"Runtime receipt differs from pin: {name}")
+    launch = re.findall(r"(?m)^\[info\] \[step " + str(total) + r"\] Запущен .+$", log)
+    require(len(launch) == 1 and not re.search(r"(?m)^\[error\] \[step \d+\] (?:Build failed|Launch rejected):", log),
             "No successful launch command in the log")
     # These are overlapping wall measurements; never sum all probe durations as the total.
     probes = {}
@@ -108,7 +187,7 @@ def read_run(log_path, expected_version, expected_sha):
             "Missing or unexpected real toolchain probes")
     require(len(probes["cargo"]) in (1, 2) and all(len(v) == 1 for k, v in probes.items() if k != "cargo"),
             "Unexpected Rust invocation/probe counts")
-    require(set(hashes) == {"msvc", "glslc", "libclang"} and all(len(v) == 1 for v in hashes.values()),
+    require(set(hashes) == expected_hashes and all(len(v) == 1 for v in hashes.values()),
             "Missing mandatory toolchain executable-byte hash timings")
     durations = {}
     for key, label in SIMPLE_TIMINGS.items():
@@ -116,7 +195,7 @@ def read_run(log_path, expected_version, expected_sha):
         durations[key] = int(exactly_one(values, label))
     require("MSVC: in-process activation cache hit; compiler and SDK validation follows" in log,
             "MSVC activation was not a verified in-process warm cache hit")
-    durations["allStepsMs"] = int(exactly_one(re.findall(r"(?m)^\[timing\] \[step 12\] Все шаги профиля: (\d+) мс$", log), "all steps"))
+    durations["allStepsMs"] = int(exactly_one(re.findall(r"(?m)^\[timing\] \[step " + str(total) + r"\] Все шаги профиля: (\d+) мс$", log), "all steps"))
     require(durations["toolchainVerificationMs"] > 0, "Fixture or missing real verification time")
     require(durations["completeProfileMs"] >= durations["toolchainVerificationMs"] + durations["toolchainPreparationMs"],
             "Inconsistent total/phase timings")
@@ -129,6 +208,13 @@ def read_run(log_path, expected_version, expected_sha):
         "gitMs": probes["git"][0],
         **{f"hash:{k}Ms": v[0] for k, v in hashes.items()},
     }
+    fanout = re.findall(r"(?m)^\[timing\] \[step 0\] Performance: toolchain node fanout (\d+) ms$", log)
+    if fanout:
+        measured = int(exactly_one(fanout, "node fanout"))
+        require(max(probes[k][0] for k in ("node", "npm.cmd", "python", "cmake", "ninja")) <= measured <= durations["toolchainVerificationMs"],
+                "Inconsistent measured Node fanout duration")
+        candidates.pop("nodeThenLongestFanoutMs")
+        candidates["nodeFanoutMeasuredMs"] = measured
     # Thread start/finish offsets and uninstrumented work are absent: candidates only.
     report = {
         "log": log_path.name, "logSha256": sha256(log_bytes), "manifestSha256": sha256(manifest_bytes),
@@ -140,6 +226,7 @@ def read_run(log_path, expected_version, expected_sha):
         "componentCacheMs": {comp: int(ms) for _, comp, ms, _ in hits},
         "criticalPathCandidatesMs": dict(sorted(candidates.items(), key=lambda item: (-item[1], item[0]))),
         "remainingTo1000Ms": max(0, durations["completeProfileMs"] - 1000),
+        "remainingToTargetMs": max(0, durations["completeProfileMs"] - TARGET_MS),
     }
     identity = (source, profile, artifact_map, manifest["toolVersions"])
     return timestamp, pid, identity, report
@@ -170,6 +257,8 @@ def analyze(first, second, wall_ms=None, *, expected_version, expected_sha):
         "runs": [r1, r2],
         "secondMinusFirstMs": {k: r2["durationsMs"][k] - v for k, v in r1["durationsMs"].items()},
         "bothWarmProfilesAtMost1000Ms": all(r["durationsMs"]["completeProfileMs"] <= 1000 for r in (r1, r2)),
+        "targetMs": TARGET_MS,
+        "bothWarmProfilesAtMost1500Ms": all(r["durationsMs"]["completeProfileMs"] <= TARGET_MS for r in (r1, r2)),
     }
     if wall_ms is not None:
         require(all(v > 0 for v in wall_ms), "Manual wall times must be positive")

@@ -11,7 +11,7 @@ const latestSha = 'b'.repeat(40);
 const project = {workspace:'G:\\Mega\\git\\drmLLMstudio', origin:'https://github.com/dreamkinRU/drmLLMstudio.git', sha, branch:'main', dirty:false, commitDate:'2026-12-24T18:40:00Z', version:'0.1.18'};
 const profile = {id:'drmllmstudio', name:'drmllmstudio', sourceSha:sha, compatible:true, steps:12};
 
-function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait, available=[profile],saved=[],storage=new Map(),byPath=null,updateReply=null,stagedMatches=false}={}) {
+function harness({current=project, confirm=false, startError, inspectError, updateError, resolveError, resolveWait, available=[profile],saved=[],storage=new Map(),byPath=null,updateReply=null,stagedMatches=false,outputError='',outputWait}={}) {
   const calls = [], confirmations = [], nodes = new Map(), events = new Map();
   class Element {
     constructor(){this.textContent='';this.value='';this.dataset={};this.style={};this.options=[];this.children=[];this.classList={toggle(){}};}
@@ -46,7 +46,8 @@ function harness({current=project, confirm=false, startError, inspectError, upda
           case 'app_version': return 'test';
           case 'update_boot_ready': return;
           case 'list_build_profiles': return available.map(p=>({...p,compatible:(byPath?.get(args.workspace)||current).sha===p.sourceSha}));
-          case 'output_info': return {bytes:10,mode:'Fast'};
+          case 'output_info': if(outputError)throw Error(outputError);if(outputWait)await outputWait;return {bytes:10,mode:'Fast'};
+          case 'launch_existing': return;
           default: throw Error('Unexpected invoke: '+name);
         }
       }},
@@ -378,4 +379,51 @@ test('An ordinary update must not detach main for a different ref',async()=>{
  assert.equal(h.calls.some(c=>c.name==='update_project'),false);
  assert.equal(h.run('active.branch'),'main');
  assert.equal(h.get('openCopy').hidden,false);
+});
+
+test('Release SHA profile allows Build after same-path update, but Launch waits for the current receipt',async()=>{
+ const fresh={...profile,id:'drmllmstudio-release-'+latestSha,sourceSha:latestSha,name:'Studio v0.1.42'};
+ const h=harness({confirm:true,available:[profile,fresh],outputError:'Нет подтверждённой сборки'});
+ h.seed();
+ await h.run('syncSources()');await h.run('updateVersion()');
+ assert.equal(h.run('active.workspace'),project.workspace);
+ assert.equal(h.run('active.branch'),'main');
+ assert.equal(h.run('selectedProfile'),fresh.id);
+ assert.equal(h.get('localOnly').disabled,false);
+ assert.equal(h.get('topBuild').disabled,false);
+ assert.equal(h.get('topLaunch').disabled,true);
+ assert.match(h.get('topLaunch').dataset.tooltip,/Нет подтверждённой сборки/);
+ await h.get('launchOnly').onclick();
+ assert.equal(h.calls.some(c=>c.name==='launch_existing'),false);
+ await h.run('buildWithUpdate(false)');
+ const build=h.calls.find(c=>c.name==='start_build');
+ assert.equal(build.args.expectedSha,latestSha);
+ assert.equal(build.args.workspace,project.workspace);
+ assert.equal(build.args.profileId,fresh.id);
+});
+test('Changing compatible profile preserves checked remote revision and immediately invalidates old launch receipt',async()=>{
+ let finish;const waiting=new Promise(r=>{finish=r;});
+ const h=harness({available:[profile,{...profile,id:'second'}],outputWait:waiting});
+ h.seed();
+ h.run("remoteTarget={sha:'b'.repeat(40),ref:'refs/remotes/origin/main'};remoteWorkspace=active.workspace;outputInfo={bytes:50};availableProfiles.push({...seed.profile,id:'second'});render()");
+ h.get('buildProfileSelect').onchange({target:{value:'second'}});
+ assert.equal(h.run('remoteTarget.sha'),latestSha);
+ assert.equal(h.get('topLaunch').disabled,true);
+ finish();await new Promise(r=>setImmediate(r));
+ assert.equal(h.get('topLaunch').disabled,false);
+});
+test('Launch uses exactly displayed SHA and rejects newly dirty or changed source',async()=>{
+ const h=harness();h.seed();await h.run('refreshOutput()');
+ await h.get('launchOnly').onclick();
+ const call=h.calls.find(c=>c.name==='launch_existing');
+ assert.equal(call.args.expectedSha,sha);
+ assert.equal(call.args.workspace,project.workspace);
+ const dirty=harness({current:{...project,dirty:true}});
+ dirty.seed();dirty.run("outputInfo={bytes:50};render()");await dirty.get('launchOnly').onclick();
+ assert.equal(dirty.calls.some(c=>c.name==='launch_existing'),false);
+ assert.equal(dirty.get('topLaunch').disabled,true);
+ const moved=harness({current:{...project,sha:latestSha}});
+ moved.seed();moved.run("outputInfo={bytes:50};render()");await moved.get('launchOnly').onclick();
+ assert.equal(moved.calls.some(c=>c.name==='launch_existing'),false);
+ assert.equal(moved.get('topLaunch').disabled,true);
 });

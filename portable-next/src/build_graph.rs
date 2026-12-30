@@ -26,46 +26,9 @@ fn changes(old:&BTreeMap<String,String>,new:&BTreeMap<String,String>)->String{
     if changed.is_empty(){"изменился состав ключа".into()}else{changed.join(", ")}
 }
 
-pub(crate) fn hash_path(root: &Path, path: &Path, records: &mut BTreeMap<String,String>) -> Result<(),String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !path.canonicalize().map_err(|e|e.to_string())?.starts_with(root) {
-        return Err("Cache output contains a link outside the workspace".into());
-    }
-    let rel = path.strip_prefix(root).map_err(|e|e.to_string())?.to_string_lossy().replace('\\', "/");
-    if meta.is_dir() {
-        records.insert(rel, "directory".into());
-        for entry in std::fs::read_dir(path).map_err(|e|e.to_string())? {
-            hash_path(root, &entry.map_err(|e|e.to_string())?.path(), records)?;
-        }
-    } else if meta.is_file() && (meta.len() > 0 || !rel.ends_with(".exe") && !rel.ends_with("index.html")) {
-        records.insert(rel, file_sha256(path)?);
-    } else {
-        return Err(format!("Missing or empty cache artifact: {}",path.display()));
-    }
-    Ok(())
-}
-
-// Only the two independent historical EXEs use this path. Join both reads
-// before returning an error so quarantine cannot race a reader.
-pub(crate) fn hash_exe_pair(root: &Path, first: &str, second: &str) -> Result<BTreeMap<String,String>,String> {
-    let read = |relative: &str| -> Result<_,String> {
-        let path = safe_relative(root, relative)?;
-        let mut files = BTreeMap::new();
-        hash_path(root, &path, &mut files)?;
-        Ok(files)
-    };
-    std::thread::scope(|scope| {
-        let background = std::thread::Builder::new().spawn_scoped(scope, || read(second));
-        let left = read(first);
-        let right = match background {
-            Ok(handle) => handle.join().map_err(|_| "Output verification thread panicked")?,
-            Err(_) => read(second),
-        };
-        let mut files = left?;
-        files.extend(right?);
-        Ok(files)
-    })
-}
+#[path = "output_hash.rs"]
+mod output_hash;
+pub(crate) use output_hash::{hash_path,hash_exe_pair,hash_declared_paths};
 
 pub(crate) fn quarantine(root: &Path, relative: &str, backup: &Path) -> Result<(),String> {
     let path = safe_relative(root, relative)?;
@@ -113,6 +76,17 @@ impl Graph {
         }).collect::<Result<Vec<_>,String>>()?;
         self.pending=self.plan.inputs(name,&self.tree,steps,&self.env,&deps)?;
         let key=cache_key(&self.pending)?;
+        // Adopt an existing immutable runtime only after verifying all seven
+        // bytes against the embedded pin. A changed recipe/SHA cannot force a
+        // download of already valid artifacts. Production still executes its
+        // declared steps; no release or test gate is relaxed.
+        if self.plan.immutable_runtime(name){
+            if let Ok(outputs)=self.outputs(name){
+                self.records.insert(name.to_string(),Receipt{key:key.clone(),factors:self.pending.clone(),outputs});
+                self.save()?;
+                return Ok((key,!self.production,"Runtime 7/7 verified against immutable pin".into()));
+            }
+        }
         let (matched,reason)=match self.records.get(name) {
             None=>(false,"receipt missing".to_owned()),
             Some(r) if r.key!=key=>(false,format!("Изменились входы — {}",changes(&r.factors,&self.pending))),

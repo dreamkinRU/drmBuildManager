@@ -12,6 +12,7 @@ on:
       - 'portable-next/src/studio.rs'
       - 'tools/modular/materialize.py'
       - 'portable-next/src/build_graph.rs'
+      - 'portable-next/src/output_hash.rs'
       - 'tests/native/*studio-component-cache.py'
       - '.github/workflows/local-modular.yml'
 permissions:
@@ -156,6 +157,7 @@ jobs:
         id: studio
         shell: pwsh
         env:
+          # output_hash.rs проверяет байты при каждом запуске. Рецепт и схема остаются в ключе.
           RULES: ${{ hashFiles('portable-next/src/studio.rs', 'portable-next/src/build_graph.rs', 'profiles/drmllmstudio-*/profile.json', 'tools/modular/*.py', 'tools/modular/*.json', 'tests/native/studio-component-cache.py') }}
         run: |
           if (!$env:RULES -or !$env:ImageVersion) { throw 'Missing cache identity' }
