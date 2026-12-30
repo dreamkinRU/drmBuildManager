@@ -67,6 +67,39 @@ pub(crate) fn hash_exe_pair(root: &Path, first: &str, second: &str) -> Result<BT
     })
 }
 
+// Bounded parallel reads of independent declared outputs. No cached
+// metadata replaces a digest, and we join every reader before reporting an
+// error so a subsequent quarantine cannot race an unfinished verifier.
+pub(crate) fn hash_declared_paths(root:&Path,paths:&[&str])->Result<BTreeMap<String,String>,String>{
+    let read=|relative:&str|->Result<BTreeMap<String,String>,String>{
+        let path=safe_relative(root,relative)?;
+        let mut files=BTreeMap::new();
+        hash_path(root,&path,&mut files)?;
+        Ok(files)
+    };
+    let mut files=BTreeMap::new();
+    for chunk in paths.chunks(4){
+        let results=std::thread::scope(|scope|{
+            let jobs:Vec<_>=chunk.iter().skip(1).map(|&path|
+                (path,std::thread::Builder::new().spawn_scoped(scope,move||read(path)))).collect();
+            let first=read(chunk[0]);
+            let rest=jobs.into_iter().map(|(path,job)|match job{
+                Ok(h)=>h.join().unwrap_or_else(|_|Err("Output verification thread panicked".into())),
+                Err(_)=>read(path)
+            }).collect::<Vec<_>>();
+            std::iter::once(first).chain(rest).collect::<Vec<_>>()
+        });
+        for result in results {
+            for (relative,hash) in result? {
+                if files.insert(relative.clone(),hash).is_some(){
+                    return Err(format!("Duplicate cache output: {relative}"))
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
 pub(crate) fn quarantine(root: &Path, relative: &str, backup: &Path) -> Result<(),String> {
     let path = safe_relative(root, relative)?;
     if !path.exists() { return Ok(()); }
@@ -158,6 +191,23 @@ impl Graph {
 mod tests {
     use super::*;
     use super::studio::{paths,input_tree,factors};
+    #[test]
+    fn bounded_parallel_hashes_are_exact_and_reject_missing_duplicate_outputs(){
+        let root=std::env::temp_dir().join(format!("dbm-parallel-hash-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        let paths=["a.dll","b.dll","c.dll","d.dll","e.dll"];
+        for p in paths {std::fs::write(root.join(p),p.as_bytes()).unwrap();}
+        let mut serial=BTreeMap::new();
+        for p in paths {hash_path(&root,&root.join(p),&mut serial).unwrap();}
+        assert_eq!(hash_declared_paths(&root,&paths).unwrap(),serial);
+        std::fs::write(root.join("c.dll"),b"x.dll").unwrap(); // same length, changed bytes
+        assert_ne!(hash_declared_paths(&root,&paths).unwrap(),serial);
+        assert!(hash_declared_paths(&root,&["a.dll","a.dll"]).is_err());
+        assert!(hash_declared_paths(&root,&["missing.dll","b.dll"]).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn cache_tracks_recipe_not_application_version() {
         let initial=factors("worker","tree",&[],"tools",&[],false).unwrap();

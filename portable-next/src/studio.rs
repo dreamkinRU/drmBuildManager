@@ -474,10 +474,12 @@ impl Plan {
                 pending = &[];
             }
         }
+        // The declared component output set is independent; keep current
+        // hashes and pin checks while overlapping CPU/I/O work.
+        result.extend(super::build_graph::hash_declared_paths(root,pending)?);
         for p in pending {
             let path=safe_relative(root,p)?;
             if matches!(name,"runtime"|"shader") && !std::fs::metadata(&path).is_ok_and(|m|m.is_file() && m.len()>0) { return Err(format!("Missing or empty modular artifact: {p}")); }
-            hash_path(root,&path,&mut result)?;
             if name=="stable-runtime" {verify_asset(&path,result.get(*p))?;}
             if self.stable_038 && name=="worker" {verify_asset_038(&path,result.get(*p))?;}
             if self.modular && matches!(name,"runtime"|"shader") {

@@ -2618,20 +2618,29 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
         let node=scope.spawn(||->Result<Option<(String,Vec<(&str,Result<String,String>)>)>,String>{
             let Some(node_file)=build.prerequisites.get("nodeVersionFile") else{return Ok(None)};
             let expected=std::fs::read_to_string(safe_relative(root,node_file)?).map_err(|e|e.to_string())?;
-            let actual=probe("node",&["--version"])?;
+            // All five read the same finalized environment; npm --version
+            // does not depend on the result of the separate Node probe.
+            // Join every reader before returning even on a wrong Node version.
+            let started=std::time::Instant::now();
+            let (actual,results)=std::thread::scope(|inner|{
+                let handles=["npm.cmd","python","cmake","ninja"].into_iter()
+                    .map(|tool|(tool,std::thread::Builder::new().spawn_scoped(inner,move ||probe(tool,&["--version"]))))
+                    .collect::<Vec<_>>();
+                let actual=probe("node",&["--version"]);
+                let results=handles.into_iter().map(|(tool,handle)|{
+                    let result=match handle {
+                        Ok(handle)=>handle.join().unwrap_or_else(|_|Err(format!("Проверка {tool}: поток завершился аварийно"))),
+                        Err(_)=>probe(tool,&["--version"]),
+                    };
+                    (tool,result)
+                }).collect::<Vec<_>>();
+                (actual,results)
+            });
+            report("timing",format!("Performance: toolchain node fanout {} ms",started.elapsed().as_millis()),0);
+            let actual=actual?;
             if actual.trim_start_matches('v')!=expected.trim().trim_start_matches('v'){
                 return Err(format!("Нужен Node.js {}, обнаружен {actual}. Установите указанную версию Node.js.",expected.trim()))
             }
-            // These four probes are independent; join all before returning.
-            let results=std::thread::scope(|inner|{
-                let handles=["npm.cmd","python","cmake","ninja"].into_iter()
-                    .map(|tool|(tool,inner.spawn(move ||probe(tool,&["--version"]))))
-                    .collect::<Vec<_>>();
-                handles.into_iter().map(|(tool,handle)|{
-                    let result=handle.join().unwrap_or_else(|_|Err(format!("Проверка {tool}: поток завершился аварийно")));
-                    (tool,result)
-                }).collect::<Vec<_>>()
-            });
             Ok(Some((actual,results)))
         });
         let vulkan=scope.spawn(||->Result<Option<String>,String>{
