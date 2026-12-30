@@ -54,7 +54,18 @@ pub(crate) fn hash_declared_paths(root:&Path,paths:&[&str])->Result<BTreeMap<Str
         Ok(files)
     };
     let mut files=BTreeMap::new();
-    for chunk in paths.chunks(4){
+    // Сначала проверяем крупные DLL и EXE. Размер влияет только на порядок,
+    // hash_path всё равно читает каждый файл и проверяет его путь.
+    let mut ordered=paths.to_vec();
+    if ordered.len()>4 {
+        ordered.sort_by_cached_key(|&relative|{
+            let size=safe_relative(root,relative).ok()
+                .and_then(|path|std::fs::symlink_metadata(path).ok())
+                .map_or(0,|m|m.len());
+            std::cmp::Reverse(size)
+        });
+    }
+    for chunk in ordered.chunks(4){
         let results=std::thread::scope(|scope|{
             let jobs:Vec<_>=chunk.iter().skip(1).map(|&path|
                 (path,std::thread::Builder::new().spawn_scoped(scope,move||read(path)))).collect();

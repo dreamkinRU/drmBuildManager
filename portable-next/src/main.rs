@@ -276,10 +276,10 @@ fn inspect(workspace:String)->Result<Project,String> {
     Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch,sha:sha.into(),dirty,commit_date:commit_date.into(),version,changed_paths})
 }
 // Сведения для карточки версии не нужны при повторных проверках сборки.
-fn inspect_build(workspace:String)->Result<Project,String>{
+fn inspect_build(workspace:String,profile:Option<&BuildProfile>)->Result<Project,String>{
     let path=PathBuf::from(&workspace).canonicalize().map_err(|e|format!("Путь проекта {workspace}: {e}"))?;
     let (location,origin,status)=std::thread::scope(|scope|{
-        let location=scope.spawn(||git(&path,&["rev-parse","--show-toplevel"]));
+        let location=scope.spawn(||studio::build_root(&path,profile));
         let origin=scope.spawn(||git(&path,&["remote","get-url","origin"]));
         // Без переименований у каждой записи ровно одно поле до NUL.
         let status=git(&path,&["status","--porcelain=v2","--branch","--no-ahead-behind",
@@ -1413,17 +1413,17 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
 fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool,selected_sha:&str)->Result<(),String>{
     let preflight_started=std::time::Instant::now();
     notify("info",format!("Локальная подготовка (без обновления исходников): {}",workspace),0);
-    let project=inspect_build(workspace)?;
-    if selected_sha.len()!=40||!selected_sha.bytes().all(|b|b.is_ascii_hexdigit())||!selected_sha.eq_ignore_ascii_case(&project.sha){
-        return Err("SHA изменился после выбора ревизии или не был выбран; повторите проверку проекта".into())
-    }
-    if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Подготовка остановлена пользователем".into())}
-    let root=PathBuf::from(&project.workspace);
     notify("info",format!("Чтение профиля: {}",profile_id),0);
     let profile_path=profile_file(&profile_id)?;
     let bytes=std::fs::read(&profile_path).map_err(|e|e.to_string())?;
     let profile_sha256=build_graph::digest(&bytes);
     let mut build:BuildProfile=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+    let project=inspect_build(workspace,Some(&build))?;
+    if selected_sha.len()!=40||!selected_sha.bytes().all(|b|b.is_ascii_hexdigit())||!selected_sha.eq_ignore_ascii_case(&project.sha){
+        return Err("SHA изменился после выбора ревизии или не был выбран; повторите проверку проекта".into())
+    }
+    if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Подготовка остановлена пользователем".into())}
+    let root=PathBuf::from(&project.workspace);
     if !build.matches_repository(&project.origin){return Err("Профиль предназначен для другого репозитория".into())}
     if build.repository.is_some() && project.dirty{return Err("Есть локальные изменения: требуется отдельный чистый worktree".into())}
     let local_hash=local_inputs(&root,&build)?;
@@ -1451,7 +1451,6 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         if let Some(value)=step.env.get("CMAKE_BUILD_PARALLEL_LEVEL") {notify("info",format!("Параллельность CMake: {value}"),0);}
     }
     let expected_sha=build.resolve_source_sha(&root)?;
-    studio::check_tag(&root,&build)?;
     if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err(format!("Профиль закреплён за SHA {}, выбранный проект — {}. Обновите профиль или выберите нужную ревизию.",expected_sha,project.sha))}
     // A compatible local pin is the build target, not a claim that origin/main is current.
     // The profile, source tree, toolchain and output receipts are still checked as before.
@@ -1529,7 +1528,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
                 (values,started.elapsed())
             });
             if result.is_ok(){
-                match inspect_build(project.workspace.clone()){
+                match inspect_build(project.workspace.clone(),None){
                     Ok(current) if current.sha==project.sha && current.origin==project.origin && (build.repository.is_none() || !current.dirty)=>{},
                     Ok(current)=>{let changes=source_changes(&root,&current.origin).map(|v|v.join("; ")).unwrap_or_else(|e|format!("git status: {e}"));result=Err(format!("Исходники изменились во время сборки; результат не принят; SHA {} -> {}; origin {}; unexpected changes: {}",project.sha,current.sha,current.origin,changes));},
                     Err(error)=>result=Err(error)
@@ -1597,13 +1596,14 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         result=(||->Result<(),String>{
             if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Сборка остановлена".into())}
             let launch_started=std::time::Instant::now();
-            let current=inspect_build(project.workspace.clone())?;
+            let current=inspect_build(project.workspace.clone(),Some(&build))?;
             if current.sha!=project.sha || current.origin!=project.origin || (build.repository.is_some()&&current.dirty) || file_sha256(&profile_path)?!=profile_sha256{
                 return Err("Исходники или профиль изменились перед запуском".into())
             }
             let git_ms=launch_started.elapsed().as_millis();
             let receipt_started=std::time::Instant::now();
-            verified_receipt(&current,&profile_id,&profile_sha256,&build)?;
+            // build_root уже проверил тег именно в этой рабочей копии.
+            verify_manifest_and_artifacts(&current,&profile_id,&profile_sha256,&build)?;
             let receipt_ms=receipt_started.elapsed().as_millis();
             let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
             let executable=safe_relative(&root,&output.path)?;
@@ -1908,6 +1908,9 @@ fn file_sha256(path:&Path)->Result<String,String>{
 // launch eligibility, and every artifact hash is rechecked before a launch.
 fn verified_receipt(project:&Project,profile_id:&str,profile_hash:&str,build:&BuildProfile)->Result<(),String>{
     studio::check_tag(Path::new(&project.workspace),build)?;
+    verify_manifest_and_artifacts(project,profile_id,profile_hash,build)
+}
+fn verify_manifest_and_artifacts(project:&Project,profile_id:&str,profile_hash:&str,build:&BuildProfile)->Result<(),String>{
     let logs=config_file("logs")?;
     let mut candidates=std::fs::read_dir(logs).map_err(|_|"Нет подтверждённой сборки; сначала соберите приложение".to_string())?
         .filter_map(Result::ok).map(|e|e.path()).filter(|p|p.file_name().is_some_and(|n|n.to_string_lossy().ends_with(".manifest.json"))).collect::<Vec<_>>();
@@ -3789,10 +3792,16 @@ mod failure_injection_tests {
     fn fi_build_inspection_matches_git_for_dirty_and_detached(){
         let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
         let f=fixture("build-inspect");
+        let pinned:BuildProfile=serde_json::from_slice(include_bytes!("../../profiles/drmllmstudio-stable-038/profile.json")).unwrap();
+        let workspace=f.root.to_string_lossy().to_string();
+        assert!(inspect_build(workspace.clone(),Some(&pinned)).is_err());
+        git(&f.root,&["tag","v0.1.38","HEAD"]).unwrap();
+        let error=inspect_build(workspace,Some(&pinned)).err().expect("wrong tag must fail");
+        assert!(error.contains("не совпадает"),"{error}");
         let check=||{
             let path=f.root.to_string_lossy().to_string();
             let ui=inspect(path.clone()).unwrap();
-            let build=inspect_build(path).unwrap();
+            let build=inspect_build(path,None).unwrap();
             assert_eq!((build.sha,build.branch,build.origin,build.dirty,build.changed_paths.len()),
                        (ui.sha,ui.branch,ui.origin,ui.dirty,ui.changed_paths.len()));
         };

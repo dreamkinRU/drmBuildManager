@@ -280,6 +280,24 @@ pub(crate) fn check_stable_profile(profile:&BuildProfile)->Result<(),String>{
     Ok(())
 }
 
+// Проверяем тот же локальный тег одновременно с получением корня рабочей копии.
+// Для динамических релизов сохраняется дополнительная проверка контракта.
+pub(crate) fn build_root(root:&Path,profile:Option<&BuildProfile>)->Result<String,String>{
+    if let Some(profile)=profile {
+        if let Some((sha,tag,_,_,_,_))=stable_release(profile){
+            check_stable_profile(profile)?;
+            let response=git(root,&["rev-parse","--show-toplevel","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")])?;
+            let (path,actual)=response.rsplit_once('\n').ok_or("Нет SHA локального тега")?;
+            if actual!=sha{return Err(format!("Тег {tag} не совпадает с закреплённым SHA"))}
+            if is_release_profile(profile){
+                check_release_recipe(root,profile.source_sha.as_deref().ok_or("Нет SHA")?,profile.release_tag.as_deref().ok_or("Нет тега")?)?;
+            }
+            return Ok(path.trim_end_matches('\r').to_owned());
+        }
+    }
+    git(root,&["rev-parse","--show-toplevel"])
+}
+
 pub(crate) fn check_tag(root:&Path,profile:&BuildProfile)->Result<(),String>{
     if let Some((sha,tag,_,_,_,_))=stable_release(profile){
         check_stable_profile(profile)?;
