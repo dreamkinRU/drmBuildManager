@@ -1091,6 +1091,13 @@ async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String
  tauri::async_runtime::spawn_blocking(move||{
  let project=inspect(workspace)?;let mut found=Vec::new();let folder=profile_folder()?;
  if !folder.exists(){return Ok(found)}
+ #[cfg(windows)]
+ {
+    let origin=project.origin.trim().to_ascii_lowercase();
+    if is_studio_repo(origin.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/')){
+        prewarm_studio_msvc();
+    }
+ }
  for entry in std::fs::read_dir(folder).map_err(|e|e.to_string())?{
  let entry=entry.map_err(|e|e.to_string())?;
  if !entry.file_type().map_err(|e|e.to_string())?.is_dir(){continue}
@@ -2357,7 +2364,34 @@ fn msvc_cache_miss_reason(previous:&MsvcActivation,vc:&Path,inherited:&[(String,
     None
 }
 #[cfg(windows)]
+static MSVC_DISCOVERY:Mutex<()>=Mutex::new(());
+
+#[cfg(windows)]
+fn prewarm_studio_msvc(){
+    // Only on Studio selection. Never wait on the UI or start provisioning.
+    static START:std::sync::Once=std::sync::Once::new();
+    START.call_once(||{
+        let _=std::thread::Builder::new().name("studio-msvc".into()).spawn(||{
+            let Ok(_guard)=MSVC_DISCOVERY.try_lock() else{return};
+            let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
+            if !cache.lock().is_ok_and(|entry|entry.is_none()){return}
+            let quiet:Reporter=Arc::new(|_,_,_|{});
+            // Failures are not cached. The build always validates or retries.
+            let _=msvc_activation_locked(&quiet);
+        });
+    });
+}
+
+#[cfg(windows)]
 fn msvc_activation_cached(report:&Reporter)->Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>{
+    let started=std::time::Instant::now();
+    let _guard=MSVC_DISCOVERY.lock().map_err(|_|"MSVC discovery lock poisoned")?;
+    report("timing",format!("Performance: MSVC discovery wait {} ms",started.elapsed().as_millis()),0);
+    msvc_activation_locked(report)
+}
+
+#[cfg(windows)]
+fn msvc_activation_locked(report:&Reporter)->Result<(PathBuf,Vec<(String,std::ffi::OsString)>),String>{
     let inherited=msvc_inherited();
     let cache=MSVC_ACTIVATION.get_or_init(||Mutex::new(None));
     let previous=cache.lock().map_err(|_|"MSVC activation cache poisoned")?.clone();

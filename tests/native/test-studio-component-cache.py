@@ -38,6 +38,17 @@ class ComponentCache(unittest.TestCase):
         })
         self.receipt.write_text(json.dumps(self.records))
 
+    def test_reader_change_runs_native_without_invalidating_components(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/local-modular.yml").read_text(encoding="utf-8")
+        reader = "portable-next/src/output_hash.rs"
+        self.assertIn(reader, workflow.split("permissions:", 1)[0])
+        rules, = [line for line in workflow.splitlines() if line.strip().startswith("RULES:")]
+        self.assertNotIn(reader, rules)
+        self.assertNotIn("portable-next/src/*", rules)
+        for required in ("studio.rs", "build_graph.rs", "profile.json", "tools/modular/*.json",
+                         "tools/modular/*.py", "studio-component-cache.py"):
+            self.assertIn(required, rules)
+
     def test_round_trip(self):
         first = transfer(self.root, self.dest, self.profile)
         fresh = self.root / "fresh"
