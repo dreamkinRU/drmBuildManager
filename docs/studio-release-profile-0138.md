@@ -61,3 +61,8 @@
   продуктового решения: это меняет безопасный путь результата и lifecycle.
 - Неподдерживаемые новые рецепты/Runtime, ошибки сети, отсутствие тега
   у shallow checkout и неготовый EXE намеренно блокируют действие.
+
+## CI: контроль предварительной проверки
+
+- Цикл №1: [Fast #52713024426](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52713024426) остановился до компиляции: User-Agent включал CARGO_PKG_VERSION в модуле графа, что нарушило существующее статическое правило. [Native #52713024372](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52713024372) не получил Fast-артефакт.
+- User-Agent теперь фиксирует версию протокола профилей, а не версию приложения Builder. Тест и Release Gate не изменены. Локально check_candidate PASS, test_candidate 3/3, test_stable_runtime 3/3, test_stable_runtime_038 3/3, Node 53/53 PASS. Следующий цикл необходим для изменённого HEAD.

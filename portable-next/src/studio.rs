@@ -139,7 +139,7 @@ fn studio_api(path:&str)->Result<serde_json::Value,String>{
     use std::{io::Read,time::Duration};
     // Fixed official repository, no redirects and bounded metadata only.
     let client=reqwest::blocking::Client::builder().timeout(Duration::from_secs(12)).connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none()).user_agent(concat!("drmBuildManager/",env!("CARGO_PKG_VERSION"))).build().map_err(|e|e.to_string())?;
+        .redirect(reqwest::redirect::Policy::none()).user_agent("drmBuildManager-Studio-profile/1").build().map_err(|e|e.to_string())?;
     let response=client.get(format!("https://api.github.com/repos/dreamkinRU/drmLLMstudio/{path}")).send().map_err(|e|e.to_string())?;
     if !response.status().is_success(){return Err(format!("GitHub Studio: HTTP {}",response.status()))}
     let mut bytes=Vec::new();
