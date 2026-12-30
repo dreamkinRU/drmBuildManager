@@ -64,7 +64,7 @@ def copy_verified(src, dest, spec):
 
 def acquire(url, dest, spec, opener, sleep):
     for attempt in range(1, ATTEMPTS + 1):
-        print(f"Runtime: {dest.name} — скачивание {attempt}/{ATTEMPTS}", flush=True)
+        print(f"Runtime: {dest.name} - download {attempt}/{ATTEMPTS}", flush=True)
         try:
             with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
                 stage = Path(tmp) / dest.name
@@ -94,7 +94,7 @@ def acquire(url, dest, spec, opener, sleep):
                 raise RuntimeError(f"Runtime: {dest.name} — загрузка не удалась "
                                    f"({attempt}/{ATTEMPTS}): {error}; проверенные файлы сохранены") from error
             delay = 2 ** (attempt - 1)
-            print(f"Runtime: {dest.name} — временная ошибка {error}; повтор через {delay} с", flush=True)
+            print(f"Runtime: {dest.name} - transient {ascii(error)}; retry in {delay}s", flush=True)
             sleep(delay)
 
 
@@ -123,11 +123,11 @@ def materialize(pin, root, offline=False, opener=urllib.request.urlopen, sleep=t
             staged = binaries / staged_name
             if valid(dest, spec):
                 copy_verified(dest, src, spec)
-                print(f"Runtime: {name} — кэш восстановлен из candidate", flush=True)
+                print(f"Runtime: {name} - cache restored from candidate", flush=True)
             elif (staged.resolve().is_relative_to(workspace)
                   and valid(staged, spec)):
                 copy_verified(staged, src, spec)
-                print(f"Runtime: {name} — кэш восстановлен из binaries", flush=True)
+                print(f"Runtime: {name} - cache restored from binaries", flush=True)
             elif offline:
                 raise ValueError("Повреждение или отсутствие кэша " + name)
             else:

@@ -10,6 +10,7 @@ import unittest
 import ssl
 import socket
 import http.client
+from contextlib import redirect_stdout
 import urllib.error
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -173,6 +174,19 @@ class ReliableRuntime(unittest.TestCase):
         self.run_materialize()
         self.assertEqual(len(self.calls), 3)
         self.assertEqual(self.sleeps, [1, 2])
+
+    def test_cp1252_diagnostics_cannot_abort_materialization(self):
+        self.damage()
+        self.failures = [urllib.error.URLError(TimeoutError("Сбой TLS: проверка"))]
+        self.assertEqual(len(self.calls), 0)
+        data = io.BytesIO()
+        out = io.TextIOWrapper(data, encoding="cp1252", errors="strict")
+        with redirect_stdout(out):
+            self.run_materialize()
+        out.flush()
+        self.assertIn(b"retry in 1s", data.getvalue())
+        self.assertEqual(len(self.calls), 2)
+        out.detach()
 
     def test_permanent_dns_failure_stops(self):
         self.damage()
