@@ -21,7 +21,7 @@ pub(super) fn bounded_git_command(cmd:&mut Command,operation:&str,timeout:Durati
         let elapsed=started.elapsed();
         if elapsed>=timeout{break Err(format!("Git {operation}: превышено {} с. Проверьте сеть, доступ к репозиторию или состояние рабочей копии.",timeout.as_secs()))}
         if elapsed.as_secs()>=next_heartbeat{progress(elapsed.as_secs());next_heartbeat+=12;}
-        std::thread::sleep(Duration::from_millis(10));
+        wait_process_slice(&child,10);
     };
     // Closing a kill-on-close Job terminates remaining owned helpers as well.
     // Avoid leaving a credential helper or child holding a pipe open on timeout.
@@ -45,7 +45,7 @@ pub(super) fn git(path:&Path,args:&[&str])->Result<String,String> {
     if operation=="fetch"{return network_git(path,args,||false,|_|{})}
     let mut cmd=Command::new("git");
     cmd.current_dir(external_path(path)).args(args);
-    if matches!(operation,"show"|"rev-parse"|"remote"|"status"|"ls-files"|"for-each-ref"|"cat-file"|"diff")||(operation=="worktree"&&args.get(1)==Some(&"list")){
+    if matches!(operation,"show"|"rev-parse"|"remote"|"status"|"ls-tree"|"ls-files"|"for-each-ref"|"cat-file"|"diff")||(operation=="worktree"&&args.get(1)==Some(&"list")){
         cmd.env("GIT_OPTIONAL_LOCKS","0");
         return bounded_git_command(&mut cmd,operation,Duration::from_secs(60),||false,|_|{});
     }

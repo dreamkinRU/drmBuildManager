@@ -67,11 +67,18 @@ pub(crate) struct Graph {
 }
 
 impl Graph {
+    pub(crate) fn read_tree(root:&Path,profile:&BuildProfile)->Result<String,String>{
+        if profile.steps.iter().all(|s|s.component.is_empty()){return Ok(String::new())}
+        git(root,&["ls-tree","-r","--full-tree","HEAD"])
+    }
+    #[cfg(test)]
     pub(crate) fn new(root: &Path, profile: &BuildProfile, env: String, production: bool) -> Result<Option<Self>,String> {
+        Self::from_tree(root,profile,env,production,Self::read_tree(root,profile)?)
+    }
+    pub(crate) fn from_tree(root:&Path,profile:&BuildProfile,env:String,production:bool,tree:String)->Result<Option<Self>,String>{
         if profile.steps.iter().all(|s|s.component.is_empty()) { return Ok(None); }
         let plan=studio::Plan::parse(profile)?;
         let root=root.canonicalize().map_err(|e|e.to_string())?;
-        let tree=git(&root,&["ls-tree","-r","--full-tree","HEAD"])?;
         let file=safe_relative(&root,plan.receipt())?;
         let records=std::fs::read(&file).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
         let unique=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();

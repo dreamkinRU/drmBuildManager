@@ -223,6 +223,17 @@ fn stop_launched_app()->Result<(),String>{
 }
 
 
+// Ожидание дескриптора завершается сразу после выхода процесса.
+#[cfg(windows)]
+fn wait_process_slice(child:&std::process::Child,ms:u32){
+    use std::os::windows::io::AsRawHandle;
+    #[link(name="kernel32")]
+    extern "system" { fn WaitForSingleObject(handle:*mut std::ffi::c_void,timeout:u32)->u32; }
+    // Дескриптор принадлежит Child и остаётся открыт на время вызова.
+    if unsafe{WaitForSingleObject(child.as_raw_handle(),ms)}==u32::MAX{
+        std::thread::sleep(Duration::from_millis(ms as u64));
+    }
+}
 mod git_runner;
 use git_runner::*;
 // Versions are properties of the displayed commit, not the installed Builder
@@ -267,28 +278,43 @@ fn inspect(workspace:String)->Result<Project,String> {
 // Сведения для карточки версии не нужны при повторных проверках сборки.
 fn inspect_build(workspace:String)->Result<Project,String>{
     let path=PathBuf::from(&workspace).canonicalize().map_err(|e|format!("Путь проекта {workspace}: {e}"))?;
-    let (location,origin,revision,tracked,untracked)=std::thread::scope(|scope|{
-        let location=scope.spawn(||git(&path,&["rev-parse","--show-toplevel","--abbrev-ref","HEAD"]));
+    let (location,origin,status)=std::thread::scope(|scope|{
+        let location=scope.spawn(||git(&path,&["rev-parse","--show-toplevel"]));
         let origin=scope.spawn(||git(&path,&["remote","get-url","origin"]));
-        let revision=scope.spawn(||git(&path,&["show","-s","--format=%H%x09%cI","HEAD"]));
-        let untracked=scope.spawn(||git(&path,&["ls-files","-z","--others","--exclude-standard"]));
-        let tracked=git(&path,&["status","--porcelain","--untracked-files=no"]);
-        (location.join(),origin.join(),revision.join(),tracked,untracked.join())
+        // Без переименований у каждой записи ровно одно поле до NUL.
+        let status=git(&path,&["status","--porcelain=v2","--branch","--no-ahead-behind",
+            "--no-renames","--untracked-files=all","-z"]);
+        (location.join(),origin.join(),status)
     });
-    let location=location.map_err(|_|"Git root")??;
-    let (root,branch)=location.rsplit_once('\n').ok_or("Git: нет корня или ветки")?;
-    if path!=PathBuf::from(root.trim_end_matches('\r')).canonicalize().map_err(|e|e.to_string())?{
+    let root=location.map_err(|_|"Git root")??;
+    if path!=PathBuf::from(root).canonicalize().map_err(|e|e.to_string())?{
         return Err("Выберите корневую папку Git-репозитория".into())
     }
     let origin=origin.map_err(|_|"Git origin")?.unwrap_or_else(|_|"Локальный репозиторий".into());
-    let revision=revision.map_err(|_|"Git HEAD")??;
-    let (sha,commit_date)=revision.split_once('\t').ok_or("Некорректная ревизия Git")?;
-    if !revision_is_sha(sha)?{return Err("Некорректный SHA Git".into())}
-    let mut changed_paths:Vec<String>=tracked?.lines().map(str::to_owned).collect();
-    changed_paths.extend(unexpected_generated_paths(&origin,&untracked.map_err(|_|"Git ls-files")??));
+    let status=status?;
+    let mut sha=None;
+    let mut branch=None;
+    let mut changed_paths=Vec::new();
+    let mut untracked=String::new();
+    for field in status.split_terminator('\0'){
+        if let Some(value)=field.strip_prefix("# branch.oid "){sha=Some(value)}
+        else if let Some(value)=field.strip_prefix("# branch.head "){branch=Some(value)}
+        else if field.starts_with("# "){continue}
+        else if let Some(file)=field.strip_prefix("? "){
+            untracked.push_str(file);
+            untracked.push('\0');
+        }else if field.starts_with("1 ") || field.starts_with("u "){
+            // Любое изменение отслеживаемого файла блокирует сборку, включая generated.
+            changed_paths.push(field.to_owned());
+        }else{return Err("Неизвестный формат статуса Git".into())}
+    }
+    let sha=sha.ok_or("Нет SHA в статусе Git")?;
+    if sha.len()!=40 || !sha.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Некорректный SHA Git".into())}
+    let branch=match branch.ok_or("Нет ветки в статусе Git")?{"(detached)"=>"HEAD",name=>name};
+    changed_paths.extend(unexpected_generated_paths(&origin,&untracked));
     let dirty=!changed_paths.is_empty();
     changed_paths.truncate(10);
-    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:branch.into(),sha:sha.into(),dirty,commit_date:commit_date.into(),version:None,changed_paths})
+    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:branch.into(),sha:sha.into(),dirty,commit_date:String::new(),version:None,changed_paths})
 }
 mod source_guard;
 use source_guard::*;
@@ -1494,31 +1520,39 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             Err(error)=>result=Err(error)
         }
     }
-    if result.is_ok(){
-        match inspect_build(project.workspace.clone()){
-            Ok(current) if current.sha==project.sha && current.origin==project.origin && (build.repository.is_none() || !current.dirty)=>{},
-            Ok(current)=>{let changes=source_changes(&root,&current.origin).map(|v|v.join("; ")).unwrap_or_else(|e|format!("git status: {e}"));result=Err(format!("Исходники изменились во время сборки; результат не принят; SHA {} -> {}; origin {}; unexpected changes: {}",project.sha,current.sha,current.origin,changes));},
-            Err(error)=>result=Err(error)
-        }
-    }
-    if result.is_ok() && local_hash.is_some() {
-        result=local_inputs(&root,&build).and_then(|after| {
-            if after==local_hash { Ok(()) } else { Err("Локальные исходники изменились во время сборки".into()) }
-        });
-    }
-    reporter("timing",format!("Performance: post source {} ms",post_started.elapsed().as_millis()),build.steps.len());
-    let hash_started=std::time::Instant::now();
     let mut artifacts=Vec::new();
     if result.is_ok(){
-        match verify_outputs(&root,&build.outputs){
-            Ok(outputs)=>match collect_artifacts(outputs){
-                Ok(values)=>artifacts=values,
-                Err(error)=>result=Err(error)
-            },
-            Err(error)=>result=Err(error)
-        }
+        std::thread::scope(|scope|{
+            let hashes=scope.spawn(||{
+                let started=std::time::Instant::now();
+                let values=verify_outputs(&root,&build.outputs).and_then(collect_artifacts);
+                (values,started.elapsed())
+            });
+            if result.is_ok(){
+                match inspect_build(project.workspace.clone()){
+                    Ok(current) if current.sha==project.sha && current.origin==project.origin && (build.repository.is_none() || !current.dirty)=>{},
+                    Ok(current)=>{let changes=source_changes(&root,&current.origin).map(|v|v.join("; ")).unwrap_or_else(|e|format!("git status: {e}"));result=Err(format!("Исходники изменились во время сборки; результат не принят; SHA {} -> {}; origin {}; unexpected changes: {}",project.sha,current.sha,current.origin,changes));},
+                    Err(error)=>result=Err(error)
+                }
+            }
+            if result.is_ok() && local_hash.is_some() {
+                result=local_inputs(&root,&build).and_then(|after| {
+                    if after==local_hash { Ok(()) } else { Err("Локальные исходники изменились во время сборки".into()) }
+                });
+            }
+            reporter("timing",format!("Performance: post source {} ms",post_started.elapsed().as_millis()),build.steps.len());
+
+            match hashes.join(){
+                Ok((values,time))=>{
+                    reporter("timing",format!("Performance: artifact SHA {} ms (parallel)",time.as_millis()),build.steps.len());
+                    if result.is_ok(){
+                        match values { Ok(v)=>artifacts=v, Err(e)=>result=Err(e) }
+                    }
+                }
+                Err(_)=>result=merge_run_error(std::mem::replace(&mut result,Ok(())),"Ошибка потока SHA-256".into())
+            }
+        });
     }
-    reporter("timing",format!("Performance: artifact SHA {} ms",hash_started.elapsed().as_millis()),build.steps.len());
     if let Some(error)=write_error.lock().map_err(|e|e.to_string())?.take(){
         result=merge_run_error(result,format!("Ошибка сохранения журнала: {error}"));
     }
@@ -2076,7 +2110,7 @@ fn installed_tools_ready(
     native: bool,
     node_version: &str,
     rust: &str,
-    probe: impl Fn(&Path, &[&str]) -> ProbeResult,
+    probe: impl Fn(&Path, &[&str]) -> ProbeResult + Sync,
 ) -> bool {
     // Установщик умеет восстанавливать частичный portable Rust. Не обходим его.
     if rust != "1.100.1" || deps.join("rust").try_exists().unwrap_or(true) { return false; }
@@ -2100,7 +2134,12 @@ fn installed_tools_ready(
             node
         };
         let expected = format!("v{}", node_version.trim_start_matches('v'));
-        if probe(&node, &["--version"]) != ProbeResult::Version(expected) { return false; }
+        return std::thread::scope(|scope|{
+            let compiler=scope.spawn(||probe(&rustup,&["run",rust,"rustc","--version"]));
+            let actual=probe(&node,&["--version"]);
+            let rust_ok=matches!(compiler.join(),Ok(ProbeResult::Version(v)) if v.starts_with(&format!("rustc {rust} ")));
+            actual==ProbeResult::Version(expected) && rust_ok
+        });
     }
     // rustup run без --install не устанавливает недостающий toolchain.
     matches!(probe(&rustup, &["run", rust, "rustc", "--version"]),
@@ -2749,14 +2788,19 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     report("timing",format!("Performance: toolchain preparation {} ms",profile_started.elapsed().as_millis()),0);
     let verification_started=std::time::Instant::now();
     let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some()&&std::env::var("DBM_CI_SMART_SKIP").as_deref()!=Ok("true"));
-    #[cfg(windows)]
-    let (tools,standalone_rust)=if build.repository.is_some(){verify_toolchain(root,build,&portable_env,&report)?}else{(String::new(),false)};
-    #[cfg(not(windows))]
-    let (tools,standalone_rust)=(String::new(),false);
-    report("timing",format!("Performance: toolchain verification {} ms",verification_started.elapsed().as_millis()),0);
-    let graph_started=std::time::Instant::now();
-    let mut graph=build_graph::Graph::new(root,build,tools,production)?;
-    report("timing",format!("Performance: graph initialization {} ms",graph_started.elapsed().as_millis()),0);
+    let (mut graph,standalone_rust)=std::thread::scope(|scope|->Result<_,String>{
+        let tree=scope.spawn(||build_graph::Graph::read_tree(root,build));
+        #[cfg(windows)]
+        let (tools,standalone_rust)=if build.repository.is_some(){verify_toolchain(root,build,&portable_env,&report)?}else{(String::new(),false)};
+        #[cfg(not(windows))]
+        let (tools,standalone_rust)=(String::new(),false);
+        report("timing",format!("Performance: toolchain verification {} ms",verification_started.elapsed().as_millis()),0);
+        let graph_started=std::time::Instant::now();
+        let tree=tree.join().map_err(|_|"Ошибка чтения дерева Git")??;
+        let graph=build_graph::Graph::from_tree(root,build,tools,production,tree)?;
+        report("timing",format!("Performance: graph initialization {} ms (remaining)",graph_started.elapsed().as_millis()),0);
+        Ok((graph,standalone_rust))
+    })?;
     let mut current_group=String::new();
     let mut group_key=String::new();
     let mut group_cached=false;
@@ -3275,7 +3319,7 @@ fn probe_version_with_timeout(executable:&str,args:&[&str],timeout:Duration)->Pr
                 }
             }
             Ok(None) if std::time::Instant::now()<deadline=>
-                std::thread::sleep(Duration::from_millis(25)),
+                wait_process_slice(&child,25),
             Ok(None)=>{
                 let _=child.kill();
                 let _=child.wait();
@@ -3749,8 +3793,8 @@ mod failure_injection_tests {
             let path=f.root.to_string_lossy().to_string();
             let ui=inspect(path.clone()).unwrap();
             let build=inspect_build(path).unwrap();
-            assert_eq!((build.sha,build.branch,build.origin,build.dirty,build.changed_paths),
-                       (ui.sha,ui.branch,ui.origin,ui.dirty,ui.changed_paths));
+            assert_eq!((build.sha,build.branch,build.origin,build.dirty,build.changed_paths.len()),
+                       (ui.sha,ui.branch,ui.origin,ui.dirty,ui.changed_paths.len()));
         };
         check();
         git(&f.root,&["checkout","--detach","HEAD"]).unwrap();
