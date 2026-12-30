@@ -333,6 +333,10 @@ jobs:
           $env:DBM_CI_DIRTY_CASE='false'
           $env:DBM_CI_MATCHING_STAGED_CASE='true'
           ./tests/native/capture-window.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
+      - name: Real Studio v0.1.42 profile readiness and restart without compilation
+        if: steps.scope.outputs.regression == 'true'
+        shell: pwsh
+        run: ./tests/native/studio-release-profile.ps1 -Exe portable-dist/drmbuildmanager.exe -Evidence portable-dist
       - name: Capture layout preview (static browser render)
         if: steps.scope.outputs.regression == 'true'
         continue-on-error: true

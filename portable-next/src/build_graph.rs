@@ -113,6 +113,17 @@ impl Graph {
         }).collect::<Result<Vec<_>,String>>()?;
         self.pending=self.plan.inputs(name,&self.tree,steps,&self.env,&deps)?;
         let key=cache_key(&self.pending)?;
+        // Adopt an existing immutable runtime only after verifying all seven
+        // bytes against the embedded pin. A changed recipe/SHA cannot force a
+        // download of already valid artifacts. Production still executes its
+        // declared steps; no release or test gate is relaxed.
+        if self.plan.immutable_runtime(name){
+            if let Ok(outputs)=self.outputs(name){
+                self.records.insert(name.to_string(),Receipt{key:key.clone(),factors:self.pending.clone(),outputs});
+                self.save()?;
+                return Ok((key,!self.production,"Runtime 7/7 verified against immutable pin".into()));
+            }
+        }
         let (matched,reason)=match self.records.get(name) {
             None=>(false,"receipt missing".to_owned()),
             Some(r) if r.key!=key=>(false,format!("Изменились входы — {}",changes(&r.factors,&self.pending))),
