@@ -6,6 +6,7 @@ on:
       - 'profiles/drmllmstudio-stable-037/**'
       - 'profiles/drmllmstudio-stable-038/**'
       - 'tools/modular/stable_runtime_038.py'
+      - 'tools/modular/stable_runtime_038_v2.py'
       - 'tools/modular/studio-stable-038.json'
       - 'tools/modular/stable_runtime.py'
       - 'tools/modular/studio-stable-037.json'

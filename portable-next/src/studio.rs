@@ -20,6 +20,8 @@ pub(crate) const STABLE_FILES:&[&str]=&[
 ];
 const PIN_038:&[u8]=include_bytes!("../../tools/modular/studio-stable-038.json");
 const SCRIPT_038:&[u8]=include_bytes!("../../tools/modular/stable_runtime_038.py");
+// V1 remains the immutable receipt contract; V2 changes retrieval only.
+const SCRIPT_038_V2:&[u8]=include_bytes!("../../tools/modular/stable_runtime_038_v2.py");
 const PROFILE_038:&[u8]=include_bytes!("../../profiles/drmllmstudio-stable-038/profile.json");
 const ID_038:&str="drmllmstudio-stable-038";
 const SHA_038:&str="e87b15867672b87f578d87f13bb13114972c3edb";
@@ -227,7 +229,7 @@ pub(crate) fn install(folder:&Path)->Result<(),String>{
     use std::{fs,io::Write};
     let mut kits=vec![
         (ID,vec![("profile.json",PROFILE),("studio-stable-037.json",PIN),("stable_runtime.py",SCRIPT)]),
-        (ID_038,vec![("profile.json",PROFILE_038),("studio-stable-038.json",PIN_038),("stable_runtime_038.py",SCRIPT_038)])];
+        (ID_038,vec![("profile.json",PROFILE_038),("studio-stable-038.json",PIN_038),("stable_runtime_038.py",SCRIPT_038),("stable_runtime_038_v2.py",SCRIPT_038_V2)])];
     let local=LOCAL_038.iter().map(|(id,sha)|local_profile(sha).map(|data|(*id,data))).collect::<Result<Vec<_>,String>>()?;
     for (id,data) in &local{kits.push((*id,vec![("profile.json",data.as_slice())]));}
     for (id,kit) in kits {
