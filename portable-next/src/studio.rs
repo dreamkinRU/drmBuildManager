@@ -109,16 +109,22 @@ pub(crate) fn validate_generated_profile_file(id:&str,path:&Path)->Result<(),Str
 }
 fn check_release_recipe(root:&Path,sha:&str,tag:&str)->Result<(),String>{
     if !full_sha(sha)||!release_tag_valid(tag){return Err("Некорректный SHA или тег релиза Studio".into())}
-    let version=super::commit_version(root,sha).ok_or("Не найдена версия Studio в коммите")?;
-    if format!("v{version}")!=tag{return Err("Версия исходников не соответствует тегу Studio".into())}
     let actual=git(root,&["rev-parse","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")])?;
     if actual!=sha{return Err(format!("Тег {tag} не соответствует SHA {sha}"))}
+    // Полный SHA и список путей фиксированы. Требуем все шесть ответов по порядку.
+    let objects=RECIPE_INPUTS.map(|(path,_)|format!("{sha}:{path}"));
+    let mut args=vec!["rev-parse","--revs-only","--end-of-options"];
+    args.extend(objects.iter().map(String::as_str));
+    let blobs=git(root,&args)?;
+    let mut lines=blobs.lines();
     for (path,blob) in RECIPE_INPUTS {
-        let actual=git(root,&["rev-parse","--verify","--end-of-options",&format!("{sha}:{path}")])?;
-        if actual!=blob{return Err(format!("Изменён контракт сборки Studio: {path}; требуется новый проверенный рецепт"))}
+        if lines.next()!=Some(blob){return Err(format!("Изменён контракт сборки Studio: {path}; требуется новый проверенный рецепт"))}
     }
+    if lines.next().is_some(){return Err("Лишние результаты проверки рецепта Studio".into())}
     let conf=git(root,&["show","--end-of-options",&format!("{sha}:apps/desktop/src-tauri/tauri.conf.json")])?;
     let conf:serde_json::Value=serde_json::from_str(&conf).map_err(|e|e.to_string())?;
+    let version=conf["version"].as_str().ok_or("Не найдена версия Studio в коммите")?.trim();
+    if format!("v{version}")!=tag{return Err("Версия исходников не соответствует тегу Studio".into())}
     if conf["build"]["frontendDist"]!="../dist"||conf["bundle"]["externalBin"]!=serde_json::json!(["binaries/drm-stdio-local-worker"]) {
         return Err("Изменён контракт frontend/worker Studio".into())
     }

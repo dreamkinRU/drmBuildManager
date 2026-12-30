@@ -264,6 +264,32 @@ fn inspect(workspace:String)->Result<Project,String> {
     let version=commit_version(&path,sha);
     Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch,sha:sha.into(),dirty,commit_date:commit_date.into(),version,changed_paths})
 }
+// Сведения для карточки версии не нужны при повторных проверках сборки.
+fn inspect_build(workspace:String)->Result<Project,String>{
+    let path=PathBuf::from(&workspace).canonicalize().map_err(|e|format!("Путь проекта {workspace}: {e}"))?;
+    let (location,origin,revision,tracked,untracked)=std::thread::scope(|scope|{
+        let location=scope.spawn(||git(&path,&["rev-parse","--show-toplevel","--abbrev-ref","HEAD"]));
+        let origin=scope.spawn(||git(&path,&["remote","get-url","origin"]));
+        let revision=scope.spawn(||git(&path,&["show","-s","--format=%H%x09%cI","HEAD"]));
+        let untracked=scope.spawn(||git(&path,&["ls-files","-z","--others","--exclude-standard"]));
+        let tracked=git(&path,&["status","--porcelain","--untracked-files=no"]);
+        (location.join(),origin.join(),revision.join(),tracked,untracked.join())
+    });
+    let location=location.map_err(|_|"Git root")??;
+    let (root,branch)=location.rsplit_once('\n').ok_or("Git: нет корня или ветки")?;
+    if path!=PathBuf::from(root.trim_end_matches('\r')).canonicalize().map_err(|e|e.to_string())?{
+        return Err("Выберите корневую папку Git-репозитория".into())
+    }
+    let origin=origin.map_err(|_|"Git origin")?.unwrap_or_else(|_|"Локальный репозиторий".into());
+    let revision=revision.map_err(|_|"Git HEAD")??;
+    let (sha,commit_date)=revision.split_once('\t').ok_or("Некорректная ревизия Git")?;
+    if !revision_is_sha(sha)?{return Err("Некорректный SHA Git".into())}
+    let mut changed_paths:Vec<String>=tracked?.lines().map(str::to_owned).collect();
+    changed_paths.extend(unexpected_generated_paths(&origin,&untracked.map_err(|_|"Git ls-files")??));
+    let dirty=!changed_paths.is_empty();
+    changed_paths.truncate(10);
+    Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch:branch.into(),sha:sha.into(),dirty,commit_date:commit_date.into(),version:None,changed_paths})
+}
 mod source_guard;
 use source_guard::*;
 fn fetch_source_refs(root:&Path)->Result<Vec<String>,String>{
@@ -1361,7 +1387,7 @@ fn run_profile(app:tauri::AppHandle,workspace:String,profile_id:String,state:Arc
 fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,workspace:String,profile_id:String,state:Arc<Mutex<JobState>>,launch:bool,selected_sha:&str)->Result<(),String>{
     let preflight_started=std::time::Instant::now();
     notify("info",format!("Локальная подготовка (без обновления исходников): {}",workspace),0);
-    let project=inspect(workspace)?;
+    let project=inspect_build(workspace)?;
     if selected_sha.len()!=40||!selected_sha.bytes().all(|b|b.is_ascii_hexdigit())||!selected_sha.eq_ignore_ascii_case(&project.sha){
         return Err("SHA изменился после выбора ревизии или не был выбран; повторите проверку проекта".into())
     }
@@ -1451,12 +1477,16 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
                 if !output.path.ends_with("/*.exe"){build_graph::quarantine(&root,&output.path,&backup)?;}
             }
         }
+        reporter("timing",format!("Performance: before profile {} ms",preflight_started.elapsed().as_millis()),0);
         execute_profile(&root,&build,state.clone(),false,reporter.clone())?;
+        let after=std::time::Instant::now();
         if let Some(output)=build.outputs.iter().find(|o|o.kind=="desktop"){
             verify_release_tag(&safe_relative(&root,&output.path)?,&build)?;
         }
+        reporter("timing",format!("Performance: build tag {} ms",after.elapsed().as_millis()),build.steps.len());
         Ok(())
     })();
+    let post_started=std::time::Instant::now();
     if result.is_ok(){
         match file_sha256(&profile_path){
             Ok(current) if current==profile_sha256=>{},
@@ -1465,7 +1495,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         }
     }
     if result.is_ok(){
-        match inspect(project.workspace.clone()){
+        match inspect_build(project.workspace.clone()){
             Ok(current) if current.sha==project.sha && current.origin==project.origin && (build.repository.is_none() || !current.dirty)=>{},
             Ok(current)=>{let changes=source_changes(&root,&current.origin).map(|v|v.join("; ")).unwrap_or_else(|e|format!("git status: {e}"));result=Err(format!("Исходники изменились во время сборки; результат не принят; SHA {} -> {}; origin {}; unexpected changes: {}",project.sha,current.sha,current.origin,changes));},
             Err(error)=>result=Err(error)
@@ -1476,6 +1506,8 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             if after==local_hash { Ok(()) } else { Err("Локальные исходники изменились во время сборки".into()) }
         });
     }
+    reporter("timing",format!("Performance: post source {} ms",post_started.elapsed().as_millis()),build.steps.len());
+    let hash_started=std::time::Instant::now();
     let mut artifacts=Vec::new();
     if result.is_ok(){
         match verify_outputs(&root,&build.outputs){
@@ -1486,6 +1518,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             Err(error)=>result=Err(error)
         }
     }
+    reporter("timing",format!("Performance: artifact SHA {} ms",hash_started.elapsed().as_millis()),build.steps.len());
     if let Some(error)=write_error.lock().map_err(|e|e.to_string())?.take(){
         result=merge_run_error(result,format!("Ошибка сохранения журнала: {error}"));
     }
@@ -1529,16 +1562,21 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     if build_verified && launch {
         result=(||->Result<(),String>{
             if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Сборка остановлена".into())}
-            let current=inspect(project.workspace.clone())?;
-            if current.sha!=project.sha || (build.repository.is_some()&&current.dirty) || file_sha256(&profile_path)?!=profile_sha256{
+            let launch_started=std::time::Instant::now();
+            let current=inspect_build(project.workspace.clone())?;
+            if current.sha!=project.sha || current.origin!=project.origin || (build.repository.is_some()&&current.dirty) || file_sha256(&profile_path)?!=profile_sha256{
                 return Err("Исходники или профиль изменились перед запуском".into())
             }
+            let git_ms=launch_started.elapsed().as_millis();
+            let receipt_started=std::time::Instant::now();
             verified_receipt(&current,&profile_id,&profile_sha256,&build)?;
+            let receipt_ms=receipt_started.elapsed().as_millis();
             let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
             let executable=safe_relative(&root,&output.path)?;
             if executable.extension().and_then(|v|v.to_str()).map(|v|!v.eq_ignore_ascii_case("exe")).unwrap_or(true){return Err("Результат не является EXE".into())}
             verify_release_tag(&executable,&build)?;
             launch_tracked_app(&executable).map_err(|e|format!("Ошибка запуска: {e}"))?;
+            reporter("timing",format!("Performance: launch Git {git_ms} ms receipt {receipt_ms} ms launch total {} ms backend total {} ms",launch_started.elapsed().as_millis(),preflight_started.elapsed().as_millis()),build.steps.len());
             reporter("info",format!("Запущен {}",executable.display()),build.steps.len());
             Ok(())
         })();
@@ -1867,22 +1905,31 @@ fn collect_artifacts(outputs:Vec<(PathBuf,u64)>)->Result<Vec<serde_json::Value>,
         if current.len()!=*bytes{return Err(format!("Результат изменился во время хеширования: {}",path.display()))}
         Ok(serde_json::json!({"path":path.to_string_lossy(),"bytes":bytes,"sha256":sha256}))
     }
-    let mut result=Vec::with_capacity(outputs.len());
-    for chunk in outputs.chunks(4){
-        std::thread::scope(|scope|->Result<(),String>{
-            let jobs:Vec<_>=chunk.iter().skip(1).map(|item|
-                (item,std::thread::Builder::new().spawn_scoped(scope,move||verify(item)))).collect();
-            let first=verify(&chunk[0]);
-            let rest:Vec<_>=jobs.into_iter().map(|(item,job)|match job{
-                Ok(h)=>h.join().unwrap_or_else(|_|Err("Ошибка проверки SHA-256".into())),
-                Err(_)=>verify(item)
-            }).collect();
-            result.push(first?);
-            for item in rest {result.push(item?);}
-            Ok(())
-        })?;
+    // Сначала распределяем крупные файлы. Одна очередь на поток, до четырёх
+    // потоков, без барьера посередине комплекта. Порядок манифеста прежний.
+    let mut indices:Vec<_>=(0..outputs.len()).collect();
+    indices.sort_by_key(|&i|std::cmp::Reverse(outputs[i].1));
+    let mut lanes=vec![(0u128,Vec::<usize>::new());outputs.len().clamp(1,4)];
+    for i in indices {
+        let lane=lanes.iter_mut().min_by_key(|l|l.0).unwrap();
+        lane.0+=outputs[i].1 as u128;
+        lane.1.push(i);
     }
-    Ok(result)
+    let read=|lane:&[usize]|lane.iter().map(|&i|(i,verify(&outputs[i]))).collect::<Vec<_>>();
+    let mut rows=std::thread::scope(|scope|->Result<_,String>{
+        let jobs:Vec<_>=lanes.iter().skip(1).map(|(_,lane)|
+            (lane,std::thread::Builder::new().spawn_scoped(scope,move||read(lane)))).collect();
+        let mut rows=read(&lanes[0].1);
+        for (lane,job) in jobs{
+            rows.extend(match job{
+                Ok(h)=>h.join().map_err(|_|"Ошибка проверки SHA-256")?,
+                Err(_)=>read(lane)
+            });
+        }
+        Ok(rows)
+    })?;
+    rows.sort_by_key(|row|row.0);
+    rows.into_iter().map(|(_,value)|value).collect()
 }
 // Avoid touching identical sidecars: Cargo/Tauri can reuse unchanged build inputs.
 fn copy_if_changed(from:&Path,to:&Path)->std::io::Result<bool>{
@@ -3692,6 +3739,48 @@ mod failure_injection_tests {
 
     fn cleanup(f: &Fixture) {
         let _ = std::fs::remove_dir_all(&f.base);
+    }
+
+    #[test]
+    fn fi_build_inspection_matches_git_for_dirty_and_detached(){
+        let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("build-inspect");
+        let check=||{
+            let path=f.root.to_string_lossy().to_string();
+            let ui=inspect(path.clone()).unwrap();
+            let build=inspect_build(path).unwrap();
+            assert_eq!((build.sha,build.branch,build.origin,build.dirty,build.changed_paths),
+                       (ui.sha,ui.branch,ui.origin,ui.dirty,ui.changed_paths));
+        };
+        check();
+        git(&f.root,&["checkout","--detach","HEAD"]).unwrap();
+        std::fs::write(f.root.join("unexpected.txt"),"untracked").unwrap();
+        check();
+        git(&f.root,&["add","unexpected.txt"]).unwrap();
+        check();
+        cleanup(&f);
+    }
+
+    #[test]
+    fn fi_parallel_artifacts_keep_order_and_recheck_bytes(){
+        let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("parallel-hash");
+        let files:Vec<_>=[3u64,100,6,9,1,55,17,29].into_iter().map(|n|{
+            let path=f.root.join(format!("asset-{n}"));
+            std::fs::write(&path,vec![42u8;n as usize]).unwrap();
+            (path,n)
+        }).collect();
+        let first=collect_artifacts(files.clone()).unwrap();
+        for (row,(path,_)) in first.iter().zip(&files){
+            assert_eq!(row["sha256"],file_sha256(path).unwrap());
+        }
+        std::fs::write(&files[4].0,[43u8]).unwrap();
+        let next=collect_artifacts(files.clone()).unwrap();
+        assert_eq!(next.len(),files.len());
+        assert_ne!(first[4],next[4]);
+        std::fs::remove_file(&files[1].0).unwrap();
+        assert!(collect_artifacts(files).is_err());
+        cleanup(&f);
     }
 
     #[test]

@@ -26,5 +26,10 @@ for ($index=0;$index -lt 2;$index++) {
     $identity=@($builderPid,$record.source,$record.profile,$record.toolVersions,$record.artifacts) | ConvertTo-Json -Compress -Depth 10
     if ($index -and $identity -cne $baseline) { throw 'Incomparable inputs or outputs' }
     $baseline=$identity
+    foreach ($line in ($log -split "\r?\n")) {
+        if ($line -match 'Performance: (before profile|post source|artifact SHA|launch Git|build tag|toolchain preparation|toolchain verification|graph initialization|component ).*') {
+            Write-Host "Phase $index $($Matches[0])"
+        }
+    }
     Write-Host "Warm $index profile=$($proof.profile.id) pid=$builderPid profileMs=$($meter.profileMs) clickToFirstStepMs=$($meter.firstStepMs) clickToWindowMs=$($meter.windowMs) cached=$($meter.cached) skipped=$($meter.skipped)"
 }
