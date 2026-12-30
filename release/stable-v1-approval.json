@@ -1,1 +1,9 @@
-{"publish":false}
+{
+  "publish": true,
+  "reviewedHead": "10f2dc3ff7908ecf23b6007840c7dbbce2d5f4d0",
+  "planSha256": "33beb7d524668d3461e7310d998b802ffd09d9c3f25182426ba85ec73c52a52c",
+  "auditSha256": "338876579df664a28d1b0fc5dc8d5c8885a836c79dc9809068eafc2c4801d46f",
+  "sourceSha": "f8847d4cb8218007b994b905838743c4a1f6ff1c",
+  "version": "0.1.38",
+  "physicalAcceptance": true
+}
