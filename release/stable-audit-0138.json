@@ -1,0 +1,16 @@
+{
+  "runId": 52772319100,
+  "attempt": 1,
+  "backup": {
+    "id": 18249691868,
+    "name": "protected-preview-recovery-bundle",
+    "size": 9242902,
+    "sha256": "66ed9a4cfce2953cd408c9438fb463e7ff9f1d713788345c6e9ef0e65ee82314"
+  },
+  "evidence": {
+    "id": 18248099956,
+    "name": "protected-preview-preflight-evidence",
+    "size": 905,
+    "sha256": "603e22609251f9f532f7759b9c09bedd3c0c3ce26e768a4ef1e1ad5282aaa790"
+  }
+}
