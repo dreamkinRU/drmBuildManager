@@ -1,0 +1,158 @@
+name: Protected Stable v1
+on:
+  pull_request:
+    branches: [release/stable-promotion]
+    paths:
+      - 'tools/release/**'
+      - 'tests/native/stable-confirmation-v1-uia.ps1'
+      - 'tests/packaging/test-stable-confirmation-v1.ps1'
+      - 'release/stable-v1-approval.json'
+      - '.github/workflows/protected-stable-v1.yml'
+  push:
+    branches: [release/stable-promotion]
+    paths: ['release/stable-v1-approval.json']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stable-promotion
+  cancel-in-progress: false
+jobs:
+  contract:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline Stable v1 contracts, no compile
+        shell: pwsh
+        run: |
+          $approval=Get-Content release/stable-v1-approval.json -Raw | ConvertFrom-Json
+          if ($approval.publish -ne $false -or @($approval.PSObject.Properties).Count -ne 1) { throw 'Draft approval must remain idle' }
+          python -m unittest discover -s tools/release -p 'test_protected_*v1.py' -v
+          if ($LASTEXITCODE -ne 0) { throw 'Stable v1 contract failed' }
+          ./tests/packaging/test-stable-confirmation-v1.ps1
+  preflight:
+    if: github.event_name == 'push' && github.actor == 'dreamkinRU' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 10
+    outputs:
+      active: ${{ steps.request.outputs.active }}
+      recover: ${{ steps.request.outputs.recover }}
+      source: ${{ steps.request.outputs.source }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Validate owner activation and pin immutable evidence
+        id: request
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          $a=Get-Content release/stable-v1-approval.json -Raw | ConvertFrom-Json
+          if ($a.recover -eq $true) {
+            python tools/release/protected_stable_live_v1.py check-recovery --root stable-v1-plan
+            if ($LASTEXITCODE -ne 0) { throw 'Failed-run recovery preflight failed' }
+            'active=false' >> $env:GITHUB_OUTPUT
+            'recover=true' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          if ($a.publish -eq $false) {
+            if (@($a.PSObject.Properties).Count -ne 1) { throw 'Invalid idle request' }
+            'active=false' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          python tools/release/protected_stable_live_v1.py check --root stable-v1-plan
+          if ($LASTEXITCODE -ne 0) { throw 'Protected preflight failed' }
+          'active=true' >> $env:GITHUB_OUTPUT
+          "source=$($a.sourceSha)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        if: steps.request.outputs.active == 'true'
+        with:
+          name: protected-stable-v1-preflight-${{ github.run_id }}-1
+          path: stable-v1-plan/preflight.json
+          if-no-files-found: error
+  publish:
+    needs: preflight
+    if: needs.preflight.outputs.active == 'true' && github.actor == 'dreamkinRU' && github.run_attempt == 1 && github.ref == 'refs/heads/release/stable-promotion'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.source }}
+          path: accepted-source
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+      - name: Publish exact accepted bytes and real Stable button update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_PUSH_BEFORE: ${{ github.event.before }}
+        shell: pwsh
+        run: |
+          python tools/release/protected_stable_live_v1.py publish --root stable-v1-transaction --source accepted-source
+          if ($LASTEXITCODE -ne 0) { throw 'Protected Stable publication failed' }
+      - name: Restore interrupted transaction on the same runner
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_PUSH_BEFORE: ${{ github.event.before }}
+        shell: pwsh
+        run: |
+          python tools/release/protected_stable_live_v1.py recover-local --root stable-v1-transaction
+          if ($LASTEXITCODE -ne 0) { throw 'Protected Stable rollback failed; preserve recovery evidence' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protected-stable-v1-evidence-${{ github.run_id }}-1
+          path: |
+            stable-v1-transaction/preflight.json
+            stable-v1-transaction/rollback-probe.json
+            stable-v1-transaction/publication.json
+            stable-v1-transaction/rollback.json
+            stable-v1-transaction/transaction.json
+            stable-v1-transaction/stable-update-evidence.json
+            stable-v1-transaction/stable-confirmation.json
+          if-no-files-found: warn
+
+  recover:
+    needs: preflight
+    if: needs.preflight.outputs.recover == 'true' && github.actor == 'dreamkinRU' && github.run_attempt == 1 && github.ref == 'refs/heads/release/stable-promotion'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Recover only explicitly authorized failed Stable transaction
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_PUSH_BEFORE: ${{ github.event.before }}
+        shell: pwsh
+        run: |
+          python tools/release/protected_stable_live_v1.py recover-remote --root stable-v1-recovery
+          if ($LASTEXITCODE -ne 0) { throw 'Remote rollback refused or failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protected-stable-v1-recovery-${{ github.run_id }}-1
+          path: stable-v1-recovery/rollback.json
+          if-no-files-found: warn
