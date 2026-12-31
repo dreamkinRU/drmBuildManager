@@ -239,15 +239,16 @@ def rust_paths(root, env, records):
 
 def header_search_paths(root, env, records):
     a, b = root / "shadow-a", root / "shadow-b"
+    original_value, shadow_value = 61, 31
     for src in (a, b):
-        cpp_fixture(src, n=61)
+        cpp_fixture(src, n=original_value)
         (src / "include").mkdir()
         (src / "value.h").rename(src / "include/value.h")
-    cpp_case(a, "cpp-shadow-cold", normalized_env(env, a), records, ["/Iinclude"], 61, "miss")
-    cpp_case(b, "cpp-shadow-cross-root", normalized_env(env, b), records, ["/Iinclude"], 17, "hit")
-    (b / "value.h").write_text("#define CACHE_VALUE 31\n")
+    cpp_case(a, "cpp-shadow-cold", normalized_env(env, a), records, ["/Iinclude"], original_value, "miss")
+    cpp_case(b, "cpp-shadow-cross-root", normalized_env(env, b), records, ["/Iinclude"], original_value, "hit")
+    (b / "value.h").write_text(f"#define CACHE_VALUE {shadow_value}\n")
     cpp_case(b, "cpp-shadow-new-priority-header", normalized_env(env, b), records,
-             ["/Iinclude"], 31, "miss")
+             ["/Iinclude"], shadow_value, "miss")
 
 
 def path_probe(root, env, records, cpp_safe=False):
