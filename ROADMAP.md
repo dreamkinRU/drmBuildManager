@@ -1,8 +1,19 @@
 # drmBuildManager — Product First
 
-## Актуальное состояние — 30.12.2026 (Preview v0.1.38)
+## 31.12.2026 — опубликован Preview v0.1.39
 
-**Builder Preview v0.1.38 — PUBLISHED / DELIVERY PASS; физическая сборка Studio — PASS со второй попытки (подтверждение владельца; первая попытка FAIL: TLS handshake timeout). Полная приёмка по отдельным критериям не подтверждена. Stable v0.1.29 остаётся неизменным.** Этот раздел содержит актуальный срез; исторические срезы ниже сохраняются как история.
+[Preview v0.1.39](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview) доступен через кнопку обновления. [Stable v0.1.38](https://github.com/dreamkinRU/drmBuildManager/releases/tag/latest) сохранён. [Публикация Stable](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52785683505) прошла успешно, [#96](https://github.com/dreamkinRU/drmBuildManager/issues/96) закрыта.
+
+- В main вошли [#100](https://github.com/dreamkinRU/drmBuildManager/pull/100) и [#101](https://github.com/dreamkinRU/drmBuildManager/pull/101). Ревизия [e087a67f](https://github.com/dreamkinRU/drmBuildManager/commit/e087a67f38c68389a6b1c325e729d55772ed6e7a) добавляет повторные попытки загрузки Runtime при временных сетевых ошибках и ускоряет проверку кэша, Git и SHA-256.
+- [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52851242905) прошёл 101 тест Rust, [Native](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52851243021) прошёл 6 заданий, [Main Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52906170091) завершён успешно. [Studio Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52851242998) пропущен.
+- [Protected Preview](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52907498769) прошёл без повторной компиляции. [Резервная копия](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52907498769/artifacts/18306046763) сохранена, пробное восстановление успешно. SHA-256 проверены для всех четырёх файлов каждого канала.
+- [Windows CI](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52907498769/artifacts/18306625819) подтвердил обнаружение Preview из Stable v0.1.38 настоящей кнопкой, отмену и последующее согласие. Обновился только EXE. Перезапуск успешен, настройки, проекты и журналы сохранены, повторного предложения нет.
+- SHA-256 EXE `79308d6fe5be27a2fe471dba1d5916fd48c05fd7a1e1f055f455da8c998a3769`. SHA-256 публичного update.json `a8fb4f922e2309404e05c21a2ab3c49e30244e1df1d3f697e69b7aeb20ad297a`.
+- По [#51](https://github.com/dreamkinRU/drmBuildManager/issues/51) четыре повторных запуска в Windows CI заняли 1,120–1,419 с от нажатия до окна. Следующий шаг — физическая проверка Preview v0.1.39 на Windows 10 владельца. Задачи #51 и #45 остаются открытыми.
+
+## История — 30.12.2026 (Preview v0.1.38)
+
+**Builder Preview v0.1.38 — PUBLISHED / DELIVERY PASS; физическая сборка Studio — PASS со второй попытки (подтверждение владельца; первая попытка FAIL: TLS handshake timeout). Полная приёмка по отдельным критериям не подтверждена. Stable v0.1.29 остаётся неизменным.** Состояние до публикации Stable v0.1.38.
 
 - [PR #95](https://github.com/dreamkinRU/drmBuildManager/pull/95) MERGED 30.12.2026, точный HEAD и main `f8847d4cb8218007b994b905838743c4a1f6ff1c`. Объединены #93/#94/#95; Source Guard, Git status/path protection, Cargo cache-key и регрессии. [Fast 52743123585](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52743123585) PASS, [Local Modular Graph 52743123528](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52743123528) PASS; Studio Production 52743123559 SKIPPED (не PASS).
 - [Protected Preview delivery 52755673478](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52755673478) PASS, attempt 1; read-only preflight и publish job PASS, recovery job SKIPPED (нет ошибки для отката). Immutable recovery bundle 18243161555, delivery evidence 18242844132. В публикации использован проверенный Fast artifact, `zero rebuild`; релизный manifest содержит исходный HEAD. [Preview release](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview) опубликован.
