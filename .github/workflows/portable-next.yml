@@ -25,6 +25,10 @@ on:
         description: Run full native regression suite
         type: boolean
         default: true
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
 concurrency:
   group: builder-fast-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -57,7 +61,7 @@ jobs:
         run: |
           python tests/packaging/test_ci_native_impact.py
           if ($LASTEXITCODE -ne 0) { throw 'CI classifier tests failed' }
-          node --test tests/packaging/test_ci_reuse_pr.cjs
+          node --test tests/packaging/test_ci_reuse_pr.cjs tests/packaging/test_ci_fast_producer.cjs
           if ($LASTEXITCODE -ne 0) { throw 'CI artifact-reuse tests failed' }
       - name: Reuse previous acceptance only for verified unchanged product inputs
         id: reuse
@@ -176,6 +180,52 @@ jobs:
         with:
           path: builder-output
           key: dbm-exe-v2-${{ env.DBM_RUST }}-${{ steps.source.outputs.tree }}-${{ steps.candidate.outputs.embedded }}
+      - name: Locate accepted exact PR binary for main
+        id: pr_binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.binary.outputs.cache-hit != 'true'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const {findProducer} = require(process.env.GITHUB_WORKSPACE + '/tests/packaging/ci_fast_producer.cjs')
+            try {
+              const result = await findProducer({github, context, exec, mode: 'main'})
+              if (result) {
+                for (const [key, value] of Object.entries(result)) core.setOutput(key, value)
+                core.setOutput('found', 'true')
+              }
+            } catch (error) {
+              core.warning('Exact PR artifact unavailable; compile normally: ' + String(error))
+            }
+      - name: Download exact accepted PR binary into isolation
+        id: pr_download
+        if: steps.pr_binary.outputs.found == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.pr_binary.outputs.run }}
+          name: ${{ steps.pr_binary.outputs.name }}
+          path: pr-binary-readback
+      - name: Verify and adopt exact PR binary
+        id: pr_import
+        if: steps.pr_download.outcome == 'success'
+        shell: pwsh
+        run: |
+          try {
+            $exe=Get-Item -LiteralPath pr-binary-readback/drmbuildmanager.exe -ErrorAction Stop
+            $expected=(Get-Content -LiteralPath pr-binary-readback/sha256.txt -Raw -ErrorAction Stop).Trim()
+            if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or $exe.Length -le 0 -or (Get-FileHash $exe.FullName -Algorithm SHA256).Hash -ne $expected) { throw 'PR binary SHA-256 mismatch' }
+            $version=(Get-Content portable-next/candidate-version.txt -Raw).Trim()
+            if ($exe.VersionInfo.ProductVersion -notin @($version, "$version.0")) { throw 'PR binary PE version mismatch' }
+            New-Item -ItemType Directory -Force builder-output | Out-Null
+            Copy-Item -LiteralPath $exe.FullName -Destination builder-output/drmbuildmanager.exe -Force -ErrorAction Stop
+            $expected | Set-Content -LiteralPath builder-output/sha256.txt -ErrorAction Stop
+            if ((Get-FileHash builder-output/drmbuildmanager.exe -Algorithm SHA256).Hash -ne $expected) { throw 'Imported binary mismatch' }
+            "hit=true" >> $env:GITHUB_OUTPUT
+            "Main reused exact accepted PR Fast ${{ steps.pr_binary.outputs.run }} SHA256=$expected" >> $env:GITHUB_STEP_SUMMARY
+          } catch {
+            Write-Host "::warning::PR artifact verification failed; compile normally: $_"
+          }
       - name: Install pinned Rust for build or regression
         if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
         shell: pwsh
@@ -201,7 +251,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.11
         if: steps.binary.outputs.cache-hit != 'true' || steps.scope.outputs.regression == 'true'
       - name: Compile release Builder on miss
-        if: steps.binary.outputs.cache-hit != 'true'
+        if: steps.binary.outputs.cache-hit != 'true' && steps.pr_import.outputs.hit != 'true'
         shell: pwsh
         env:
           RUSTC_WRAPPER: sccache
@@ -216,7 +266,7 @@ jobs:
         run: |
           $hash = (Get-FileHash builder-output/drmbuildmanager.exe).Hash
           if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
-          "Builder cache hit=${{ steps.binary.outputs.cache-hit == 'true' }} tree=${{ steps.source.outputs.tree }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
+          "Builder cache hit=${{ steps.binary.outputs.cache-hit == 'true' }} exact PR import=${{ steps.pr_import.outputs.hit == 'true' }} tree=${{ steps.source.outputs.tree }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v6
         with:
           name: builder-release-exe-${{ steps.source.outputs.tree }}
