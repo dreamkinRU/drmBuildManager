@@ -38,8 +38,7 @@ const STABLE_FILES_038:&[&str]=&[
 ];
 pub(crate) const MARKER_038:&str="__DBM_STABLE_038_RUNTIME__";
 
-const LOCAL_038:[(&str,&str);3]=[
-    ("drmllmstudio-local-dfdb62d4","dfdb62d453611605bc14a1d7b84dbac51182ccda"),
+const LOCAL_038:[(&str,&str);2]=[
     ("drmllmstudio-local-8028501f","8028501ff9be0f3fefe78aa6fbf3b6cea4298938"),
     ("drmllmstudio-local-4cddb241","4cddb241c9590df2bb2d097e0463176c86482de6"),
 ];
@@ -96,6 +95,14 @@ fn release_profile_valid(profile:&BuildProfile)->bool{
     serde_json::to_value(profile).ok()==serde_json::to_value(expected).ok()
 }
 pub(crate) fn validate_generated_profile_file(id:&str,path:&Path)->Result<(),String>{
+    if let Some(sha)=id.strip_prefix(DEV_PREFIX){
+        if !full_sha(sha)||path.is_symlink()||path.parent().is_some_and(Path::is_symlink){return Err("Недопустимый путь локального профиля".into())}
+        let bytes=std::fs::read(path).map_err(|e|e.to_string())?;
+        let p:BuildProfile=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+        let (source,tag)=dev_identity(&p).ok_or("Недопустимый профиль разработки")?;
+        if source!=sha||bytes!=dev_profile(sha,tag)?{return Err("Изменён локальный профиль Studio".into())}
+        return Ok(())
+    }
     let Some(sha)=id.strip_prefix(RELEASE_PREFIX) else{return Ok(())};
     if !full_sha(sha)||path.is_symlink()||path.parent().is_some_and(Path::is_symlink){
         return Err("Недопустимый путь проверенного профиля Studio".into())
@@ -112,6 +119,10 @@ fn check_release_recipe(root:&Path,sha:&str,tag:&str)->Result<(),String>{
     if !full_sha(sha)||!release_tag_valid(tag){return Err("Некорректный SHA или тег релиза Studio".into())}
     let actual=git(root,&["rev-parse","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")])?;
     if actual!=sha{return Err(format!("Тег {tag} не соответствует SHA {sha}"))}
+    check_recipe_inputs(root,sha,tag)
+}
+fn check_recipe_inputs(root:&Path,sha:&str,tag:&str)->Result<(),String>{
+    if !full_sha(sha)||!release_tag_valid(tag){return Err("Некорректная версия Studio".into())}
     // Полный SHA и список путей фиксированы. Требуем все шесть ответов по порядку.
     let objects=RECIPE_INPUTS.map(|(path,_)|format!("{sha}:{path}"));
     let mut args=vec!["rev-parse","--revs-only","--end-of-options"];
@@ -172,21 +183,80 @@ fn verify_release_metadata(tag:&str,sha:&str,mut fetch:impl FnMut(&str)->Result<
     Err("Слишком длинная цепочка тегов Studio".into())
 }
 fn persist_release_profile(folder:&Path,sha:&str,tag:&str)->Result<(),String>{
+    persist_exact(folder,&release_id(sha),tag,&release_profile(sha,tag)?)
+}
+fn persist_exact(folder:&Path,id:&str,tag:&str,bytes:&[u8])->Result<(),String>{
     use std::{fs,io::Write};
-    let dir=folder.join(release_id(sha));
+    let dir=folder.join(id);
     fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
     if dir.is_symlink(){return Err("Недопустимый каталог профиля Studio".into())}
     let path=dir.join("profile.json");
-    let bytes=release_profile(sha,tag)?;
     if !path.exists(){
         match fs::OpenOptions::new().write(true).create_new(true).open(&path){
-            Ok(mut file)=>{if let Err(error)=file.write_all(&bytes).and_then(|_|file.sync_all()){drop(file);let _=fs::remove_file(&path);return Err(error.to_string())}}
+            Ok(mut file)=>{if let Err(error)=file.write_all(bytes).and_then(|_|file.sync_all()){drop(file);let _=fs::remove_file(&path);return Err(error.to_string())}}
             Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
             Err(e)=>return Err(e.to_string())
         }
     }
     if path.is_symlink()||fs::read(&path).map_err(|e|e.to_string())?!=bytes{return Err(format!("Проверенный профиль {tag} повреждён; исходники не изменены"))}
     Ok(())
+}
+pub(crate) fn has_builtin_source(sha:&str)->bool{
+    sha==SHA||sha==SHA_038||sha==KNOWN_RELEASE_042_SHA||LOCAL_038.iter().any(|(_,v)|*v==sha)
+}
+pub(crate) const DEV_PREFIX:&str="drmllmstudio-dev-";
+fn dev_profile(sha:&str,version_tag:&str)->Result<Vec<u8>,String>{
+    let bytes=release_profile(sha,version_tag)?;
+    let mut recipe:serde_json::Value=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+    let label=format!("{version_tag}-dev.{}",&sha[..12]);
+    recipe["releaseTag"]=serde_json::json!(label);
+    for step in recipe["steps"].as_array_mut().ok_or("Нет шагов Studio")?{
+        step["source"]=serde_json::json!(format!("Studio {label} {sha} / Runtime {TAG_038} {SHA_038}"));
+        if let Some(args)=step.get_mut("args").and_then(serde_json::Value::as_array_mut){
+            for arg in args{if arg.as_str()==Some(RELEASE_MARKER){*arg=serde_json::json!(LOCAL_MARKER);}}
+        }
+        if let Some(env)=step.get_mut("env").and_then(serde_json::Value::as_object_mut){
+            if env.contains_key("DRM_BUILD_RELEASE_TAG"){env.insert("DRM_BUILD_RELEASE_TAG".into(),serde_json::json!(label));}
+        }
+    }
+    serde_json::to_vec_pretty(&recipe).map_err(|e|e.to_string())
+}
+fn dev_identity(p:&BuildProfile)->Option<(&str,&str)>{
+    let sha=p.source_sha.as_deref().filter(|s|full_sha(s))?;
+    let tag=p.release_tag.as_deref()?.strip_suffix(format!("-dev.{}",&sha[..12]).as_str())?;
+    if !release_tag_valid(tag)||!p.steps.iter().any(|s|s.args.iter().any(|a|a==LOCAL_MARKER)){return None}
+    Some((sha,tag))
+}
+fn dev_valid(p:&BuildProfile)->bool{
+    let Some((sha,tag))=dev_identity(p) else{return false};
+    let Ok(bytes)=dev_profile(sha,tag) else{return false};
+    let Ok(expected)=serde_json::from_slice::<BuildProfile>(&bytes) else{return false};
+    serde_json::to_value(p).ok()==serde_json::to_value(expected).ok()
+}
+fn check_dev(root:&Path,sha:&str,tag:&str)->Result<(),String>{
+    if !full_sha(sha)||!release_tag_valid(tag){return Err("Некорректная ревизия Studio".into())}
+    let (recipe,runtime,upstream,tags)=std::thread::scope(|scope|{
+        let recipe=scope.spawn(||check_recipe_inputs(root,sha,tag));
+        let runtime=scope.spawn(||git(root,&["merge-base","--is-ancestor",SHA_038,sha]));
+        let upstream=scope.spawn(||git(root,&["merge-base","--is-ancestor",sha,"refs/remotes/origin/main"]));
+        let tags=git(root,&["for-each-ref","--points-at",sha,"--format=%(refname:strip=2)","refs/tags"]);
+        (recipe.join(),runtime.join(),upstream.join(),tags)
+    });
+    recipe.map_err(|_|"Ошибка чтения рецепта Studio")??;
+    runtime.map_err(|_|"Ошибка истории Runtime")?.map_err(|_|"Нет подтверждённой истории Runtime Studio")?;
+    upstream.map_err(|_|"Ошибка истории Studio")?.map_err(|_|"Ревизия вне истории origin/main")?;
+    let tags=tags?;
+    if tags.lines().any(release_tag_valid){return Err("Для релизного коммита требуется проверенный профиль релиза".into())}
+    Ok(())
+}
+pub(crate) fn prepare_dev(folder:&Path,root:&Path,sha:&str)->Result<String,String>{
+    if !full_sha(sha){return Err("Некорректный SHA Studio".into())}
+    let version=super::commit_version(root,sha).ok_or("Не найдена версия Studio")?;
+    let tag=format!("v{version}");
+    check_dev(root,sha,&tag)?;
+    let id=format!("{DEV_PREFIX}{sha}");
+    persist_exact(folder,&id,&tag,&dev_profile(sha,&tag)?)?;
+    Ok(format!("Локальная сборка Studio {} · Runtime 7/7 закреплён",&sha[..12]))
 }
 pub(crate) fn prepare_release_profile(folder:&Path,root:&Path,sha:&str)->Result<String,String>{
     if !full_sha(sha){return Err("Некорректная ревизия Studio".into())}
@@ -201,6 +271,9 @@ pub(crate) fn prepare_release_profile(folder:&Path,root:&Path,sha:&str)->Result<
     }
     let version=super::commit_version(root,sha).ok_or("Не найдена версия Studio")?;
     let tag=format!("v{version}");
+    if !release_tag_valid(&tag){return Err("Некорректная версия Studio".into())}
+    let base=git(root,&["rev-parse","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")]);
+    if base.as_deref()!=Ok(sha){return prepare_dev(folder,root,sha)}
     check_release_recipe(root,sha,&tag)?;
     let path=folder.join(release_id(sha)).join("profile.json");
     if !path.exists(){verify_release_metadata(&tag,sha,studio_api)?;}
@@ -224,6 +297,7 @@ fn local_profile(sha:&str)->Result<Vec<u8>,String>{
 }
 
 fn valid_source(profile:&BuildProfile,release:&str)->bool{
+    if dev_identity(profile).is_some(){return release==SHA_038 && dev_valid(profile)}
     if is_release_profile(profile){return release==SHA_038 && release_profile_valid(profile)}
     if profile.steps.iter().any(|s|s.args.iter().any(|a|a==LOCAL_MARKER)){
         return release==SHA_038 && profile.source_ref.is_none()
@@ -233,6 +307,7 @@ fn valid_source(profile:&BuildProfile,release:&str)->bool{
 }
 
 pub(crate) fn profile_name(id:&str)->String{
+    if let Some(sha)=id.strip_prefix(DEV_PREFIX).filter(|v|full_sha(v)){return format!("Studio · {} · локальная сборка",&sha[..12])}
     if let Some(sha)=id.strip_prefix(RELEASE_PREFIX).filter(|v|full_sha(v)){return format!("Studio · {} · проверенный релиз",&sha[..12])}
     for (local,sha) in LOCAL_038 {
         if id==local{return format!("Studio · {} · Runtime 0.1.38",&sha[..8])}
@@ -281,7 +356,7 @@ fn stable_release(profile:&BuildProfile)->Option<(&'static str,&'static str,&'st
 
 pub(crate) fn check_stable_profile(profile:&BuildProfile)->Result<(),String>{
     let Some((sha,tag,desktop,files,_,_))=stable_release(profile) else {return Ok(())};
-    if !valid_source(profile,sha) || (!is_release_profile(profile)&&profile.release_tag.as_deref()!=Some(tag))
+    if !valid_source(profile,sha) || (!is_release_profile(profile)&&dev_identity(profile).is_none()&&profile.release_tag.as_deref()!=Some(tag))
         || profile.outputs.len()!=8 || !profile.outputs.iter().any(|o|o.kind=="desktop" && o.path==desktop)
         || !files.iter().all(|p|profile.outputs.iter().any(|o|o.path==*p && o.kind=="asset")) {
         return Err("Не совпадают ревизия, тег или состав Studio Stable".into())
@@ -298,6 +373,7 @@ pub(crate) fn build_root(root:&Path,profile:Option<&BuildProfile>)->Result<Strin
             let response=git(root,&["rev-parse","--show-toplevel","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")])?;
             let (path,actual)=response.rsplit_once('\n').ok_or("Нет SHA локального тега")?;
             if actual!=sha{return Err(format!("Тег {tag} не совпадает с закреплённым SHA"))}
+            if let Some((source,version))=dev_identity(profile){check_dev(root,source,version)?;}
             if is_release_profile(profile){
                 check_release_recipe(root,profile.source_sha.as_deref().ok_or("Нет SHA")?,profile.release_tag.as_deref().ok_or("Нет тега")?)?;
             }
@@ -312,6 +388,7 @@ pub(crate) fn check_tag(root:&Path,profile:&BuildProfile)->Result<(),String>{
         check_stable_profile(profile)?;
         let actual=git(root,&["rev-parse","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")])?;
         if actual!=sha {return Err(format!("Тег {tag} не совпадает с закреплённым SHA"))}
+        if let Some((source,version))=dev_identity(profile){check_dev(root,source,version)?;}
         if is_release_profile(profile){check_release_recipe(root,profile.source_sha.as_deref().ok_or("Нет SHA")?,profile.release_tag.as_deref().ok_or("Нет тега")?)?;}
     }
     Ok(())
@@ -446,7 +523,7 @@ impl Plan {
         let stable_038=!stable && profile.steps.iter().any(|s|s.args.iter().any(|a|is_038_marker(a)));
         if stable || stable_038 {
             check_stable_profile(profile)?;
-            if stable_038 && (!valid_source(profile,SHA_038) || (!is_release_profile(profile)&&profile.release_tag.as_deref()!=Some(TAG_038)) || names!=vec!["frontend","worker","desktop"]) {
+            if stable_038 && (!valid_source(profile,SHA_038) || (!is_release_profile(profile)&&dev_identity(profile).is_none()&&profile.release_tag.as_deref()!=Some(TAG_038)) || names!=vec!["frontend","worker","desktop"]) {
                 return Err("Runtime v0.1.38 requires exact Studio source, tag and component order".into())
             }
         }
@@ -581,6 +658,20 @@ mod tests {
         assert!(release_metadata_matches(&modified,tag).is_err());
         let mut missing=expected.clone();missing["assets"].as_array_mut().unwrap().pop();
         assert!(release_metadata_matches(&missing,tag).is_err());
+    }
+    #[test]
+    fn development_profiles_follow_commits_without_release_identity(){
+        for c in ["a","b"]{
+            let sha=c.repeat(40);
+            let mut profile:BuildProfile=serde_json::from_slice(&dev_profile(&sha,"v0.1.47").unwrap()).unwrap();
+            assert!(Plan::parse(&profile).is_ok());
+            assert!(!is_release_profile(&profile));
+            assert!(profile.release_tag.as_deref().unwrap().ends_with(&sha[..12]));
+            profile.steps[0].args.push("unexpected".into());
+            assert!(Plan::parse(&profile).is_err());
+            profile.source_sha=Some("f".repeat(40));
+            assert!(Plan::parse(&profile).is_err());
+        }
     }
     #[test]
     fn local_desktop_is_pinned_independently_of_stable_runtime(){

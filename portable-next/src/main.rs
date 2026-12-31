@@ -1047,12 +1047,21 @@ async fn list_build_profiles(workspace:String)->Result<Vec<ProfileChoice>,String
     let origin=project.origin.trim().to_ascii_lowercase();
     if is_studio_repo(origin.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/')){
         prewarm_studio_msvc();
+        if !project.dirty && !studio::has_builtin_source(&project.sha) {
+            let id=format!("{}{}",studio::DEV_PREFIX,project.sha);
+            if !folder.join(&id).join("profile.json").is_file(){
+                if let Err(error)=studio::prepare_dev(&folder,Path::new(&project.workspace),&project.sha){
+                    found.push(ProfileChoice{id,name:"Studio · локальная сборка".into(),source_sha:project.sha.clone(),source_ref:None,resolution_error:Some(error),steps:0,compatible:false});
+                }
+            }
+        }
     }
  }
  for entry in std::fs::read_dir(folder).map_err(|e|e.to_string())?{
  let entry=entry.map_err(|e|e.to_string())?;
  if !entry.file_type().map_err(|e|e.to_string())?.is_dir(){continue}
  let id=entry.file_name().to_string_lossy().to_string();
+ if id.strip_prefix(studio::DEV_PREFIX).is_some_and(|sha|sha!=project.sha){continue}
  if let Ok(build)=read_profile(&id){
   if !build.matches_repository(&project.origin){continue}
   let source_ref=build.source_ref.clone();

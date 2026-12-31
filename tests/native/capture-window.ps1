@@ -43,9 +43,9 @@ try {
       $studio=Get-Process drmLLMstudio -ErrorAction SilentlyContinue
       if (!$studio) { throw 'Studio process not running after GUI launch' }
       $studio | Stop-Process -Force
-    } elseif ($gui.profile.id -in @('drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241','drmllmstudio-local-dfdb62d4')) {
-      $stable = $gui.profile.id -in @('drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241','drmllmstudio-local-dfdb62d4')
-      $suffix=if ($gui.profile.id -in @('drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241','drmllmstudio-local-dfdb62d4')) {'038'} else {'037'}
+    } elseif ($gui.profile.id -match '^drmllmstudio-dev-[a-f0-9]{40}$' -or $gui.profile.id -in @('drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')) {
+      $stable = $gui.profile.id -match '^drmllmstudio-dev-[a-f0-9]{40}$' -or $gui.profile.id -in @('drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')
+      $suffix=if ($gui.profile.id -match '^drmllmstudio-dev-[a-f0-9]{40}$' -or $gui.profile.id -in @('drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')) {'038'} else {'037'}
       if ($stable) {
         $pin=Get-Content "tools/modular/studio-stable-$suffix.json" -Raw | ConvertFrom-Json
       } else {
@@ -53,9 +53,9 @@ try {
       }
       $root=$env:DBM_CI_GUI_WORKSPACE
       $desktopSha=$pin.sourceSha
-      if ($gui.profile.id -in @('drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241','drmllmstudio-local-dfdb62d4')) {
+      if ($gui.profile.id -match '^drmllmstudio-dev-[a-f0-9]{40}$' -or $gui.profile.id -in @('drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')) {
         $desktopSha=$env:DBM_CI_DESKTOP_SHA
-        if ($desktopSha -notmatch '^[a-f0-9]{40}$' -or $gui.profile.id -ne ('drmllmstudio-local-'+$desktopSha.Substring(0,8))) { throw 'Wrong Desktop pin' }
+        if ($desktopSha -notmatch '^[a-f0-9]{40}$' -or $gui.profile.id -notin @(('drmllmstudio-local-'+$desktopSha.Substring(0,8)),('drmllmstudio-dev-'+$desktopSha))) { throw 'Wrong Desktop pin' }
       }
       if ($gui.project.sha -ne $desktopSha -or $gui.profile.sha -ne $desktopSha -or (& git -C $root rev-parse HEAD).Trim() -ne $desktopSha) { throw 'Local modular source mismatch' }
       $package=Join-Path $root 'target/dbm-modular-local/candidate'
