@@ -1,0 +1,36 @@
+name: Native compiler cache probe
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-compiler-cache.yml'
+      - 'tools/performance/native_compiler_cache.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compiler-cache:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust toolchain installation failed' }
+          rustup default 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust toolchain selection failed' }
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Resolve native compiler and SDK
+        shell: pwsh
+        run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
+      - name: Measure forced cold warm and changed inputs
+        run: python tools/performance/native_compiler_cache.py --output compiler-cache-evidence.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: native-compiler-cache-evidence
+          path: compiler-cache-evidence.json
+          if-no-files-found: warn

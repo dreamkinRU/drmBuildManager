@@ -12,6 +12,9 @@ import tomllib
 
 VERSION_PATHS = ("portable-next/Cargo.toml", "portable-next/Cargo.lock", "portable-next/tauri.conf.json")
 CI_ONLY = {
+    # Standalone diagnostic workflow; neither path is consumed by product builds.
+    ".github/workflows/native-compiler-cache.yml",
+    "tools/performance/native_compiler_cache.py",
     ".github/workflows/local-modular.yml",
     ".github/workflows/portable-next.yml",
     "tests/packaging/ci_native_impact.py",

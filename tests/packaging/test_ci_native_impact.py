@@ -83,6 +83,20 @@ class ScopeTests(unittest.TestCase):
         path.write_text("Find button for v0.1.21")
         self.assertTrue(self.decide())
 
+    def test_isolated_compiler_probe_does_not_invalidate_product_evidence(self):
+        path = self.root / "tools/performance/native_compiler_cache.py"
+        path.parent.mkdir(parents=True)
+        path.write_text("diagnostic only")
+        (self.root / ".github/workflows/native-compiler-cache.yml").write_text("name: probe")
+        self.assertTrue(self.decide())
+
+    def test_compiler_probe_and_product_change_never_reuses(self):
+        path = self.root / "tools/performance/native_compiler_cache.py"
+        path.parent.mkdir(parents=True)
+        path.write_text("diagnostic only")
+        (self.root / "profiles/profile.json").write_text('{"compiler":"changed"}')
+        self.assertFalse(self.decide())
+
     def test_source_change_never_reuses(self):
         self.version("0.1.21")
         (self.root / "portable-next/ui").mkdir()
