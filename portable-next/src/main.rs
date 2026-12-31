@@ -234,6 +234,71 @@ fn wait_process_slice(child:&std::process::Child,ms:u32){
         std::thread::sleep(Duration::from_millis(ms as u64));
     }
 }
+// Одноразовая защита промежутка между полной проверкой Git и запуском.
+// Сигнал не сбрасываем. Любое событие или ошибка требует нового чтения Git.
+#[cfg(windows)]
+mod workspace_watch {
+    use std::{ffi::c_void,fs::File,os::windows::{ffi::OsStrExt,fs::{MetadataExt,OpenOptionsExt}},path::Path,time::{Duration,Instant}};
+    #[link(name="kernel32")]
+    extern "system" {
+        fn FindFirstChangeNotificationW(path:*const u16,subtree:i32,filter:u32)->*mut c_void;
+        fn FindCloseChangeNotification(handle:*mut c_void)->i32;
+        fn WaitForSingleObject(handle:*mut c_void,millis:u32)->u32;
+    }
+    pub(super) struct Watch {
+        handle:*mut c_void,
+        _directory:File,
+        started:Instant,
+    }
+    impl Drop for Watch {
+        fn drop(&mut self){unsafe{FindCloseChangeNotification(self.handle);}}
+    }
+    impl Watch {
+        pub(super) fn start(root:&Path)->Option<Self>{
+            if ["GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY","GIT_ALTERNATE_OBJECT_DIRECTORIES","GIT_NAMESPACE"]
+                .iter().any(|key|std::env::var_os(key).is_some()){return None}
+            let root=root.canonicalize().ok()?;
+            // Только обычная локальная копия с собственной .git, без linked worktree.
+            let drive=root.to_str()?.strip_prefix(r"\\?\")?.as_bytes();
+            if drive.len()<3 || !drive[0].is_ascii_alphabetic() || drive[1]!=b':' || drive[2]!=b'\\'{return None}
+            let git=root.join(".git");
+            let meta=git.symlink_metadata().ok()?;
+            if !meta.is_dir() || meta.file_attributes()&0x400!=0 || git.join("commondir").try_exists().ok()? ||
+                git.join("objects/info/alternates").try_exists().ok()? {return None}
+            // Запрещаем переименование корня, дочерние файлы остаются доступны.
+            let directory=File::options().read(true).share_mode(3).custom_flags(0x02000000).open(&root).ok()?;
+            let wide:Vec<_>=root.as_os_str().encode_wide().chain([0]).collect();
+            // Имена файлов и каталогов, атрибуты, размер, запись, создание, ACL.
+            let handle=unsafe{FindFirstChangeNotificationW(wide.as_ptr(),1,0x01|0x02|0x04|0x08|0x10|0x40|0x100)};
+            if handle.is_null() || handle as isize == -1{return None}
+            Some(Self{handle,_directory:directory,started:Instant::now()})
+        }
+        pub(super) fn unchanged(self)->bool{
+            const WAIT_TIMEOUT:u32=258;
+            self.started.elapsed()<Duration::from_secs(2) &&
+                (unsafe{WaitForSingleObject(self.handle,0)})==WAIT_TIMEOUT
+        }
+    }
+
+    #[test]
+    fn one_shot_watch_rejects_source_ref_and_untracked_changes(){
+        let dir=std::env::temp_dir().join(format!("dbm-watch-{}",std::process::id()));
+        std::fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/file"),b"before").unwrap();
+        assert!(Watch::start(&dir).unwrap().unchanged());
+        for path in ["src/file",".git/refs/heads/main","src/untracked"]{
+            let watch=Watch::start(&dir).unwrap();
+            std::fs::write(dir.join(path),b"edited").unwrap();
+            assert!(!watch.unchanged(),"{path}");
+        }
+        std::fs::remove_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git"),b"gitdir: elsewhere").unwrap();
+        assert!(Watch::start(&dir).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 mod git_runner;
 use git_runner::*;
 // Versions are properties of the displayed commit, not the installed Builder
@@ -1533,6 +1598,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     reporter("info",format!("Local First: SHA {} проверен локально; актуальность origin не проверялась. Для синхронизации используйте «Обновить исходники».",project.sha),0);
     git_costs.log(&reporter,"preflight");
     reporter("timing",format!("Performance: local build preflight {preflight_ms} ms"),0);
+    let mut cached_only=false;
     // Previous local output without a matching verified receipt is never accepted
     // merely because the file exists. Keep it in a per-run backup, not delete it.
     let mut result=(||->Result<(),String>{
@@ -1544,7 +1610,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             }
         }
         reporter("timing",format!("Performance: before profile {} ms",preflight_started.elapsed().as_millis()),0);
-        execute_profile(&root,&build,state.clone(),early_msvc,reporter.clone())?;
+        cached_only=execute_profile(&root,&build,state.clone(),early_msvc,reporter.clone())?;
         let after=std::time::Instant::now();
         if let Some(output)=build.outputs.iter().find(|o|o.kind=="desktop"){
             verify_release_tag(&safe_relative(&root,&output.path)?,&build)?;
@@ -1560,6 +1626,18 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             Err(error)=>result=Err(error)
         }
     }
+    // Только полностью проверенный Fast без запуска команд. Сначала включаем
+    // наблюдение, затем проверяем и рабочую копию, и контракт профиля.
+    #[cfg(windows)]
+    let watch=if result.is_ok() && cached_only && launch && local_hash.is_none() &&
+        build.repository.as_deref()==Some("dreamkinRU/drmLLMstudio") {
+        workspace_watch::Watch::start(&root)
+    }else{None};
+    #[cfg(windows)]
+    let combined=watch.is_some();
+    #[cfg(not(windows))]
+    let combined=false;
+    let mut post_project=None;
     let mut artifacts=Vec::new();
     if result.is_ok(){
         std::thread::scope(|scope|{
@@ -1570,10 +1648,12 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             });
             if result.is_ok(){
                 let mut post_costs=GitCosts::default();
-                let inspected=inspect_build_timed(project.workspace.clone(),None,&mut post_costs);
-                post_costs.log(&reporter,"post");
+                let inspected=inspect_build_timed(project.workspace.clone(),combined.then_some(&build),&mut post_costs);
+                post_costs.log(&reporter,if combined{"post+launch"}else{"post"});
                 match inspected{
-                    Ok(current) if current.sha==project.sha && current.origin==project.origin && (build.repository.is_none() || !current.dirty)=>{},
+                    Ok(current) if current.sha==project.sha && current.origin==project.origin && (build.repository.is_none() || !current.dirty)=>{
+                        if combined{post_project=Some(current);}
+                    },
                     Ok(current)=>{let changes=source_changes(&root,&current.origin).map(|v|v.join("; ")).unwrap_or_else(|e|format!("git status: {e}"));result=Err(format!("Исходники изменились во время сборки; результат не принят; SHA {} -> {}; origin {}; unexpected changes: {}",project.sha,current.sha,current.origin,changes));},
                     Err(error)=>result=Err(error)
                 }
@@ -1640,9 +1720,19 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         result=(||->Result<(),String>{
             if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Сборка остановлена".into())}
             let launch_started=std::time::Instant::now();
-            let mut launch_costs=GitCosts::default();
-            let current=inspect_build_timed(project.workspace.clone(),Some(&build),&mut launch_costs)?;
-            launch_costs.log(&reporter,"launch");
+            #[cfg(windows)]
+            let unchanged=watch.is_some_and(workspace_watch::Watch::unchanged);
+            #[cfg(not(windows))]
+            let unchanged=false;
+            let current=if let Some(current)=post_project.filter(|_|unchanged){
+                reporter("timing","Performance: Git launch verified by guarded post+launch".into(),build.steps.len());
+                current
+            }else{
+                let mut launch_costs=GitCosts::default();
+                let current=inspect_build_timed(project.workspace.clone(),Some(&build),&mut launch_costs)?;
+                launch_costs.log(&reporter,"launch");
+                current
+            };
             if current.sha!=project.sha || current.origin!=project.origin || (build.repository.is_some()&&current.dirty) || file_sha256(&profile_path)?!=profile_sha256{
                 return Err("Исходники или профиль изменились перед запуском".into())
             }
@@ -2809,7 +2899,7 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
     let encoded=serde_json::to_string(&versions).map_err(|e|e.to_string())?;
     Ok((build_graph::digest(encoded.as_bytes()),standalone))
 }
-fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,early_msvc:EarlyMsvc,report:Reporter)->Result<(),String>{
+fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,early_msvc:EarlyMsvc,report:Reporter)->Result<bool,String>{
     let profile_started=std::time::Instant::now();
     let prepare_dependencies=||->Result<Option<PathBuf>,String>{
     #[cfg(windows)]
@@ -2912,6 +3002,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
     let mut current_group=String::new();
     let mut group_key=String::new();
     let mut group_cached=false;
+    let mut cached_only=!production && graph.is_some() && !build.steps.is_empty();
     let total=build.steps.len();
     let build_started=std::time::Instant::now();
     let mut costs=std::collections::BTreeMap::<String,Duration>::new();
@@ -2939,6 +3030,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
             report("cached",format!("{}: SHA входов и результатов совпали",step.component),i+1);
             report("timing",format!("Шаг {}/{}: 0 мс (кэш)",i+1,total),i+1);continue
         }
+        cached_only=false;
         report("step",format!("{}/{} · {} {} {}",i+1,total,step.operation,step.executable,step.args.join(" ")),i+1);
         let cwd=safe_relative(&root,&step.cwd)?;
         let step_started=std::time::Instant::now();
@@ -3231,7 +3323,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
     }
     report("timing",format!("Performance: output verification {} ms",output_started.elapsed().as_millis()),total);
     report("timing",format!("Performance: complete profile {} ms",profile_started.elapsed().as_millis()),total);
-    Ok(())
+    Ok(cached_only && group_cached)
 }
 #[tauri::command]
 async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool,expected_sha:String)->Result<(),String>{
