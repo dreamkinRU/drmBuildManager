@@ -244,6 +244,8 @@ jobs:
           cache-workspace-crates: true
       - name: Restore exact compiled target for this Builder tree
         id: target
+        # A cached/imported EXE with inherited regressions does not need a 361 MB target.
+        if: steps.scope.outputs.regression == 'true' || (steps.binary.outputs.cache-hit != 'true' && steps.pr_import.outputs.hit != 'true')
         uses: actions/cache/restore@v5
         with:
           path: portable-next/target
@@ -268,14 +270,41 @@ jobs:
           if ($hash -ne (Get-Content builder-output/sha256.txt -Raw).Trim()) { throw 'Builder checksum mismatch' }
           "Builder cache hit=${{ steps.binary.outputs.cache-hit == 'true' }} exact PR import=${{ steps.pr_import.outputs.hit == 'true' }} tree=${{ steps.source.outputs.tree }} SHA256=$hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v6
+        id: upload_candidate
         with:
           name: builder-release-exe-${{ steps.source.outputs.tree }}
           path: builder-output/
           if-no-files-found: error
+      - name: Require a finalized artifact ID before independent verification
+        shell: pwsh
+        env:
+          CANDIDATE_ARTIFACT_ID: ${{ steps.upload_candidate.outputs.artifact-id }}
+        run: |
+          if ($env:CANDIDATE_ARTIFACT_ID -notmatch '^[1-9][0-9]*$') { throw 'Missing finalized candidate artifact ID' }
       - name: Download candidate from this run for independent verification
+        id: readback
+        continue-on-error: true
         uses: actions/download-artifact@v7
         with:
-          name: builder-release-exe-${{ steps.source.outputs.tree }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ steps.upload_candidate.outputs.artifact-id }}
+          path: candidate-readback
+      - name: Allow bounded artifact visibility delay
+        if: steps.readback.outcome == 'failure'
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath candidate-readback) {
+            Remove-Item -LiteralPath candidate-readback -Recurse -Force -ErrorAction Stop
+          }
+          Start-Sleep -Seconds 10
+      - name: Retry exact candidate artifact once
+        if: steps.readback.outcome == 'failure'
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ steps.upload_candidate.outputs.artifact-id }}
           path: candidate-readback
       - name: Verify uploaded EXE and embedded version
         shell: pwsh

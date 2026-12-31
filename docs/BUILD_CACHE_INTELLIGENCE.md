@@ -62,3 +62,24 @@ HEAD ed8392b64904abffa6857b317090f83aa36f482a.
 - Требуемый результат: cold miss, warm hit, изменённый вход miss, правильный EXE, Ninja 2/0/0/1 объектов. Cross-worktree и /Z7 — наблюдение, не выдавать miss за успешное переиспользование; необходимо проверить совместимость абсолютных путей. JSON evidence публикуется даже при отказе после запуска измерения.
 - Это синтетический эксперимент, не реальная сборка Studio. Следующий пакет 3B — при подтверждённой совместимости подключить launcher только к проверенному маршруту Legacy, измерить настоящий Cargo/CMake/Ninja с тем же SDK/toolchain в новом worktree/версии. Нельзя обещать ноль C++ объектов после UI-only в реальном Studio до этой приёмки.
 - Классификатор разрешает наследование прежней продуктовой приёмки только для двух новых изолированных диагностических файлов; изменение профиля/исходников по-прежнему требует сборки. 16/16 локальных classifier regressions PASS, 2/2 проверки парсера статистики PASS; Windows probe WAIT.
+
+## Этап 3A — фактические результаты Windows, 31.12.2026
+[Compiler probe PASS](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53026022935), [job log](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53026022935/job/164190608338), [evidence artifact](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53026022935/artifacts/18354083159). HEAD 1e60e1d36cfcfa9e8a9f0537c5f58638536be374. MSVC 14.52.37025 x64.
+| Сценарий | Hits | Misses | ms |
+|---|---:|---:|---:|
+| C++ cold |0|1|4875|
+| C++ warm (объект удалён)|1|0|16|
+| C++ new worktree|0|1|93|
+| C++ header change|0|1|78|
+| C++ flags change|0|1|94|
+| C++ /Z7 warm|1|0|31|
+| Rust cold|0|1|485|
+| Rust warm (target удалён)|1|0|172|
+| Rust new worktree|0|1|266|
+| Rust source change|0|1|234|
+| Rust flags change|0|1|235|
+Ninja 2/0/0/1 объектов, реальные consumer/EXE PASS. Абсолютный путь является подтверждённым фактором MISS в обоих тестах; не доказано, что он единственный. C++ cold включает startup, это не замер ускорения Studio. Следом remap/stable build root и реальный Legacy без ослабления ABI/SDK/Shader constraints.
+
+### Побочный отказ CI: передача точного артефакта
+[Fast FAIL](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53026022842), [лог](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53026022842/job/164190608463): scope reuse=true, EXE HIT, target HIT (~361 MB, лишний при inherited regression). Артефакт ID 18355001549 успешно финализирован в 19:33:48.696Z, запрос по имени спустя ~0,16 с завершился Artifact not found; вероятна задержка видимости/lookup, не дефект компиляции. [Native FAIL](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53026022781) — зависимый producer не получил успешный точный Fast.
+Исправление: передавать ID, проверять что он непустой и числовой, явные run-id/token, один повтор после 10 с только при неуспехе, отдельный readback и неизменённые SHA-256/PE проверки. Не восстанавливать и не сохранять target, когда проверенный EXE доступен и продуктовая регрессия унаследована. Не ослаблять любые gates. YAML/структурные проверки PASS, Windows CI исправления WAIT.
