@@ -38,6 +38,10 @@ jobs:
             pin: studio-stable-038.json
             desktop_sha: '8028501ff9be0f3fefe78aa6fbf3b6cea4298938'
             evidence: drmllmstudio-local-8028501f-native-evidence
+          - profile: drmllmstudio-local-dfdb62d4
+            pin: studio-stable-038.json
+            desktop_sha: 'dfdb62d453611605bc14a1d7b84dbac51182ccda'
+            evidence: drmllmstudio-local-dfdb62d4-native-evidence
           - profile: drmllmstudio-local-4cddb241
             pin: studio-stable-038.json
             desktop_sha: '4cddb241c9590df2bb2d097e0463176c86482de6'
@@ -218,7 +222,7 @@ jobs:
           Remove-Item (Join-Path $root 'native-window.png'),(Join-Path $root 'native-window-evidence.json') -Force
           $env:DBM_CI_GUI_EVIDENCE=Join-Path $root 'warm-gui.json'
           $env:DBM_CI_SMART_SKIP='true'
-          if ($env:DBM_CI_GUI_PROFILE -in @('drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241')) {
+          if ($env:DBM_CI_GUI_PROFILE -in @('drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241','drmllmstudio-local-dfdb62d4')) {
             $env:DBM_OFFLINE='1'
             $env:GIT_ALLOW_PROTOCOL='file'
             $env:CARGO_NET_OFFLINE='true'

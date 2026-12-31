@@ -38,7 +38,8 @@ const STABLE_FILES_038:&[&str]=&[
 ];
 pub(crate) const MARKER_038:&str="__DBM_STABLE_038_RUNTIME__";
 
-const LOCAL_038:[(&str,&str);2]=[
+const LOCAL_038:[(&str,&str);3]=[
+    ("drmllmstudio-local-dfdb62d4","dfdb62d453611605bc14a1d7b84dbac51182ccda"),
     ("drmllmstudio-local-8028501f","8028501ff9be0f3fefe78aa6fbf3b6cea4298938"),
     ("drmllmstudio-local-4cddb241","4cddb241c9590df2bb2d097e0463176c86482de6"),
 ];
@@ -190,6 +191,14 @@ fn persist_release_profile(folder:&Path,sha:&str,tag:&str)->Result<(),String>{
 pub(crate) fn prepare_release_profile(folder:&Path,root:&Path,sha:&str)->Result<String,String>{
     if !full_sha(sha){return Err("Некорректная ревизия Studio".into())}
     if sha==SHA||sha==SHA_038{return Ok(format!("Закреплённый профиль Studio {} уже установлен · Runtime 7/7 закреплён",&sha[..12]))}
+    if let Some((id,_))=LOCAL_038.iter().find(|(_,pin)|*pin==sha){
+        let file=folder.join(id).join("profile.json");
+        if file.is_symlink() || std::fs::read(&file).map_err(|e|e.to_string())?!=local_profile(sha)?{
+            return Err("Повреждён локальный профиль Studio".into())
+        }
+        check_tag(root,&serde_json::from_slice::<BuildProfile>(&local_profile(sha)?).map_err(|e|e.to_string())?)?;
+        return Ok(format!("Локальный профиль Studio {} · Runtime 7/7 закреплён",&sha[..12]))
+    }
     let version=super::commit_version(root,sha).ok_or("Не найдена версия Studio")?;
     let tag=format!("v{version}");
     check_release_recipe(root,sha,&tag)?;
