@@ -147,6 +147,18 @@ function recordBuildOutcome(result){
 }
 
 
+function verifiedDevCacheRun(choice,proof,pair){
+ const sha=proof.project?.sha;
+ const rounds=proof.measurements;
+ if(!/^[a-f0-9]{40}$/.test(sha)||choice.id!=='drmllmstudio-dev-'+sha||choice.steps!==15||
+    proof.profile?.sha!==sha||proof.project.dirty!==false||!Array.isArray(rounds)||rounds.length!==(pair?2:1))return false;
+ if(!rounds.every(m=>m.cached===14&&m.skipped===1&&Number.isFinite(m.profileMs)&&m.profileMs>0&&Number.isFinite(m.windowMs)&&m.windowMs>0))return false;
+ // Даже первое открытие на CI может получить полностью восстановленные результаты.
+ // Все команды должны иметь явное решение графа, шаг Production остаётся отдельным.
+ return proof.stepTimings?.length===16&&proof.stepTimings.slice(0,15).every((t,i)=>
+  t.step===i+1&&t.message==='Шаг '+(i+1)+'/15: 0 мс ('+(i===12?'пропущен':'кэш')+')');
+}
+
 async function observeWindow(sample){
  const limit=Date.now()+30000;
  while(measurement===sample&&Date.now()<limit){
@@ -763,6 +775,10 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
    await until(()=>measurement!==previous||lastResult==='Ошибка запуска','start new measurement');
    await until(()=>building||['Готово','Ошибка','Ошибка запуска'].includes(lastResult),'GUI build start');
    await until(()=>lastResult==='Готово'||lastResult==='Ошибка'||lastResult==='Ошибка запуска','build terminal event',3500000);
+   if(!pair&&lastResult==='Готово'&&choice.id==='drmllmstudio-dev-'+proof.project.sha&&
+      buildCacheEvidence.cached===14&&buildCacheEvidence.skipped===1){
+    await until(()=>measurement.windowMs!=null,'visible cached Studio window',32000);
+   }
    if(pair&&lastResult==='Готово'){
     await until(()=>measurement.windowMs!=null,'visible Studio window',32000);
     if(measurement.profileMs==null||buildCacheEvidence.cached+buildCacheEvidence.skipped!==choice.steps)throw Error('Missing warm proof');
@@ -786,13 +802,15 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
   proof.projectShown=$('currentName').textContent;
   proof.appUpdateLabel=$('appUpdate').textContent;
   proof.eventStepCount=(eventLog.match(modularCase?/ · process python\b/g:/ · process (rustc|cargo|npm)/g)||[]).length;
+  const processEvents=proof.eventStepCount>=1||verifiedDevCacheRun(choice,proof,window.__DBM_CI_WARM_PAIR===true)||
+   ['drmllmstudio','drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241'].includes(choice.id)||choice.id.startsWith('drmllmstudio-release-');
   proof.pass=lastResult==='Готово'&&proof.progress==='100%'&&proof.liveLog&&proof.buildScreen&&proof.elapsedVisible&&proof.elapsedMs>=0&&proof.stepTimings.length===choice.steps+1&&
    eventLog.includes('Сборка завершена успешно')&&eventLog.includes('Запущен ')&&
-   eventLog.includes('Результат:')&&(proof.eventStepCount>=1||(choice.id==='drmllmstudio-dev-'+proof.project.sha&&proof.measurements?.length===2&&proof.measurements.every(m=>m.cached===14&&m.skipped===1&&m.windowMs>0))||['drmllmstudio','drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241'].includes(choice.id)||choice.id.startsWith('drmllmstudio-release-'))&&
+   eventLog.includes('Результат:')&&processEvents&&
    proof.overviewEvents.includes('Сборка завершена успешно')&&proof.appUpdateLabel==='Обновить приложение'&&
    proof.projectCount!=='0'&&proof.projectShown===proof.project.name&&(!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия'));
   if(!proof.pass){
-   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents:proof.eventStepCount>=1||(choice.id==='drmllmstudio-dev-'+proof.project.sha&&proof.measurements?.length===2&&proof.measurements.every(m=>m.cached===14&&m.skipped===1&&m.windowMs>0))||['drmllmstudio','drmllmstudio-modular-local','drmllmstudio-stable-037','drmllmstudio-stable-038','drmllmstudio-local-8028501f','drmllmstudio-local-4cddb241'].includes(choice.id),overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия')};
+   const checks={result:lastResult==='Готово',progress:proof.progress==='100%',liveLog:proof.liveLog,buildScreen:proof.buildScreen,elapsedVisible:proof.elapsedVisible,elapsed:proof.elapsedMs>=0,stepTimings:proof.stepTimings.length===choice.steps+1,done:eventLog.includes('Сборка завершена успешно'),launch:eventLog.includes('Запущен '),output:eventLog.includes('Результат:'),processEvents,overview:proof.overviewEvents.includes('Сборка завершена успешно'),updateLabel:proof.appUpdateLabel==='Обновить приложение',projectCount:proof.projectCount!=='0',projectName:proof.projectShown===proof.project.name,versionCase:!versionCase||(proof.oneClickEnabled&&proof.initialMismatch&&proof.technicalRefsExpanded&&proof.updateRequiresCheck&&proof.checkedReadOnly&&proof.checkedTargetShown&&proof.noOpDisabled&&proof.confirmations===1&&proof.cancelConfirmations===1&&proof.cancelledWithoutChanges&&proof.staleShaRejected&&proof.noOpWithoutConfirmation&&proof.postUpdateCompatible&&proof.initialCards.join('|')==='GitHub|Локальная копия'&&proof.cardsAfter.join('|')==='GitHub|Локальная копия')};
    proof.failedChecks=Object.keys(checks).filter(key=>!checks[key]);
    proof.error='GUI evidence assertions failed: '+proof.failedChecks.join(', ');
   }
