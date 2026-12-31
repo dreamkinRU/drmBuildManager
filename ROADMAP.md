@@ -1,5 +1,14 @@
 # drmBuildManager — Product First
 
+## Preview v0.1.41 и Stable v0.1.38 · 31.12.2026
+
+В [Preview](https://github.com/dreamkinRU/drmBuildManager/releases/tag/preview) опубликован проверенный EXE из [артефакта Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53004068642/artifacts/18346152609) без пересборки. SHA-256 EXE `8dba93dce198bd77d898ff0e3a9a067bab4b8540f675c51af8baeed11e6e5c36`. SHA-256 `update.json` равен `7eb7a88764279fa12961aa88045251717d436a4a6625062c6f6e2d34461fe196`. Файлы Stable v0.1.38 остались прежними.
+
+- [PR #103](https://github.com/dreamkinRU/drmBuildManager/pull/103) вошёл в main на `f2251c818be6`. Суффикс, начинающийся с `729b4ddc`, в имени артефакта обозначает дерево каталога `portable-next`. [Fast](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53004068642), [Native](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53004068694) и [Main CI](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53006488208) прошли. [Production](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53004068657) пропущен.
+- [Protected Preview](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53012251371) проверил откат на черновике, SHA-256 четырёх файлов, обнаружение Preview кнопкой из Stable, перезапуск и сохранность настроек, проектов и журналов. [Резервная копия](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53012251371/artifacts/18349238102).
+- [Instant Build #51](https://github.com/dreamkinRU/drmBuildManager/issues/51) остаётся на физической приёмке. В Windows CI все 10 замеров на пяти профилях уложились в 1,5 с от клика до окна (1,085–1,453 с). Для Modular нет windowMs. Причина раннего выхода на 4cddb241 при первой попытке пока неизвестна.
+- Следующий шаг на Windows 10 владельца — обновиться кнопкой и сравнить два повторных запуска Studio на SHA `766af6752759` с исходными 3,323 с на v0.1.40. Зафиксировать время до окна и попадания в кэш.
+
 ## Кандидат v0.1.30 — в подготовке (28.12.2026)
 
 - [PR #78](https://github.com/dreamkinRU/drmBuildManager/pull/78) интегрирован в `main` (`b300da6c`): Environment Doctor различает MISSING, ERROR, TIMEOUT и OK; Fast PR [52314810535](https://github.com/dreamkinRU/drmBuildManager/actions/runs/52314810535) PASS. PR #69 закрыт без merge как дубль.
