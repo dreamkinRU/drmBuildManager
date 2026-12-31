@@ -219,8 +219,13 @@ jobs:
             $cache=Join-Path $_.FullName 'out/build/CMakeCache.txt'
             if (Test-Path $cache) { Add-Content $cache 'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' }
           }
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        if: github.event.label.name == 'product-acceptance'
+        with:
+          version: v0.23.0
       - name: Build and launch actual Studio through GUI
         env:
+          DBM_NATIVE_COMPILER_CACHE: ${{ github.event.label.name == 'product-acceptance' && '1' || '0' }}
           CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
           npm_config_prefer_offline: 'true'
         shell: pwsh
@@ -239,6 +244,17 @@ jobs:
           $lines=Get-Content $log.FullName
           if (!($lines -match 'Native CMake migration: preserved incompatible tree')) { throw 'Migration not exercised' }
           if (!($lines -match 'Compiling llama-cpp-sys-2')) { throw 'Native compilation not exercised' }
+      - name: Verify actual Legacy compiler cache requests
+        if: github.event.label.name == 'product-acceptance'
+        shell: pwsh
+        run: |
+          $log = Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          if (!$log) { throw 'Missing Legacy compiler cache log' }
+          $lines = Get-Content -LiteralPath $log.FullName
+          if (!($lines -match 'DBM compiler cache active')) { throw 'Compiler cache not activated' }
+          if (!($lines -match 'Compiler cache: linked worker copied and SHA-256 verified')) { throw 'Isolated worker output not verified' }
+          if (!($lines -match 'Compiler cache: Cache (hits|misses) \(C/C\+\+\)\s+[1-9][0-9]*')) { throw 'No measured C++ compiler requests' }
+          if (!($lines -match 'Compiler cache: Cache (hits|misses) \(Rust\)\s+[1-9][0-9]*')) { throw 'No measured Rust compiler requests' }
       - name: Record Studio compilation counts
         id: metrics
         shell: pwsh

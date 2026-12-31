@@ -7,6 +7,8 @@ mod build_graph;
 mod studio;
 mod window_probe;
 mod npm_watchdog;
+#[cfg(windows)]
+mod compiler_cache;
 
 
 #[cfg(windows)]
@@ -2999,6 +3001,22 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
         report("timing",format!("Performance: graph initialization {} ms (remaining)",graph_started.elapsed().as_millis()),0);
         Ok((graph,standalone_rust))
     })?;
+    #[cfg(windows)]
+    let compiler_cache=if std::env::var("DBM_NATIVE_COMPILER_CACHE").as_deref()==Ok("1")
+        && compiler_cache::eligible(build.repository.as_deref(),build.source_sha.as_deref()) {
+        let setup=(||->Result<compiler_cache::Cache,String>{
+            for key in ["RUSTC_WRAPPER","RUSTC_WORKSPACE_WRAPPER","CMAKE_CXX_COMPILER_LAUNCHER"]{
+                if std::env::var_os(key).is_some_and(|v|!v.is_empty()){return Err(format!("existing {key} preserved"))}
+            }
+            let managed=config_file("dependencies")?.join("sccache").join("sccache.exe");
+            let exe=if managed.is_file(){managed}else{resolve_env_exe(&portable_env,"sccache.exe").ok_or("sccache 0.23.0 not installed")?};
+            let dir=std::path::absolute(config_file("cache")?.join("native-compiler-v1")).map_err(|e|e.to_string())?;
+            let cache=compiler_cache::Cache::open(external_path(&exe),external_path(&dir))?;
+            report("info",format!("DBM compiler cache active: {} (C++ direct=false; Rust strict paths)",dir.display()),0);
+            Ok(cache)
+        })();
+        match setup{Ok(cache)=>Some(cache),Err(error)=>{report("info",format!("DBM compiler cache unavailable; unchanged build: {error}"),0);None}}
+    }else{None};
     let mut current_group=String::new();
     let mut group_key=String::new();
     let mut group_cached=false;
@@ -3044,14 +3062,20 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
                     resolve_env_exe(&portable_env,&format!("{executable}.exe")).ok_or_else(||format!("Не найден {executable} в PATH сборки"))?
                 }else{PathBuf::from(executable)};
                 #[cfg(windows)]
-                let native_drive=if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") && step.env.get("CARGO_TARGET_DIR").is_some_and(|target|native_short_path_required(&cwd,target)) {
+                let cache_for_step=compiler_cache.as_ref().filter(|_|compiler_cache::release_compile(&step.executable,&step.args,&step.component));
+                let native_target_name=step.env.get("CARGO_TARGET_DIR").map(String::as_str);
+                #[cfg(windows)]
+                let native_target_name=if cache_for_step.is_some() && step.component=="worker"
+                    && native_target_name==Some(".dbm-vk") {Some(compiler_cache::NATIVE_TARGET)}else{native_target_name};
+                #[cfg(windows)]
+                let native_drive=if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL") && native_target_name.is_some_and(|target|native_short_path_required(&cwd,target)) {
                     let mapping=NativeDrive::new(&cwd)?;
                     report("info",format!("Native short path: {} -> {}",cwd.display(),mapping.root.display()),i+1);
                     Some(mapping)
                 }else{None};
                 #[cfg(windows)]
                 if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
-                    if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                    if let Some(target)=native_target_name{
                         safe_relative(&cwd,target)?;
                         let native_root=native_drive.as_ref().map(|mapping|mapping.root.clone()).unwrap_or_else(||external_path(&cwd));
                         report("info",format!("Native target audit: {}",native_root.join(target).display()),i+1);
@@ -3075,7 +3099,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
                 let args=rust_step_args(&step.executable,&step.args,standalone_rust,build.prerequisites.get("rust").map(String::as_str))?;
                 let args:Vec<String>=args.into_iter().map(|arg|if arg=="__DBM_STABLE_RUNTIME__" {studio::runtime_script()}else if studio::is_038_marker(&arg) {profile_folder().map(|p|external_path(&p.join("drmllmstudio-stable-038/stable_runtime_038_v2.py")).to_string_lossy().into_owned())}else if arg=="__DBM_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-745")).to_string_lossy().into_owned())}else if arg=="__DBM_LOCAL_MODULAR_TOOLS__" {profile_folder().map(|p|external_path(&p.join("drmllmstudio-modular-local")).to_string_lossy().into_owned())}else{Ok(arg.clone())}).collect::<Result<_,String>>()?;
                 let native=step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL");
-                let target=step.env.get("CARGO_TARGET_DIR").filter(|_|native).map(|p|cwd.join(p));
+                let target=native_target_name.filter(|_|native).map(|p|cwd.join(p));
                 let before=target.as_deref().and_then(ninja_objects);
                 if let Some(old)=&before{
                     report("info",format!("Ninja · записей объектов до запуска: {}",old.len()),i+1);
@@ -3121,7 +3145,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
                         cmd.env("CMAKE",external_path(&cmake)).env("CMAKE_MAKE_PROGRAM",external_path(&ninja));
                     }
                     #[cfg(windows)]
-                    if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                    if let Some(target)=native_target_name{
                         let root=native_drive.as_ref().map(|m|m.root.clone()).unwrap_or_else(||external_path(&cwd));
                         let absolute=root.join(target);
                         cmd.env("CARGO_TARGET_DIR",&absolute);
@@ -3139,6 +3163,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
                 }
                 #[cfg(windows)]
                 if step.env.contains_key("LIBCLANG_PATH"){if let Some(p)=&clang{cmd.env("LIBCLANG_PATH",p);}}
+                #[cfg(windows)]
+                let cache_port=if let Some(cache)=cache_for_step {
+                    let cmake=if native{Some(external_path(&resolve_env_exe(&portable_env,"cmake.exe").ok_or("CMake unavailable")?))}else{None};
+                    let compiler_root=native_drive.as_ref().map(|m|m.root.clone()).unwrap_or_else(||external_path(&cwd));
+                    Some(cache.apply(&mut cmd,cmake.as_deref().map(|c|(c,compiler_root.as_path())))?)
+                }else{None};
                 #[cfg(windows)]
                 let (mut child,job)={
                     let (used,limit)=process_tree::commit_bytes()?;
@@ -3226,6 +3256,11 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
                     }
                 };
                 #[cfg(windows)]
+                if let (Some(cache),Some(port))=(cache_for_step,cache_port){
+                    if let Some(stats)=cache.stats(port){for line in stats.lines(){report("info",format!("Compiler cache: {line}"),i+1);}}
+                    else{report("info","Compiler cache: no live server (no measured compiler requests)".into(),i+1);}
+                }
+                #[cfg(windows)]
                 drop(job);
                 let _=out_thread.join();let _=err_thread.join();
                 if let Some(path)=target.as_deref(){
@@ -3238,7 +3273,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
                 if !status.success(){
                     if step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
                         report("info","Native build failed; Cargo build-script diagnostics follow (cache preserved).".into(),i+1);
-                        if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                        if let Some(target)=native_target_name{
                             if let Ok(dir)=safe_relative(&cwd,target){
                                 if let Ok(entries)=native_build_entries(&dir){
                                     for entry in entries{
@@ -3261,7 +3296,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
                     }
                     #[cfg(windows)]
                     if native_retry==0 && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
-                        if let Some(target)=step.env.get("CARGO_TARGET_DIR"){
+                        if let Some(target)=native_target_name{
                             let dir=safe_relative(&cwd,target)?;
                             let dir=native_drive.as_ref().map(|mapping|mapping.root.join(target)).unwrap_or_else(||external_path(&dir));
                             let ninja=resolve_env_exe(&portable_env,"ninja.exe").ok_or("Ninja unavailable")?;
@@ -3293,6 +3328,16 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
                         }
                     }
                     return Err(format!("Шаг {} завершился с кодом {:?}",i+1,status.code()))
+                }
+                #[cfg(windows)]
+                if native_target_name==Some(compiler_cache::NATIVE_TARGET) && cache_for_step.is_some(){
+                    // Copy only a successfully linked worker to the unchanged profile output.
+                    let from=safe_relative(&cwd,&format!("{}/release/drm-stdio-local-worker.exe",compiler_cache::NATIVE_TARGET))?;
+                    let to=safe_relative(&cwd,".dbm-vk/release/drm-stdio-local-worker.exe")?;
+                    std::fs::create_dir_all(to.parent().ok_or("Missing worker output parent")?).map_err(|e|e.to_string())?;
+                    copy_if_changed(&from,&to).map_err(|e|e.to_string())?;
+                    if file_sha256(&from)?!=file_sha256(&to)?{return Err("Compiler cache worker copy SHA mismatch".into())}
+                    report("info","Compiler cache: linked worker copied and SHA-256 verified".into(),i+1);
                 }
                 break;
                 }
