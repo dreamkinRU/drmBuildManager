@@ -240,10 +240,10 @@ def rust_paths(root, env, records):
 def header_search_paths(root, env, records):
     a, b = root / "shadow-a", root / "shadow-b"
     for src in (a, b):
-        cpp_fixture(src)
+        cpp_fixture(src, n=61)
         (src / "include").mkdir()
         (src / "value.h").rename(src / "include/value.h")
-    cpp_case(a, "cpp-shadow-cold", normalized_env(env, a), records, ["/Iinclude"], 17, "miss")
+    cpp_case(a, "cpp-shadow-cold", normalized_env(env, a), records, ["/Iinclude"], 61, "miss")
     cpp_case(b, "cpp-shadow-cross-root", normalized_env(env, b), records, ["/Iinclude"], 17, "hit")
     (b / "value.h").write_text("#define CACHE_VALUE 31\n")
     cpp_case(b, "cpp-shadow-new-priority-header", normalized_env(env, b), records,
@@ -270,7 +270,7 @@ def path_probe(root, env, records, cpp_safe=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("baseline", "paths", "cpp-safe"), default="cpp-safe")
+    parser.add_argument("--mode", choices=("baseline", "paths", "cpp-safe", "cpp-shadow"), default="cpp-shadow")
     args = parser.parse_args()
     output = args.output.resolve()
     records = []
@@ -299,7 +299,9 @@ def main():
         versions.update(msvc=os.environ.get("VCToolsVersion"), sdk=os.environ.get("WindowsSDKVersion"))
         run(["sccache", "--start-server"], root, env)
         try:
-            if args.mode in ("paths", "cpp-safe"):
+            if args.mode == "cpp-shadow":
+                header_search_paths(root, dict(env, SCCACHE_DIRECT="false"), records)
+            elif args.mode in ("paths", "cpp-safe"):
                 path_probe(root, env, records, cpp_safe=args.mode == "cpp-safe")
             else:
                 a, b = root / "cpp-a", root / "cpp-b"

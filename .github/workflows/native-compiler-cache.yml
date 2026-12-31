@@ -28,8 +28,8 @@ jobs:
       - name: Resolve native compiler and SDK
         shell: pwsh
         run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
-      - name: Measure C++ with direct preprocessor cache disabled
-        run: python tools/performance/native_compiler_cache.py --mode cpp-safe --output compiler-cache-evidence.json
+      - name: Verify include-search precedence in an isolated cache
+        run: python tools/performance/native_compiler_cache.py --mode cpp-shadow --output compiler-cache-evidence.json
       - uses: actions/upload-artifact@v6
         if: always()
         with:
