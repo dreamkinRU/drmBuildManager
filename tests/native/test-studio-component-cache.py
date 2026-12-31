@@ -10,6 +10,15 @@ transfer = cache["transfer"]
 
 
 class ComponentCache(unittest.TestCase):
+    def test_development_profile_requires_full_commit(self):
+        layout = cache["layout"]
+        prefix = "drmllmstudio-dev-"
+        for digit in "ab":
+            self.assertEqual(layout(prefix + digit * 40), layout("drmllmstudio-stable-038"))
+        for bad in ("", "a" * 8, "g" * 40, "b" * 41, "../other"):
+            with self.assertRaises(ValueError):
+                layout(prefix + bad)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

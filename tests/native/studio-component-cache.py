@@ -1,5 +1,6 @@
 """Перенос проверенных результатов Studio между Windows runner одного профиля."""
 import hashlib
+import re
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,8 @@ def layout(profile):
         return "modular-local", "modular-local-v1", {"frontend", "runtime", "shader", "desktop"}
     if profile == "drmllmstudio-stable-037":
         return "stable-037", "stable-037", {"frontend", "stable-runtime", "desktop"}
-    if profile == "drmllmstudio-stable-038" or profile.startswith("drmllmstudio-local-"):
+    if (profile == "drmllmstudio-stable-038" or profile.startswith("drmllmstudio-local-")
+            or re.fullmatch(r"drmllmstudio-dev-[0-9a-f]{40}", profile)):
         return "stable-038", "stable-038-v1", {"frontend", "worker", "desktop"}
     raise ValueError(profile)
 
@@ -84,6 +86,8 @@ def main(mode):
     bundle = Path(env["RUNNER_TEMP"]).resolve() / "studio-verified"
     profile = env["DBM_CI_GUI_PROFILE"]
     sha = env["DBM_CI_DESKTOP_SHA"]
+    if profile.startswith("drmllmstudio-dev-") and profile != "drmllmstudio-dev-" + sha:
+        raise ValueError("Desktop SHA differs from development profile")
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() != sha:
         raise ValueError("Unexpected Studio revision")
     subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root, check=True)
