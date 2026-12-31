@@ -54,7 +54,43 @@ fn reusable_copy(root:&Path, destination:&str, steps:&[BuildStep], worker:&Recei
     Ok(file_sha256(&path)?.as_str()==expected.as_str())
 }
 
+// Только на время текущей проверки Fast. Удерживаем файлы без
+// FILE_SHARE_WRITE/DELETE до решения графа. При конфликте читаем штатно.
+pub(crate) struct WarmOutputs {
+    _guards: Vec<std::fs::File>,
+    hashes: BTreeMap<String,String>,
+}
+
+#[cfg(windows)]
+fn hold_outputs(root:&Path,paths:&[&str])->Option<WarmOutputs>{
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut guards=Vec::new();
+    for &relative in paths {
+        let path=safe_relative(root,relative).ok()?;
+        if !path.symlink_metadata().ok()?.is_file() || path.canonicalize().ok()?!=path{return None}
+        guards.push(std::fs::File::options().read(true).share_mode(1).open(path).ok()?);
+    }
+    let hashes=hash_declared_paths(root,paths).ok()?;
+    Some(WarmOutputs{_guards:guards,hashes})
+}
+
+pub(crate) fn warm_outputs(root:&Path,profile:&BuildProfile,production:bool)->Option<WarmOutputs>{
+    if production{return None}
+    #[cfg(windows)]
+    {
+        let plan=studio::Plan::parse(profile).ok()?;
+        if !plan.immutable_runtime("worker"){return None}
+        let root=root.canonicalize().ok()?;
+        if !safe_relative(&root,plan.receipt()).ok()?.is_file(){return None}
+        let paths=[plan.component_paths("worker"),plan.component_paths("desktop")].concat();
+        return hold_outputs(&root,&paths);
+    }
+    #[cfg(not(windows))]
+    {let _=(root,profile);None}
+}
+
 pub(crate) struct Graph {
+    pub(super) warm: Option<WarmOutputs>,
     root: PathBuf,
     tree: String,
     env: String,
@@ -83,10 +119,27 @@ impl Graph {
         let records=std::fs::read(&file).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
         let unique=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
         let backup=safe_relative(&root,&format!("{}/{unique}",studio::BACKUPS))?;
-        Ok(Some(Self{pending:BTreeMap::new(),root,tree,env,records,file,backup,production,plan}))
+        Ok(Some(Self{warm:None,pending:BTreeMap::new(),root,tree,env,records,file,backup,production,plan}))
     }
     fn outputs(&self,name:&str) -> Result<BTreeMap<String,String>,String> {
         self.plan.outputs(&self.root,name)
+    }
+    fn checked_outputs(&self,name:&str)->Result<BTreeMap<String,String>,String>{
+        if let Some(scan)=&self.warm {
+            if !self.production && self.plan.immutable_runtime("worker") && matches!(name,"worker"|"desktop"){
+                let paths=self.plan.component_paths(name);
+                let mut values=BTreeMap::new();
+                for &relative in paths {
+                    let path=safe_relative(&self.root,relative)?;
+                    if path.canonicalize().ok().as_ref()!=Some(&path){return self.outputs(name)}
+                    let Some(hash)=scan.hashes.get(relative) else{return self.outputs(name)};
+                    values.insert(relative.to_owned(),hash.clone());
+                }
+                // Проверяем pin и динамическое дерево permissions в обычной точке.
+                return self.plan.validate_outputs(&self.root,name,paths,values);
+            }
+        }
+        self.outputs(name)
     }
     pub(crate) fn start(&mut self, name:&str, steps:&[BuildStep]) -> Result<(String,bool,String),String> {
         let deps=self.plan.dependencies(name).iter().map(|n|{
@@ -100,7 +153,7 @@ impl Graph {
         // download of already valid artifacts. Production still executes its
         // declared steps; no release or test gate is relaxed.
         if self.plan.immutable_runtime(name){
-            if let Ok(outputs)=self.outputs(name){
+            if let Ok(outputs)=self.checked_outputs(name){
                 let verified=Receipt{key:key.clone(),factors:self.pending.clone(),outputs};
                 if self.records.get(name)!=Some(&verified){
                     self.records.insert(name.to_string(),verified);
@@ -112,7 +165,7 @@ impl Graph {
         let (matched,reason)=match self.records.get(name) {
             None=>(false,"receipt missing".to_owned()),
             Some(r) if r.key!=key=>(false,format!("Изменились входы — {}",changes(&r.factors,&self.pending))),
-            Some(r)=>match self.outputs(name) {
+            Some(r)=>match self.checked_outputs(name) {
                 Ok(v) if v==r.outputs=>(true,if self.production {"Production requires execution".into()}else{"verified inputs and outputs".into()}),
                 Ok(v)=>{
                     let changed=r.outputs.keys().chain(v.keys()).filter(|p|r.outputs.get(*p)!=v.get(*p)).min();
@@ -121,6 +174,8 @@ impl Graph {
                 Err(e)=>(false,format!("output verification failed: {e}")),
             },
         };
+        // Перед любой командой или переносом в карантин освобождаем весь набор.
+        if !matched || name=="desktop" { self.warm=None; }
         if !matched {
             self.records.remove(name);
             self.save()?; // invalidate before touching any output
@@ -210,6 +265,26 @@ mod tests {
         assert_ne!(input_tree("frontend",old,false),input_tree("frontend",&new,false));
         assert_ne!(input_tree("worker",old,false),input_tree("worker",&old.replace("blob 333","blob 444"),false));
         assert_eq!(input_tree("desktop",old,false),input_tree("desktop",&format!("{old}\n100644 blob 555\tdocs/readme.md"),false));
+    }
+    #[test]
+    #[cfg(windows)]
+    fn warm_hashes_require_exclusive_protection_and_reread_equal_size_edits() {
+        let dir=std::env::temp_dir().join(format!("dbm-warm-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root=dir.canonicalize().unwrap();
+        let path=root.join("test.dll");
+        std::fs::write(&path,b"first").unwrap();
+        let writer=std::fs::File::options().write(true).open(&path).unwrap();
+        assert!(hold_outputs(&root,&["test.dll"]).is_none());
+        drop(writer);
+        let scan=hold_outputs(&root,&["test.dll"]).unwrap();
+        assert_eq!(scan.hashes["test.dll"],digest(b"first"));
+        assert!(std::fs::write(&path,b"other").is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        drop(scan);
+        std::fs::write(&path,b"other").unwrap();
+        assert_eq!(hold_outputs(&root,&["test.dll"]).unwrap().hashes["test.dll"],digest(b"other"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]
     #[cfg(windows)]

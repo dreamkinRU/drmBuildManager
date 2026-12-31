@@ -1618,6 +1618,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             let executable=safe_relative(&root,&output.path)?;
             if executable.extension().and_then(|v|v.to_str()).map(|v|!v.eq_ignore_ascii_case("exe")).unwrap_or(true){return Err("Результат не является EXE".into())}
             verify_release_tag(&executable,&build)?;
+            if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Сборка остановлена".into())}
             launch_tracked_app(&executable).map_err(|e|format!("Ошибка запуска: {e}"))?;
             reporter("timing",format!("Performance: launch Git {git_ms} ms receipt {receipt_ms} ms launch total {} ms backend total {} ms",launch_started.elapsed().as_millis(),preflight_started.elapsed().as_millis()),build.steps.len());
             reporter("info",format!("Запущен {}",executable.display()),build.steps.len());
@@ -2802,6 +2803,13 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some()&&std::env::var("DBM_CI_SMART_SKIP").as_deref()!=Ok("true"));
     let (mut graph,standalone_rust)=std::thread::scope(|scope|->Result<_,String>{
         let tree=scope.spawn(||build_graph::Graph::read_tree(root,build));
+        // Запросы версий остаются обязательными. Пока они идут, SHA читается
+        // под защитой от записи. Неудача лишь отключает оптимизацию.
+        let scan=std::thread::Builder::new().spawn_scoped(scope,||{
+            let started=std::time::Instant::now();
+            let files=build_graph::warm_outputs(root,build,production);
+            (files,started.elapsed())
+        });
         #[cfg(windows)]
         let (tools,standalone_rust)=if build.repository.is_some(){verify_toolchain(root,build,&portable_env,&report)?}else{(String::new(),false)};
         #[cfg(not(windows))]
@@ -2809,7 +2817,15 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         report("timing",format!("Performance: toolchain verification {} ms",verification_started.elapsed().as_millis()),0);
         let graph_started=std::time::Instant::now();
         let tree=tree.join().map_err(|_|"Ошибка чтения дерева Git")??;
-        let graph=build_graph::Graph::from_tree(root,build,tools,production,tree)?;
+        let mut graph=build_graph::Graph::from_tree(root,build,tools,production,tree)?;
+        if let Ok(handle)=scan {
+            if let Ok((files,elapsed))=handle.join(){
+                if let Some(graph)=graph.as_mut(){
+                    report("timing",format!("Performance: protected output SHA {} ms (parallel), ready={}",elapsed.as_millis(),files.is_some()),0);
+                    graph.warm=files;
+                }
+            }
+        }
         report("timing",format!("Performance: graph initialization {} ms (remaining)",graph_started.elapsed().as_millis()),0);
         Ok((graph,standalone_rust))
     })?;

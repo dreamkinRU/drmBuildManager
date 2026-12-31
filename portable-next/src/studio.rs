@@ -127,13 +127,18 @@ fn check_recipe_inputs(root:&Path,sha:&str,tag:&str)->Result<(),String>{
     let objects=RECIPE_INPUTS.map(|(path,_)|format!("{sha}:{path}"));
     let mut args=vec!["rev-parse","--revs-only","--end-of-options"];
     args.extend(objects.iter().map(String::as_str));
-    let blobs=git(root,&args)?;
+    // Оба запроса адресованы одному полному SHA, независимо от HEAD.
+    let (blobs,conf)=std::thread::scope(|scope|{
+        let config=scope.spawn(||git(root,&["show","--end-of-options",&format!("{sha}:apps/desktop/src-tauri/tauri.conf.json")]));
+        (git(root,&args),config.join())
+    });
+    let blobs=blobs?;
     let mut lines=blobs.lines();
     for (path,blob) in RECIPE_INPUTS {
         if lines.next()!=Some(blob){return Err(format!("Изменён контракт сборки Studio: {path}; требуется новый проверенный рецепт"))}
     }
     if lines.next().is_some(){return Err("Лишние результаты проверки рецепта Studio".into())}
-    let conf=git(root,&["show","--end-of-options",&format!("{sha}:apps/desktop/src-tauri/tauri.conf.json")])?;
+    let conf=conf.map_err(|_|"Ошибка чтения конфигурации Studio")??;
     let conf:serde_json::Value=serde_json::from_str(&conf).map_err(|e|e.to_string())?;
     let version=conf["version"].as_str().ok_or("Не найдена версия Studio в коммите")?.trim();
     if format!("v{version}")!=tag{return Err("Версия исходников не соответствует тегу Studio".into())}
@@ -370,10 +375,17 @@ pub(crate) fn build_root(root:&Path,profile:Option<&BuildProfile>)->Result<Strin
     if let Some(profile)=profile {
         if let Some((sha,tag,_,_,_,_))=stable_release(profile){
             check_stable_profile(profile)?;
-            let response=git(root,&["rev-parse","--show-toplevel","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")])?;
+            let location=||git(root,&["rev-parse","--show-toplevel","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")]);
+            let (response,dev)=if let Some((source,version))=dev_identity(profile){
+                std::thread::scope(|scope|{
+                    let check=scope.spawn(||check_dev(root,source,version));
+                    (location(),check.join().unwrap_or_else(|_|Err("Ошибка проверки профиля Studio".into())))
+                })
+            }else{(location(),Ok(()))};
+            let response=response?;
             let (path,actual)=response.rsplit_once('\n').ok_or("Нет SHA локального тега")?;
             if actual!=sha{return Err(format!("Тег {tag} не совпадает с закреплённым SHA"))}
-            if let Some((source,version))=dev_identity(profile){check_dev(root,source,version)?;}
+            dev?;
             if is_release_profile(profile){
                 check_release_recipe(root,profile.source_sha.as_deref().ok_or("Нет SHA")?,profile.release_tag.as_deref().ok_or("Нет тега")?)?;
             }
@@ -592,6 +604,9 @@ impl Plan {
         // The declared component output set is independent; keep current
         // hashes and pin checks while overlapping CPU/I/O work.
         result.extend(super::build_graph::hash_declared_paths(root,pending)?);
+        self.validate_outputs(root,name,pending,result)
+    }
+    pub(super) fn validate_outputs(&self,root:&Path,name:&str,pending:&[&str],mut result:BTreeMap<String,String>)->Result<BTreeMap<String,String>,String>{
         for p in pending {
             let path=safe_relative(root,p)?;
             if matches!(name,"runtime"|"shader") && !std::fs::metadata(&path).is_ok_and(|m|m.is_file() && m.len()>0) { return Err(format!("Missing or empty modular artifact: {p}")); }
