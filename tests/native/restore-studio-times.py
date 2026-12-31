@@ -87,7 +87,7 @@ def restore(root, pin, paired=False):
     print(f"Restored {count} tracked build input timestamps for {pin}")
 
 
-def generated(root, pin, record):
+def generated(root, pin, record, refresh=False):
     """Match the entire generated input set against the same target archive."""
     stamp = verify(root, pin)
     dist = root / DESKTOP / "dist"
@@ -115,6 +115,10 @@ def generated(root, pin, record):
         print(f"Recorded {len(files)} generated inputs with the Studio target")
     elif not manifest.is_file() or json.loads(manifest.read_text(encoding="utf-8")) != current:
         print("Generated inputs changed or unknown, leaving timestamps fresh")
+        if refresh:
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text(json.dumps(current, sort_keys=True), encoding="utf-8")
+            print(f"Recorded {len(files)} current generated inputs before Cargo; target saved only after acceptance")
     else:
         for path in paths:
             set_time(path, stamp)
@@ -132,4 +136,4 @@ if __name__ == "__main__":
     elif sys.argv[3] == "permissions":
         record_permissions(root, pin)
     else:
-        generated(root, pin, {"record": True, "check": False}[sys.argv[3]])
+        generated(root, pin, {"record": True, "check": False, "check-record": False}[sys.argv[3]], refresh=sys.argv[3] == "check-record")

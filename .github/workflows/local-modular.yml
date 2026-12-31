@@ -158,6 +158,7 @@ jobs:
           $base="studio-win-v1-$env:ImageVersion-$env:RUNNER_ARCH-$env:STUDIO_NODE-$env:DBM_CI_GUI_PROFILE-$env:DBM_CI_DESKTOP_SHA"
           "key=$base-$env:RULES" >> $env:GITHUB_OUTPUT
           "deps=$base" >> $env:GITHUB_OUTPUT
+          "prefix=$base-" >> $env:GITHUB_OUTPUT
           $family=if ($env:DBM_CI_GUI_PROFILE -eq 'drmllmstudio-modular-local') {'modular-local'} elseif ($env:DBM_CI_GUI_PROFILE -eq 'drmllmstudio-stable-037') {'stable-037'} else {'stable-038'}
           "family=$family" >> $env:GITHUB_OUTPUT
           "npm_config_cache=$env:RUNNER_TEMP/npm-studio" >> $env:GITHUB_ENV
@@ -168,27 +169,20 @@ jobs:
         with:
           path: ${{ runner.temp }}/studio-verified
           key: components-${{ steps.studio.outputs.key }}
+          restore-keys: |
+            components-${{ steps.studio.outputs.prefix }}
       - name: Check restored SHA-256 before importing into Studio
-        if: steps.components.outputs.cache-hit == 'true'
+        if: steps.components.outputs.cache-matched-key != ''
         id: imported
         shell: pwsh
         run: |
           python tests/native/studio-component-cache.py restore
           if ($LASTEXITCODE) { throw 'Invalid Studio cache' }
-          "verified=true" >> $env:GITHUB_OUTPUT
-      - name: Restore legacy combined cache read-only on component miss
-        if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
-        uses: actions/cache/restore@v5
-        with:
-          key: cargo-${{ steps.studio.outputs.deps }}
-          path: |
-            ${{ runner.temp }}/studio-modular-local/apps/desktop/src-tauri/target/dbm-${{ steps.studio.outputs.family }}-cargo
-            ${{ runner.temp }}/npm-studio/_cacache
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
-            builder-output/cache/cargo/registry/cache
-            builder-output/cache/cargo/registry/index
+          "imported=true" >> $env:GITHUB_OUTPUT
+          # Предыдущий рецепт — только вход для повторной проверки графом, не PASS.
+          if ('${{ steps.components.outputs.cache-hit }}' -eq 'true') {
+            "verified=true" >> $env:GITHUB_OUTPUT
+          }
       - name: Identify package lock inputs independently of Studio SHA
         id: locks
         if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
@@ -203,6 +197,26 @@ jobs:
           $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
           "npm=$((Get-FileHash -LiteralPath $npm -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "cargo=$digest" >> $env:GITHUB_OUTPUT
+      - name: Restore and save isolated Cargo target for exact inputs
+        if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
+        id: target
+        uses: actions/cache@v5
+        with:
+          key: studio-target-v1-${{ steps.studio.outputs.deps }}
+          path: ${{ runner.temp }}/studio-modular-local/apps/desktop/src-tauri/target/dbm-${{ steps.studio.outputs.family }}-cargo
+      - name: Restore legacy combined cache read-only on component miss
+        if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true' && steps.target.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          key: cargo-${{ steps.studio.outputs.deps }}
+          path: |
+            ${{ runner.temp }}/studio-modular-local/apps/desktop/src-tauri/target/dbm-${{ steps.studio.outputs.family }}-cargo
+            ${{ runner.temp }}/npm-studio/_cacache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            builder-output/cache/cargo/registry/cache
+            builder-output/cache/cargo/registry/index
       - name: Restore and save npm download cache across revisions
         if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
         uses: actions/cache@v5
@@ -224,12 +238,6 @@ jobs:
             ~/.cargo/git/db
             builder-output/cache/cargo/registry/cache
             builder-output/cache/cargo/registry/index
-      - name: Restore and save isolated Cargo target for exact inputs
-        if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
-        uses: actions/cache@v5
-        with:
-          key: studio-target-v1-${{ steps.studio.outputs.deps }}
-          path: ${{ runner.temp }}/studio-modular-local/apps/desktop/src-tauri/target/dbm-${{ steps.studio.outputs.family }}-cargo
       - name: Restore and save immutable Runtime CAS across compatible profiles
         if: steps.reuse.outputs.reuse != 'true' && steps.studio.outputs.family == 'stable-038'
         uses: actions/cache@v5
@@ -285,7 +293,13 @@ jobs:
       - name: Export verified Studio components only after GUI acceptance
         if: success() && steps.reuse.outputs.reuse != 'true' && steps.components.outputs.cache-hit != 'true'
         shell: pwsh
-        run: python tests/native/studio-component-cache.py save
+        run: |
+          $bundle=Join-Path $env:RUNNER_TEMP 'studio-verified'
+          if (Test-Path -LiteralPath $bundle) {
+            Move-Item -LiteralPath $bundle -Destination (Join-Path $env:RUNNER_TEMP 'studio-verified-prior')
+          }
+          python tests/native/studio-component-cache.py save
+          if ($LASTEXITCODE) { throw 'Component export failed' }
       - uses: actions/cache/save@v5
         if: success() && steps.reuse.outputs.reuse != 'true' && steps.components.outputs.cache-hit != 'true'
         with:

@@ -95,6 +95,14 @@ class CacheTests(unittest.TestCase):
         extra.unlink()
         check()
         self.assertEqual(js.stat().st_mtime, self.stamp)
+        # Новый набор не получает старые timestamps. Только последующий
+        # build с теми же байтами может использовать обновлённый manifest.
+        js.write_text("new bundle")
+        os.utime(js, (self.stamp + 120,) * 2)
+        api["generated"](self.root, self.pin, False, refresh=True)
+        self.assertGreater(js.stat().st_mtime, self.stamp)
+        check()
+        self.assertEqual(js.stat().st_mtime, self.stamp)
 
 
 if __name__ == "__main__":
