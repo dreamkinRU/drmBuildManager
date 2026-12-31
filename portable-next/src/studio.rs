@@ -458,7 +458,8 @@ fn input_for(name: &str, path: &str) -> bool {
 }
 
 fn modular_input_for(name:&str,path:&str)->bool {
-    let shader_only=matches!(path,"tools/engineering/shader_pack.py"|"tools/engineering/drm-shader-loader.h"|"tools/engineering/verify_shader_artifact.py");
+    // The loader header is a shared Runtime/Shader interface, not a packaging tool.
+    let shader_only=matches!(path,"tools/engineering/shader_pack.py"|"tools/engineering/verify_shader_artifact.py");
     let frontend_only=path.starts_with("packages/visual/") || path.starts_with("apps/desktop/src/") || path.starts_with("apps/desktop/public/") ||
         matches!(path,"apps/desktop/index.html"|"apps/desktop/package.json"|"apps/desktop/package-lock.json"|"apps/desktop/build.mjs"|"apps/desktop/scripts/make_icon.py");
     let runtime_only=path.starts_with("tools/llama-native/");

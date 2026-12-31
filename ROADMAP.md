@@ -2,6 +2,8 @@
 
 ## Build & Cache Intelligence · 31.12.2026
 
+01.01.2027: Legacy opt-in принят на HEAD 55d8f903 ([Production PASS](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53034402171), gates 5/5). Новый кандидат уточняет компонентные зависимости, защищает receipts при Production и собирает сопоставимую статистику sccache; его Windows CI и физическая приёмка ещё не пройдены. См. подробный план.
+
 По решению владельца основной приоритет — устранение повторной компиляции и дорогих CI-прогонов, а не микрооптимизация запуска #51. [Issue #105](https://github.com/dreamkinRU/drmBuildManager/issues/105), [детальная дорожная карта](docs/BUILD_CACHE_INTELLIGENCE.md). Порядок: CI Orchestration → Unified Cache → Native Compilation Cache → Dependency Intelligence → Efficiency Acceptance. Кандидат этапа 1: один координатор Fast для Native, безопасный импорт точного PR EXE в Main; CI и физическая приёмка ещё не подтверждены. Stable v0.1.38, Preview v0.1.41, Studio unchanged. #45 сохраняет Shader Freeze и PARTIAL.
 
 ## Preview v0.1.41 и Stable v0.1.38 · 31.12.2026

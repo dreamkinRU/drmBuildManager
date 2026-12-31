@@ -220,12 +220,12 @@ jobs:
             if (Test-Path $cache) { Add-Content $cache 'CMAKE_CACHEFILE_DIR:INTERNAL=C:/obsolete/worktree/out/build' }
           }
       - uses: mozilla-actions/sccache-action@v0.0.11
-        if: github.event.label.name == 'product-acceptance'
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'product-acceptance') && github.event.label.name != 'native-regression'
         with:
           version: v0.23.0
       - name: Build and launch actual Studio through GUI
         env:
-          DBM_NATIVE_COMPILER_CACHE: ${{ github.event.label.name == 'product-acceptance' && '1' || '0' }}
+          DBM_NATIVE_COMPILER_CACHE: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'product-acceptance') && github.event.label.name != 'native-regression' && '1' || '0' }}
           CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
           npm_config_prefer_offline: 'true'
         shell: pwsh
@@ -245,7 +245,7 @@ jobs:
           if (!($lines -match 'Native CMake migration: preserved incompatible tree')) { throw 'Migration not exercised' }
           if (!($lines -match 'Compiling llama-cpp-sys-2')) { throw 'Native compilation not exercised' }
       - name: Verify actual Legacy compiler cache requests
-        if: github.event.label.name == 'product-acceptance'
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'product-acceptance') && github.event.label.name != 'native-regression'
         shell: pwsh
         run: |
           $log = Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
@@ -283,6 +283,10 @@ jobs:
       - name: Measure immediate repeat build through GUI
         if: inputs.repeat == true || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'product-acceptance'))
         shell: pwsh
+        env:
+          DBM_NATIVE_COMPILER_CACHE: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'product-acceptance') && github.event.label.name != 'native-regression' && '1' || '0' }}
+          CARGO_LOG: ${{ (steps.studio-target.outputs.cache-hit == 'true') && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
+          npm_config_prefer_offline: 'true'
         run: |
           $first=Get-Content portable-dist/benchmark.json -Raw | ConvertFrom-Json
           $evidencePath=$env:DBM_CI_GUI_EVIDENCE
@@ -307,6 +311,14 @@ jobs:
             if (!$timings -or !($timings -match 'complete profile')) { throw "Missing performance telemetry: $log" }
             $timings | Tee-Object -FilePath (Join-Path portable-dist "$log.timings.txt") | Out-Host
           }
+      - name: Aggregate isolated compiler sessions
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'product-acceptance') && github.event.label.name != 'native-regression'
+        shell: pwsh
+        run: |
+          python tools/performance/compiler_session_report.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Compiler session parser tests failed' }
+          python tools/performance/compiler_session_report.py --first portable-dist/first-build.log --repeat portable-dist/repeat-build.log --benchmark portable-dist/repeat-benchmark.json --output portable-dist/compiler-sessions.json
+          if ($LASTEXITCODE -ne 0) { throw 'Compiler session evidence incomplete' }
       - name: Verify five sequential production acceptance gates
         shell: pwsh
         run: ./tests/native/five-gate-acceptance.ps1 -Evidence portable-dist -Workspace $env:DBM_CI_GUI_WORKSPACE -VerifyPortableRuntime
@@ -316,6 +328,7 @@ jobs:
         env:
           DBM_CI_SMART_SKIP: 'true'
           DBM_CI_WARM_PAIR: '1'
+          DBM_NATIVE_COMPILER_CACHE: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'product-acceptance') && github.event.label.name != 'native-regression' && '1' || '0' }}
         run: |
           $previous=Get-ChildItem portable-dist/logs/build-*.log | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
           Copy-Item $env:DBM_CI_GUI_EVIDENCE portable-dist/production-gui.json

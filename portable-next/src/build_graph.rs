@@ -20,6 +20,21 @@ fn cache_key(values:&BTreeMap<String,String>)->Result<String,String>{
     serde_json::to_vec(values).map(|v|digest(&v)).map_err(|e|e.to_string())
 }
 
+// Frontend consumers use the verified generated assets, not the history of
+// the frontend recipe. Native contracts remain conservative: any change in
+// provider inputs, toolchain, ABI or actual bytes invalidates its consumers.
+fn dependency_key(name:&str,record:&Receipt)->Result<String,String>{
+    if record.factors.is_empty() || cache_key(&record.factors)?!=record.key || record.outputs.is_empty(){
+        return Err(format!("Invalid dependency receipt: {name}"));
+    }
+    let bytes=if name=="frontend"{
+        serde_json::to_vec(&(name,&record.outputs))
+    }else{
+        serde_json::to_vec(&(name,record))
+    }.map_err(|e|e.to_string())?;
+    Ok(digest(&bytes))
+}
+
 fn changes(old:&BTreeMap<String,String>,new:&BTreeMap<String,String>)->String{
     if old.is_empty(){return "переход на новую схему кэша".into()}
     let changed:Vec<_>=new.keys().filter(|k|new.get(*k)!=old.get(*k)).cloned().collect();
@@ -144,7 +159,7 @@ impl Graph {
     pub(crate) fn start(&mut self, name:&str, steps:&[BuildStep]) -> Result<(String,bool,String),String> {
         let deps=self.plan.dependencies(name).iter().map(|n|{
             let record=self.records.get(*n).ok_or_else(||format!("Missing dependency {n}"))?;
-            serde_json::to_vec(record).map(|v|digest(&v)).map_err(|e|e.to_string())
+            dependency_key(n,record)
         }).collect::<Result<Vec<_>,String>>()?;
         self.pending=self.plan.inputs(name,&self.tree,steps,&self.env,&deps)?;
         let key=cache_key(&self.pending)?;
@@ -155,7 +170,12 @@ impl Graph {
         if self.plan.immutable_runtime(name){
             if let Ok(outputs)=self.checked_outputs(name){
                 let verified=Receipt{key:key.clone(),factors:self.pending.clone(),outputs};
-                if self.records.get(name)!=Some(&verified){
+                if self.production {
+                    // A production step may fail after modifying generated files.
+                    // Do not leave a success receipt for an unfinished execution.
+                    self.warm=None;
+                    if self.records.remove(name).is_some(){self.save()?;}
+                }else if self.records.get(name)!=Some(&verified){
                     self.records.insert(name.to_string(),verified);
                     self.save()?;
                 }
@@ -164,7 +184,7 @@ impl Graph {
         }
         let (matched,reason)=match self.records.get(name) {
             None=>(false,"receipt missing".to_owned()),
-            Some(r) if r.key!=key=>(false,format!("Изменились входы — {}",changes(&r.factors,&self.pending))),
+            Some(r) if r.key!=key || r.factors!=self.pending=>(false,format!("Изменились входы — {}",changes(&r.factors,&self.pending))),
             Some(r)=>match self.checked_outputs(name) {
                 Ok(v) if v==r.outputs=>(true,if self.production {"Production requires execution".into()}else{"verified inputs and outputs".into()}),
                 Ok(v)=>{
@@ -175,7 +195,11 @@ impl Graph {
             },
         };
         // Перед любой командой или переносом в карантин освобождаем весь набор.
-        if !matched || name=="desktop" { self.warm=None; }
+        if !matched || self.production || name=="desktop" { self.warm=None; }
+        if matched && self.production {
+            self.records.remove(name);
+            self.save()?;
+        }
         if !matched {
             self.records.remove(name);
             self.save()?; // invalidate before touching any output
@@ -325,6 +349,15 @@ mod tests {
             assert_eq!(graph.outputs(component).unwrap(),serial);
             assert!(graph.start(component,&profile.steps).unwrap().1);
         }
+        // Production must never leave the old receipt valid if execution stops.
+        graph.production=true;
+        let (key,hit,_) = graph.start("frontend",&profile.steps).unwrap();
+        assert!(!hit);
+        assert!(!graph.records.contains_key("frontend"));
+        assert!(temp.join("apps/desktop/dist/index.html").is_file());
+        graph.finish("frontend",key).unwrap();
+        graph.production=false;
+        assert!(graph.start("frontend",&profile.steps).unwrap().1);
         for (component,index) in [("desktop",0),("worker",1)] {
             let changed = paths(component)[index];
             fs::write(temp.join(changed),b"stale").unwrap();
@@ -394,6 +427,39 @@ mod tests {
         assert_eq!(paths("shader"), &["target/dbm-modular-local/candidate/drm-shaders.pack"]);
         assert!(paths("runtime").iter().all(|p| !paths("shader").contains(p)));
         assert_eq!(paths("worker").len(),2);
+    }
+    #[test]
+    fn dependency_contract_tracks_native_abi_and_frontend_bytes(){
+        let make=|input:&str,output:&str|{
+            let factors=BTreeMap::from([("input".into(),input.into())]);
+            Receipt{key:cache_key(&factors).unwrap(),factors,
+                outputs:BTreeMap::from([("output".into(),digest(output.as_bytes()))])}
+        };
+        let old=make("abi-v1","same");
+        let new=make("abi-v2","same");
+        let changed=make("abi-v1","different");
+        assert_eq!(dependency_key("frontend",&old).unwrap(),dependency_key("frontend",&new).unwrap());
+        assert_ne!(dependency_key("frontend",&old).unwrap(),dependency_key("frontend",&changed).unwrap());
+        for name in ["worker","runtime","shader","stable-runtime"]{
+            assert_ne!(dependency_key(name,&old).unwrap(),dependency_key(name,&new).unwrap());
+            assert_ne!(dependency_key(name,&old).unwrap(),dependency_key(name,&changed).unwrap());
+        }
+        let mut tampered=old.clone();
+        tampered.factors.insert("input".into(),"spoof".into());
+        assert!(dependency_key("worker",&tampered).is_err());
+    }
+    #[test]
+    fn shared_shader_loader_and_unknown_inputs_invalidate_native_consumers(){
+        for path in ["tools/engineering/drm-shader-loader.h","Cargo.lock","unknown/build-input.bin"]{
+            let old=format!("100644 blob a\t{path}");
+            let new=old.replace("blob a","blob b");
+            for component in ["runtime","shader","desktop"]{
+                assert_ne!(input_tree(component,&old,true),input_tree(component,&new,true));
+            }
+        }
+        let old=factors("worker","tree",&[],"sdk-v1",&[],false).unwrap();
+        let new=factors("worker","tree",&[],"sdk-v2",&[],false).unwrap();
+        assert_ne!(cache_key(&old).unwrap(),cache_key(&new).unwrap());
     }
     #[test]
     fn digest_known_vector() {
