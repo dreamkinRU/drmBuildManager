@@ -23,11 +23,13 @@ jobs:
           rustup default 1.100.1-x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'Rust toolchain selection failed' }
       - uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: v0.23.0
       - name: Resolve native compiler and SDK
         shell: pwsh
         run: ./tests/native/bootstrap-msvc.ps1 -ExportGitHub
-      - name: Measure forced cold warm and changed inputs
-        run: python tools/performance/native_compiler_cache.py --output compiler-cache-evidence.json
+      - name: Measure normalized cross-worktree cache and path semantics
+        run: python tools/performance/native_compiler_cache.py --mode paths --output compiler-cache-evidence.json
       - uses: actions/upload-artifact@v6
         if: always()
         with:
