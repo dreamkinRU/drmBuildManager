@@ -132,14 +132,18 @@ fn check_recipe_inputs(root:&Path,sha:&str,tag:&str)->Result<(),String>{
         let config=scope.spawn(||git(root,&["show","--end-of-options",&format!("{sha}:apps/desktop/src-tauri/tauri.conf.json")]));
         (git(root,&args),config.join())
     });
-    let blobs=blobs?;
-    let mut lines=blobs.lines();
+    validate_recipe_blobs(blobs?.lines())?;
+    validate_recipe_config(&conf.map_err(|_|"Ошибка чтения конфигурации Studio")??,tag)
+}
+fn validate_recipe_blobs<'a>(mut lines:impl Iterator<Item=&'a str>)->Result<(),String>{
     for (path,blob) in RECIPE_INPUTS {
         if lines.next()!=Some(blob){return Err(format!("Изменён контракт сборки Studio: {path}; требуется новый проверенный рецепт"))}
     }
     if lines.next().is_some(){return Err("Лишние результаты проверки рецепта Studio".into())}
-    let conf=conf.map_err(|_|"Ошибка чтения конфигурации Studio")??;
-    let conf:serde_json::Value=serde_json::from_str(&conf).map_err(|e|e.to_string())?;
+    Ok(())
+}
+fn validate_recipe_config(conf:&str,tag:&str)->Result<(),String>{
+    let conf:serde_json::Value=serde_json::from_str(conf).map_err(|e|e.to_string())?;
     let version=conf["version"].as_str().ok_or("Не найдена версия Studio в коммите")?.trim();
     if format!("v{version}")!=tag{return Err("Версия исходников не соответствует тегу Studio".into())}
     if conf["build"]["frontendDist"]!="../dist"||conf["bundle"]["externalBin"]!=serde_json::json!(["binaries/drm-stdio-local-worker"]) {
@@ -369,12 +373,42 @@ pub(crate) fn check_stable_profile(profile:&BuildProfile)->Result<(),String>{
     Ok(())
 }
 
-// Проверяем тот же локальный тег одновременно с получением корня рабочей копии.
-// Для динамических релизов сохраняется дополнительная проверка контракта.
+// Для релизного профиля читаем корень, оба локальных тега и шесть объектов
+// рецепта за один процесс. --revs-only исключает аргументы, не разрешённые
+// в объекты; строгий порядок, число и точные SHA обязательны.
+fn release_root_response(response:&str,runtime_sha:&str,source_sha:&str)->Result<String,String>{
+    let mut lines=response.lines();
+    let path=lines.next().filter(|v|!v.is_empty()).ok_or("Нет корня Git")?;
+    if lines.next()!=Some(runtime_sha){return Err("Тег Runtime не совпадает с закреплённым SHA".into())}
+    if lines.next()!=Some(source_sha){return Err("Тег релиза не совпадает с закреплённым SHA".into())}
+    validate_recipe_blobs(lines)?;
+    Ok(path.to_owned())
+}
+fn release_build_root(root:&Path,runtime_sha:&str,runtime_tag:&str,source_sha:&str,tag:&str)->Result<String,String>{
+    if !full_sha(source_sha)||!release_tag_valid(tag){return Err("Некорректный SHA или тег релиза Studio".into())}
+    let refs=[format!("refs/tags/{runtime_tag}^{{commit}}"),format!("refs/tags/{tag}^{{commit}}")];
+    let objects=RECIPE_INPUTS.map(|(path,_)|format!("{source_sha}:{path}"));
+    let mut args=vec!["rev-parse","--show-toplevel","--revs-only","--end-of-options"];
+    args.extend(refs.iter().map(String::as_str));
+    args.extend(objects.iter().map(String::as_str));
+    let (response,conf)=std::thread::scope(|scope|{
+        let config=scope.spawn(||git(root,&["show","--end-of-options",&format!("{source_sha}:apps/desktop/src-tauri/tauri.conf.json")]));
+        (git(root,&args),config.join())
+    });
+    let path=release_root_response(&response?,runtime_sha,source_sha)?;
+    validate_recipe_config(&conf.map_err(|_|"Ошибка чтения конфигурации Studio")??,tag)?;
+    Ok(path)
+}
+
+// Проверяем локальный тег одновременно с получением корня рабочей копии.
 pub(crate) fn build_root(root:&Path,profile:Option<&BuildProfile>)->Result<String,String>{
     if let Some(profile)=profile {
         if let Some((sha,tag,_,_,_,_))=stable_release(profile){
             check_stable_profile(profile)?;
+            if is_release_profile(profile){
+                return release_build_root(root,sha,tag,profile.source_sha.as_deref().ok_or("Нет SHA")?,
+                    profile.release_tag.as_deref().ok_or("Нет тега")?);
+            }
             let location=||git(root,&["rev-parse","--show-toplevel","--verify","--end-of-options",&format!("refs/tags/{tag}^{{commit}}")]);
             let (response,dev)=if let Some((source,version))=dev_identity(profile){
                 std::thread::scope(|scope|{
@@ -386,9 +420,6 @@ pub(crate) fn build_root(root:&Path,profile:Option<&BuildProfile>)->Result<Strin
             let (path,actual)=response.rsplit_once('\n').ok_or("Нет SHA локального тега")?;
             if actual!=sha{return Err(format!("Тег {tag} не совпадает с закреплённым SHA"))}
             dev?;
-            if is_release_profile(profile){
-                check_release_recipe(root,profile.source_sha.as_deref().ok_or("Нет SHA")?,profile.release_tag.as_deref().ok_or("Нет тега")?)?;
-            }
             return Ok(path.trim_end_matches('\r').to_owned());
         }
     }
@@ -639,6 +670,25 @@ mod tests {
             "name":name,"size":spec["size"],"digest":format!("sha256:{}",spec["sha256"].as_str().unwrap())
         })).collect::<Vec<_>>();
         serde_json::json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":assets})
+    }
+    #[test]
+    fn release_root_batch_rejects_missing_extra_and_wrong_objects(){
+        let runtime=SHA_038;
+        let source=KNOWN_RELEASE_042_SHA;
+        let mut rows=vec!["C:/Studio",runtime,source];
+        rows.extend(RECIPE_INPUTS.map(|(_,blob)|blob));
+        assert_eq!(release_root_response(&rows.join("\n"),runtime,source).unwrap(),"C:/Studio");
+        assert_eq!(release_root_response(&rows.join("\r\n"),runtime,source).unwrap(),"C:/Studio");
+        for i in 1..rows.len(){
+            let mut changed=rows.clone();
+            changed[i]="0000000000000000000000000000000000000000";
+            assert!(release_root_response(&changed.join("\n"),runtime,source).is_err(),"{i}");
+            changed=rows.clone();
+            changed.remove(i);
+            assert!(release_root_response(&changed.join("\n"),runtime,source).is_err(),"{i}");
+        }
+        let mut extra=rows.clone();extra.push(runtime);
+        assert!(release_root_response(&extra.join("\n"),runtime,source).is_err());
     }
     #[test]
     fn verified_release_profiles_pin_the_actual_desktop_tag_and_reuse_runtime(){

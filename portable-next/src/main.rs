@@ -273,7 +273,7 @@ mod workspace_watch {
             if handle.is_null() || handle as isize == -1{return None}
             Some(Self{handle,_directory:directory,started:Instant::now()})
         }
-        pub(super) fn unchanged(self)->bool{
+        pub(super) fn unchanged(&self)->bool{
             const WAIT_TIMEOUT:u32=258;
             self.started.elapsed()<Duration::from_secs(2) &&
                 (unsafe{WaitForSingleObject(self.handle,0)})==WAIT_TIMEOUT
@@ -1639,12 +1639,23 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     let combined=false;
     let mut post_project=None;
     let mut artifacts=Vec::new();
+    #[cfg(windows)]
+    let mut protected_receipt=None;
     if result.is_ok(){
         std::thread::scope(|scope|{
             let hashes=scope.spawn(||{
                 let started=std::time::Instant::now();
                 let values=verify_outputs(&root,&build.outputs).and_then(collect_artifacts);
-                (values,started.elapsed())
+                let elapsed=started.elapsed();
+                // Второе полное чтение выполняется заранее под запретом записи
+                // и удаления. При любом конфликте запускается обычная проверка.
+                #[cfg(windows)]
+                let receipt=if combined && values.is_ok(){
+                    ProtectedReceipt::read(&root,&build.outputs)
+                }else{None};
+                #[cfg(not(windows))]
+                let receipt=();
+                (values,elapsed,receipt)
             });
             if result.is_ok(){
                 let mut post_costs=GitCosts::default();
@@ -1666,8 +1677,10 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             reporter("timing",format!("Performance: post source {} ms",post_started.elapsed().as_millis()),build.steps.len());
 
             match hashes.join(){
-                Ok((values,time))=>{
+                Ok((values,time,_receipt))=>{
                     reporter("timing",format!("Performance: artifact SHA {} ms (parallel)",time.as_millis()),build.steps.len());
+                    #[cfg(windows)]
+                    {protected_receipt=_receipt;}
                     if result.is_ok(){
                         match values { Ok(v)=>artifacts=v, Err(e)=>result=Err(e) }
                     }
@@ -1721,7 +1734,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Сборка остановлена".into())}
             let launch_started=std::time::Instant::now();
             #[cfg(windows)]
-            let unchanged=watch.is_some_and(workspace_watch::Watch::unchanged);
+            let unchanged=watch.as_ref().is_some_and(workspace_watch::Watch::unchanged);
             #[cfg(not(windows))]
             let unchanged=false;
             let current=if let Some(current)=post_project.filter(|_|unchanged){
@@ -1739,7 +1752,26 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             let git_ms=launch_started.elapsed().as_millis();
             let receipt_started=std::time::Instant::now();
             // build_root уже проверил тег именно в этой рабочей копии.
-            verify_manifest_and_artifacts(&current,&profile_id,&profile_sha256,&build)?;
+            #[cfg(windows)]
+            let guarded=protected_receipt.as_ref().filter(|_|unchanged);
+            #[cfg(not(windows))]
+            let guarded:Option<&ProtectedReceipt>=None;
+            verify_manifest_with_receipt(&current,&profile_id,&profile_sha256,&build,guarded)?;
+            if guarded.is_some(){
+                reporter("timing","Performance: launch receipt independently hashed under Windows protection during post Git".into(),build.steps.len());
+            }
+            // Если после первой проверки наблюдатель заметил событие, ранний
+            // digest не используется: заново проверяем проект и все байты.
+            #[cfg(windows)]
+            if guarded.is_some() && !watch.as_ref().is_some_and(workspace_watch::Watch::unchanged){
+                let mut costs=GitCosts::default();
+                let checked=inspect_build_timed(project.workspace.clone(),Some(&build),&mut costs)?;
+                costs.log(&reporter,"launch fallback");
+                if checked.sha!=project.sha||checked.origin!=project.origin||checked.dirty||file_sha256(&profile_path)?!=profile_sha256{
+                    return Err("Исходники или профиль изменились перед запуском".into())
+                }
+                verify_manifest_and_artifacts(&checked,&profile_id,&profile_sha256,&build)?;
+            }
             let receipt_ms=receipt_started.elapsed().as_millis();
             let output=build.outputs.iter().find(|o|o.kind=="desktop").ok_or("Нет desktop EXE")?;
             let executable=safe_relative(&root,&output.path)?;
@@ -2047,7 +2079,36 @@ fn verified_receipt(project:&Project,profile_id:&str,profile_hash:&str,build:&Bu
     studio::check_tag(Path::new(&project.workspace),build)?;
     verify_manifest_and_artifacts(project,profile_id,profile_hash,build)
 }
+struct ProtectedReceipt{
+    _guards:Vec<std::fs::File>,
+    artifacts:Vec<serde_json::Value>,
+}
+#[cfg(windows)]
+impl ProtectedReceipt{
+    fn read(root:&Path,outputs:&[BuildOutput])->Option<Self>{
+        use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+        // Только фиксированный комплект без wildcard и ссылок.
+        if outputs.iter().any(|o|o.path.ends_with("/*.exe")){return None}
+        let files=verify_outputs(root,outputs).ok()?;
+        let mut guards=Vec::with_capacity(files.len());
+        for (path,_) in &files{
+            if path.symlink_metadata().ok()?.file_attributes()&0x400!=0{return None}
+            guards.push(std::fs::File::options().read(true).share_mode(1).open(path).ok()?);
+        }
+        let artifacts=collect_artifacts(files).ok()?;
+        Some(Self{_guards:guards,artifacts})
+    }
+}
+impl ProtectedReceipt{
+    fn matches_paths(&self,files:&[(PathBuf,u64)])->bool{
+        self.artifacts.len()==files.len()&&self.artifacts.iter().zip(files).all(|(entry,(path,size))|
+            entry["path"].as_str()==path.to_str()&&entry["bytes"].as_u64()==Some(*size))
+    }
+}
 fn verify_manifest_and_artifacts(project:&Project,profile_id:&str,profile_hash:&str,build:&BuildProfile)->Result<(),String>{
+    verify_manifest_with_receipt(project,profile_id,profile_hash,build,None)
+}
+fn verify_manifest_with_receipt(project:&Project,profile_id:&str,profile_hash:&str,build:&BuildProfile,protected:Option<&ProtectedReceipt>)->Result<(),String>{
     let logs=config_file("logs")?;
     let mut candidates=std::fs::read_dir(logs).map_err(|_|"Нет подтверждённой сборки; сначала соберите приложение".to_string())?
         .filter_map(Result::ok).map(|e|e.path()).filter(|p|p.file_name().is_some_and(|n|n.to_string_lossy().ends_with(".manifest.json"))).collect::<Vec<_>>();
@@ -2064,7 +2125,11 @@ fn verify_manifest_and_artifacts(project:&Project,profile_id:&str,profile_hash:&
                 return Err("Локальные исходники изменились или отсутствует контрольная сумма. Повторите сборку".into());
             }
         }
-        let current=collect_artifacts(verify_outputs(Path::new(&project.workspace),&build.outputs)?)?;
+        let files=verify_outputs(Path::new(&project.workspace),&build.outputs)?;
+        let current=match protected{
+            Some(receipt) if receipt.matches_paths(&files)=>receipt.artifacts.clone(),
+            _=>collect_artifacts(files)?
+        };
         if record["artifacts"]!=serde_json::json!(current){return Err("Артефакты изменились после сборки".into())}
         if !record["log"].as_str().is_some_and(|v|Path::new(v).is_file()){return Err("Журнал подтверждённой сборки отсутствует".into())}
         return Ok(())
@@ -2899,13 +2964,90 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
     let encoded=serde_json::to_string(&versions).map_err(|e|e.to_string())?;
     Ok((build_graph::digest(encoded.as_bytes()),standalone))
 }
+#[cfg(windows)]
+struct EarlyNpmProbe {
+    env:Vec<(String,std::ffi::OsString)>,
+    inherited:Vec<(std::ffi::OsString,std::ffi::OsString)>,
+    task:Option<std::thread::JoinHandle<Result<String,String>>>,
+}
+#[cfg(windows)]
+impl Drop for EarlyNpmProbe{
+    fn drop(&mut self){
+        if let Some(task)=self.task.take(){let _=task.join();}
+    }
+}
+#[cfg(windows)]
+impl EarlyNpmProbe{
+    fn inherited()->Vec<(std::ffi::OsString,std::ffi::OsString)>{
+        let mut values:Vec<_>=std::env::vars_os().collect();
+        values.sort();
+        values
+    }
+    fn matches(&self,env:&[(String,std::ffi::OsString)])->bool{
+        self.env.as_slice()==env&&self.inherited==Self::inherited()
+    }
+    fn start(root:&Path,env:Vec<(String,std::ffi::OsString)>,report:&Reporter)->Option<Self>{
+        let deps=config_file("dependencies").ok()?.join("node");
+        if !deps.join("node.exe").is_file()||resolve_env_exe(&env,"npm.cmd")?!=deps.join("npm.cmd"){return None}
+        let inherited=Self::inherited();
+        let probe_env=env.clone();
+        let root=root.to_path_buf();
+        let report=report.clone();
+        let task=std::thread::Builder::new().spawn(move||tool_probe(&root,&probe_env,&report,"npm.cmd",&["--version"])).ok()?;
+        Some(Self{env,inherited,task:Some(task)})
+    }
+}
+#[cfg(all(test,windows))]
+#[test]
+fn early_npm_requires_exact_environment(){
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let env=vec![("PATH".into(),std::ffi::OsString::from("C:/portable"))];
+    let probe=EarlyNpmProbe{env:env.clone(),inherited:EarlyNpmProbe::inherited(),task:None};
+    assert!(probe.matches(&env));
+    assert!(!probe.matches(&[("PATH".into(),std::ffi::OsString::from("C:/other"))]));
+}
 fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,early_msvc:EarlyMsvc,report:Reporter)->Result<bool,String>{
     let profile_started=std::time::Instant::now();
-    let prepare_dependencies=||->Result<Option<PathBuf>,String>{
+    let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some()&&std::env::var("DBM_CI_SMART_SKIP").as_deref()!=Ok("true"));
+    // После полной проверки проекта, до подготовки инструментов: только Fast
+    // с уже проверенной активацией и без изменения PATH через SDK/clang.
+    // npm запускается заново; при необходимости provisioning сначала ждём
+    // пробу, затем используем общий путь (никакой гонки с установщиком).
+    #[cfg(windows)]
+    let (mut early_npm,portable_ready)={
+        let mut probe=None;
+        let mut ready=None;
+        if !production && build.repository.as_deref()==Some("dreamkinRU/drmLLMstudio") &&
+            !build.steps.iter().any(|s|s.env.contains_key("LIBCLANG_PATH")||s.args.iter().any(|a|a.split(',').any(|f|f=="vulkan"))) {
+            if let Some((snapshot,_))=early_msvc.as_ref().filter(|(snapshot,_)|snapshot.inherited==msvc_inherited()){
+                if let Some(file)=build.prerequisites.get("nodeVersionFile"){
+                    let node=std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())?;
+                    if !node.trim().is_empty(){
+                        let quiet:Reporter=Arc::new(|_,_,_|{});
+                        if let Ok(env)=portable_environment(&quiet,Ok((snapshot.vc.clone(),snapshot.env.clone()))){
+                            probe=EarlyNpmProbe::start(root,env,&report);
+                            if probe.is_some(){
+                                if portable_build_tools_ready(true,node.trim()){
+                                    ready=Some(node.trim().to_owned());
+                                }else{drop(probe.take());}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (probe,ready)
+    };
+    let mut prepare_dependencies=||->Result<Option<PathBuf>,String>{
     #[cfg(windows)]
     if build.repository.is_some() && !build.steps.iter().any(|s|s.env.contains_key("LIBCLANG_PATH")){
         let node=build.prerequisites.get("nodeVersionFile").map(|file|std::fs::read_to_string(safe_relative(root,file)?).map_err(|e|e.to_string())).transpose()?.unwrap_or_default();
-        prepare_build_tools(&state,&report,!node.trim().is_empty(),node.trim(),build.prerequisites.get("rust").map_or("",String::as_str))?;
+        if portable_ready.as_deref()==Some(node.trim()){
+            report("info","Toolchain: portable bundle present; provisioning subprocess skipped (full verification follows)".into(),0);
+        }else{
+            drop(early_npm.take());
+            prepare_build_tools(&state,&report,!node.trim().is_empty(),node.trim(),build.prerequisites.get("rust").map_or("",String::as_str))?;
+        }
     }
     report("timing",format!("Performance: dependency preparation (without clang) {} ms",profile_started.elapsed().as_millis()),0);
     let clang_started=std::time::Instant::now();
@@ -2964,13 +3106,20 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
     report("timing",format!("Performance: Vulkan discovery {} ms",vulkan_started.elapsed().as_millis()),0);
     report("timing",format!("Performance: toolchain preparation {} ms",profile_started.elapsed().as_millis()),0);
     let verification_started=std::time::Instant::now();
-    let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some()&&std::env::var("DBM_CI_SMART_SKIP").as_deref()!=Ok("true"));
     let (mut graph,standalone_rust)=std::thread::scope(|scope|->Result<_,String>{
         // Самая длинная проверка стартует на готовом PATH до обхода дерева
         // и массового чтения DLL. Вывод npm никогда не переносится между запусками.
         #[cfg(windows)]
         let npm=if build.repository.is_some() && build.prerequisites.contains_key("nodeVersionFile"){
-            std::thread::Builder::new().spawn_scoped(scope,||tool_probe(root,&portable_env,&report,"npm.cmd",&["--version"])).ok()
+            let task=early_npm.take().and_then(|mut probe|if probe.matches(&portable_env){
+                probe.task.take()
+            }else{None});
+            if let Some(task)=task{
+                report("timing","Performance: npm probe overlapped portable readiness (exact final environment)".into(),0);
+                Some(scope.spawn(move||task.join().unwrap_or_else(|_|Err("Проверка npm: поток завершился аварийно".into()))))
+            }else{
+                std::thread::Builder::new().spawn_scoped(scope,||tool_probe(root,&portable_env,&report,"npm.cmd",&["--version"])).ok()
+            }
         }else{None};
         let tree=scope.spawn(||build_graph::Graph::read_tree(root,build));
         // Запросы версий остаются обязательными. Пока они идут, SHA читается
@@ -4008,6 +4157,27 @@ mod failure_injection_tests {
         check();
         git(&f.root,&["add","unexpected.txt"]).unwrap();
         check();
+        cleanup(&f);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fi_protected_receipt_rejects_writes_and_rereads_changed_bytes(){
+        let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let f=fixture("protected-receipt");
+        let path=f.root.join("asset.dll");
+        std::fs::write(&path,b"first").unwrap();
+        let outputs:Vec<BuildOutput>=serde_json::from_value(serde_json::json!([{"kind":"asset","path":"asset.dll"}])).unwrap();
+        let previous=collect_artifacts(verify_outputs(&f.root,&outputs).unwrap()).unwrap();
+        std::fs::write(&path,b"other").unwrap();
+        let proof=ProtectedReceipt::read(&f.root,&outputs).unwrap();
+        assert_ne!(proof.artifacts,previous);
+        assert!(proof.matches_paths(&verify_outputs(&f.root,&outputs).unwrap()));
+        assert!(std::fs::write(&path,b"third").is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        drop(proof);
+        std::fs::write(&path,b"third").unwrap();
+        assert_ne!(collect_artifacts(verify_outputs(&f.root,&outputs).unwrap()).unwrap(),previous);
         cleanup(&f);
     }
 
