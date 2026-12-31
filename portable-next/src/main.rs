@@ -276,14 +276,32 @@ fn inspect(workspace:String)->Result<Project,String> {
     Ok(Project{workspace:external_path(&path).to_string_lossy().to_string(),origin,branch,sha:sha.into(),dirty,commit_date:commit_date.into(),version,changed_paths})
 }
 // Сведения для карточки версии не нужны при повторных проверках сборки.
+#[derive(Default)]
+struct GitCosts { profile:u128, origin:u128, status:u128 }
+impl GitCosts {
+    fn log(&self,report:&Reporter,stage:&str){
+        report("timing",format!("Performance: Git {stage} root/profile {} ms origin {} ms status {} ms (parallel)",self.profile,self.origin,self.status),0);
+    }
+}
+#[cfg(test)]
 fn inspect_build(workspace:String,profile:Option<&BuildProfile>)->Result<Project,String>{
+    inspect_build_timed(workspace,profile,&mut GitCosts::default())
+}
+fn inspect_build_timed(workspace:String,profile:Option<&BuildProfile>,costs:&mut GitCosts)->Result<Project,String>{
+    fn timed<T>(ms:&mut u128,f:impl FnOnce()->T)->T{
+        let start=std::time::Instant::now();
+        let value=f();
+        *ms=start.elapsed().as_millis();
+        value
+    }
     let path=PathBuf::from(&workspace).canonicalize().map_err(|e|format!("Путь проекта {workspace}: {e}"))?;
+    let GitCosts{profile:root_ms,origin:origin_ms,status:status_ms}=costs;
     let (location,origin,status)=std::thread::scope(|scope|{
-        let location=scope.spawn(||studio::build_root(&path,profile));
-        let origin=scope.spawn(||git(&path,&["remote","get-url","origin"]));
+        let location=scope.spawn(||timed(root_ms,||studio::build_root(&path,profile)));
+        let origin=scope.spawn(||timed(origin_ms,||git(&path,&["remote","get-url","origin"])));
         // Без переименований у каждой записи ровно одно поле до NUL.
-        let status=git(&path,&["status","--porcelain=v2","--branch","--no-ahead-behind",
-            "--no-renames","--untracked-files=all","-z"]);
+        let status=timed(status_ms,||git(&path,&["status","--porcelain=v2","--branch","--no-ahead-behind",
+            "--no-renames","--untracked-files=all","-z"]));
         (location.join(),origin.join(),status)
     });
     let root=location.map_err(|_|"Git root")??;
@@ -1235,7 +1253,7 @@ mod native_tests {
         let run=||{
             let log=Arc::new(Mutex::new(Vec::<String>::new()));
             let sink=log.clone();
-            execute_profile(&root,&profile,Arc::new(Mutex::new(JobState::default())),false,Arc::new(move|_,message,_|sink.lock().unwrap().push(message))).unwrap();
+            execute_profile(&root,&profile,Arc::new(Mutex::new(JobState::default())),None,Arc::new(move|_,message,_|sink.lock().unwrap().push(message))).unwrap();
             assert!(Command::new(root.join("fixture.exe")).output().unwrap().status.success());
             let messages=log.lock().unwrap().join("\n");
             println!("{messages}");
@@ -1427,7 +1445,20 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
     let bytes=std::fs::read(&profile_path).map_err(|e|e.to_string())?;
     let profile_sha256=build_graph::digest(&bytes);
     let mut build:BuildProfile=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
-    let project=inspect_build(workspace,Some(&build))?;
+    let mut git_costs=GitCosts::default();
+    // Только повторная проверка установленного MSVC. Установка и активация
+    // при промахе остаются за барьером проверки проекта и выбранного SHA.
+    #[cfg(windows)]
+    let (project,early_msvc)=std::thread::scope(|scope|{
+        let validation=if build.repository.as_deref()==Some("dreamkinRU/drmLLMstudio") {
+            std::thread::Builder::new().spawn_scoped(scope,validated_msvc_snapshot).ok()
+        }else{None};
+        let project=inspect_build_timed(workspace,Some(&build),&mut git_costs);
+        (project,validation.and_then(|h|h.join().ok().flatten()))
+    });
+    #[cfg(not(windows))]
+    let (project,early_msvc)=(inspect_build_timed(workspace,Some(&build),&mut git_costs),None);
+    let project=project?;
     if selected_sha.len()!=40||!selected_sha.bytes().all(|b|b.is_ascii_hexdigit())||!selected_sha.eq_ignore_ascii_case(&project.sha){
         return Err("SHA изменился после выбора ревизии или не был выбран; повторите проверку проекта".into())
     }
@@ -1500,6 +1531,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         .and_then(|path|file_sha256(&path).ok()).unwrap_or_else(||"unavailable".into()));
     reporter("info",format!("Builder v{} · PID {} · EXE SHA-256 {sha}",env!("CARGO_PKG_VERSION"),std::process::id()),0);
     reporter("info",format!("Local First: SHA {} проверен локально; актуальность origin не проверялась. Для синхронизации используйте «Обновить исходники».",project.sha),0);
+    git_costs.log(&reporter,"preflight");
     reporter("timing",format!("Performance: local build preflight {preflight_ms} ms"),0);
     // Previous local output without a matching verified receipt is never accepted
     // merely because the file exists. Keep it in a per-run backup, not delete it.
@@ -1512,7 +1544,7 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
             }
         }
         reporter("timing",format!("Performance: before profile {} ms",preflight_started.elapsed().as_millis()),0);
-        execute_profile(&root,&build,state.clone(),false,reporter.clone())?;
+        execute_profile(&root,&build,state.clone(),early_msvc,reporter.clone())?;
         let after=std::time::Instant::now();
         if let Some(output)=build.outputs.iter().find(|o|o.kind=="desktop"){
             verify_release_tag(&safe_relative(&root,&output.path)?,&build)?;
@@ -1537,7 +1569,10 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
                 (values,started.elapsed())
             });
             if result.is_ok(){
-                match inspect_build(project.workspace.clone(),None){
+                let mut post_costs=GitCosts::default();
+                let inspected=inspect_build_timed(project.workspace.clone(),None,&mut post_costs);
+                post_costs.log(&reporter,"post");
+                match inspected{
                     Ok(current) if current.sha==project.sha && current.origin==project.origin && (build.repository.is_none() || !current.dirty)=>{},
                     Ok(current)=>{let changes=source_changes(&root,&current.origin).map(|v|v.join("; ")).unwrap_or_else(|e|format!("git status: {e}"));result=Err(format!("Исходники изменились во время сборки; результат не принят; SHA {} -> {}; origin {}; unexpected changes: {}",project.sha,current.sha,current.origin,changes));},
                     Err(error)=>result=Err(error)
@@ -1605,7 +1640,9 @@ fn run_profile_with_notify(notify:Arc<dyn Fn(&str,String,usize)+Send+Sync>,works
         result=(||->Result<(),String>{
             if state.lock().map_err(|e|e.to_string())?.cancel{return Err("Сборка остановлена".into())}
             let launch_started=std::time::Instant::now();
-            let current=inspect_build(project.workspace.clone(),Some(&build))?;
+            let mut launch_costs=GitCosts::default();
+            let current=inspect_build_timed(project.workspace.clone(),Some(&build),&mut launch_costs)?;
+            launch_costs.log(&reporter,"launch");
             if current.sha!=project.sha || current.origin!=project.origin || (build.repository.is_some()&&current.dirty) || file_sha256(&profile_path)?!=profile_sha256{
                 return Err("Исходники или профиль изменились перед запуском".into())
             }
@@ -2376,6 +2413,29 @@ fn msvc_cache_miss_reason(previous:&MsvcActivation,vc:&Path,inherited:&[(String,
 static MSVC_DISCOVERY:Mutex<()>=Mutex::new(());
 
 #[cfg(windows)]
+type EarlyMsvc=Option<(MsvcActivation,Duration)>;
+#[cfg(not(windows))]
+type EarlyMsvc=Option<()>;
+
+#[cfg(windows)]
+fn validated_msvc_snapshot()->EarlyMsvc {
+    let started=std::time::Instant::now();
+    let _guard=MSVC_DISCOVERY.try_lock().ok()?;
+    let previous=MSVC_ACTIVATION.get()?.lock().ok()?.clone()?;
+    let inherited=msvc_inherited();
+    if previous.inherited!=inherited{return None}
+    let (vc,signatures)=std::thread::scope(|scope|{
+        let discovery=scope.spawn(msvc_setup_script);
+        let signatures=msvc_signatures(&previous.vc,&previous.env);
+        (discovery.join(),signatures)
+    });
+    let vc=vc.ok()?.ok()?;
+    let signatures=signatures.ok()?;
+    if msvc_cache_miss_reason(&previous,&vc,&inherited,&signatures).is_some(){return None}
+    Some((previous,started.elapsed()))
+}
+
+#[cfg(windows)]
 fn prewarm_studio_msvc(){
     // Only on Studio selection. Never wait on the UI or start provisioning.
     static START:std::sync::Once=std::sync::Once::new();
@@ -2627,9 +2687,8 @@ fn actual_msvc_activation_from_non_developer_shell(){
     println!("Cold MSVC activation PASS: {}",cl.display());
 }
 #[cfg(windows)]
-fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsString)],report:&Reporter)->Result<(String,bool),String>{
-    use std::os::windows::process::CommandExt;
-    let probe=|exe:&str,args:&[&str]|->Result<String,String>{
+fn tool_probe(root:&Path,env:&[(String,std::ffi::OsString)],report:&Reporter,exe:&str,args:&[&str])->Result<String,String>{
+        use std::os::windows::process::CommandExt;
         let resolved=if matches!(exe,"cargo"|"rustc"){
             resolve_env_exe(env,&format!("{exe}.exe")).ok_or_else(||format!("Не найден {exe} в PATH сборки"))?
         }else{PathBuf::from(exe)};
@@ -2639,7 +2698,11 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
         report("timing",format!("Performance: toolchain probe {exe} {} ms",started.elapsed().as_millis()),0);
         if !out.status.success(){return Err(format!("Проверка {exe} {:?}: {}",args,String::from_utf8_lossy(&out.stderr)))}
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
+}
+#[cfg(windows)]
+fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsString)],report:&Reporter,
+    npm:Option<std::thread::ScopedJoinHandle<'_,Result<String,String>>>)->Result<(String,bool),String>{
+    let probe=|exe:&str,args:&[&str]|tool_probe(root,env,report,exe,args);
     let timed_hash=|label:&str,path:&Path|->Result<String,String>{
         let started=std::time::Instant::now();
         let result=file_sha256(path);
@@ -2666,17 +2729,21 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
             // Join every reader before returning even on a wrong Node version.
             let started=std::time::Instant::now();
             let (actual,results)=std::thread::scope(|inner|{
-                let handles=["npm.cmd","python","cmake","ninja"].into_iter()
+                let handles=["python","cmake","ninja"].into_iter()
                     .map(|tool|(tool,std::thread::Builder::new().spawn_scoped(inner,move ||probe(tool,&["--version"]))))
                     .collect::<Vec<_>>();
                 let actual=probe("node",&["--version"]);
-                let results=handles.into_iter().map(|(tool,handle)|{
+                let npm_version=match npm {
+                    Some(handle)=>handle.join().unwrap_or_else(|_|Err("Проверка npm: поток завершился аварийно".into())),
+                    None=>probe("npm.cmd",&["--version"]),
+                };
+                let results=std::iter::once(("npm.cmd",npm_version)).chain(handles.into_iter().map(|(tool,handle)|{
                     let result=match handle {
                         Ok(handle)=>handle.join().unwrap_or_else(|_|Err(format!("Проверка {tool}: поток завершился аварийно"))),
                         Err(_)=>probe(tool,&["--version"]),
                     };
                     (tool,result)
-                }).collect::<Vec<_>>();
+                })).collect::<Vec<_>>();
                 (actual,results)
             });
             report("timing",format!("Performance: toolchain node fanout {} ms",started.elapsed().as_millis()),0);
@@ -2742,7 +2809,7 @@ fn verify_toolchain(root:&Path,build:&BuildProfile,env:&[(String,std::ffi::OsStr
     let encoded=serde_json::to_string(&versions).map_err(|e|e.to_string())?;
     Ok((build_graph::digest(encoded.as_bytes()),standalone))
 }
-fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_launch:bool,report:Reporter)->Result<(),String>{
+fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,early_msvc:EarlyMsvc,report:Reporter)->Result<(),String>{
     let profile_started=std::time::Instant::now();
     let prepare_dependencies=||->Result<Option<PathBuf>,String>{
     #[cfg(windows)]
@@ -2770,6 +2837,13 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
         report("info","MSVC: поиск vswhere и активация установленного окружения".into(),0);
         let activation=scope.spawn(||{
             let started=std::time::Instant::now();
+            if let Some((snapshot,elapsed))=early_msvc {
+                if snapshot.inherited==msvc_inherited(){
+                    report("timing",format!("Performance: MSVC validation {} ms (parallel with Git)",elapsed.as_millis()),0);
+                    report("info","MSVC: in-process activation cache hit; compiler and SDK validation follows".into(),0);
+                    return (Ok((snapshot.vc,snapshot.env)),started.elapsed());
+                }
+            }
             let result=msvc_activation_cached(&report);
             (result,started.elapsed())
         });
@@ -2802,6 +2876,12 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
     let verification_started=std::time::Instant::now();
     let production=load_settings()?.production_build || (std::env::var("CI").as_deref()==Ok("true")&&std::env::var_os("DBM_CI_GUI_WORKSPACE").is_some()&&std::env::var("DBM_CI_SMART_SKIP").as_deref()!=Ok("true"));
     let (mut graph,standalone_rust)=std::thread::scope(|scope|->Result<_,String>{
+        // Самая длинная проверка стартует на готовом PATH до обхода дерева
+        // и массового чтения DLL. Вывод npm никогда не переносится между запусками.
+        #[cfg(windows)]
+        let npm=if build.repository.is_some() && build.prerequisites.contains_key("nodeVersionFile"){
+            std::thread::Builder::new().spawn_scoped(scope,||tool_probe(root,&portable_env,&report,"npm.cmd",&["--version"])).ok()
+        }else{None};
         let tree=scope.spawn(||build_graph::Graph::read_tree(root,build));
         // Запросы версий остаются обязательными. Пока они идут, SHA читается
         // под защитой от записи. Неудача лишь отключает оптимизацию.
@@ -2811,7 +2891,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,_la
             (files,started.elapsed())
         });
         #[cfg(windows)]
-        let (tools,standalone_rust)=if build.repository.is_some(){verify_toolchain(root,build,&portable_env,&report)?}else{(String::new(),false)};
+        let (tools,standalone_rust)=if build.repository.is_some(){verify_toolchain(root,build,&portable_env,&report,npm)?}else{(String::new(),false)};
         #[cfg(not(windows))]
         let (tools,standalone_rust)=(String::new(),false);
         report("timing",format!("Performance: toolchain verification {} ms",verification_started.elapsed().as_millis()),0);
