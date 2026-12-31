@@ -58,14 +58,18 @@ def cpp_fixture(root, n=17):
 def cpp_case(root, label, env, records, flags, value, expected=None):
     obj = root / "probe.obj"
     obj.unlink(missing_ok=True)
-    measure(label, ["sccache", "cl.exe", "/nologo", "/c", "/O2",
-                    *flags, "/Foprobe.obj", "probe.cpp"], root, env, records, expected)
+    delta = measure(label, ["sccache", "cl.exe", "/nologo", "/c", "/O2",
+                    *flags, "/Foprobe.obj", "probe.cpp"], root, env, records)
     if not obj.is_file():
         raise AssertionError("Compiler returned no object")
     # Use the actual linker and run the resulting program, not just timestamps.
     run(["cl.exe", "/nologo", f"/DEXPECT={value}", "verify.cpp", "probe.obj",
          "/Feverify.exe"], root, env)
     run([root / "verify.exe"], root, env)
+    if expected == "hit" and delta["Cache hits"] != 1:
+        raise AssertionError(f"{label}: expected exactly one cache hit")
+    if expected == "miss" and (delta["Cache misses"] != 1 or delta["Cache hits"] != 0):
+        raise AssertionError(f"{label}: changed input did not invalidate cache")
 
 
 def ninja_objects(build):
@@ -154,7 +158,11 @@ def cpp_paths(root, env, records):
     cpp_fixture(b)
     cpp_case(a, "cpp-normalized-cold", normalized_env(env, a), records, [], 17, "miss")
     cpp_case(b, "cpp-normalized-cross-root", normalized_env(env, b), records, [], 17, "hit")
-    (b / "value.h").write_text("#define CACHE_VALUE 23\n")
+    header = b / "value.h"
+    old = header.stat()
+    header.write_text("#define CACHE_VALUE 23\n")
+    # Same size and timestamps: hash contents, not just file metadata.
+    os.utime(header, ns=(old.st_atime_ns, old.st_mtime_ns))
     cpp_case(b, "cpp-normalized-header-change", normalized_env(env, b), records, [], 23, "miss")
     cpp_case(b, "cpp-normalized-flags-change", normalized_env(env, b), records, ["/DBONUS=1"], 24, "miss")
 
@@ -229,9 +237,26 @@ def rust_paths(root, env, records):
     records.append({"case": "rust-verbatim-manifest-semantics", "matches_uncached": True})
 
 
-def path_probe(root, env, records):
+def header_search_paths(root, env, records):
+    a, b = root / "shadow-a", root / "shadow-b"
+    for src in (a, b):
+        cpp_fixture(src)
+        (src / "include").mkdir()
+        (src / "value.h").rename(src / "include/value.h")
+    cpp_case(a, "cpp-shadow-cold", normalized_env(env, a), records, ["/Iinclude"], 17, "miss")
+    cpp_case(b, "cpp-shadow-cross-root", normalized_env(env, b), records, ["/Iinclude"], 17, "hit")
+    (b / "value.h").write_text("#define CACHE_VALUE 31\n")
+    cpp_case(b, "cpp-shadow-new-priority-header", normalized_env(env, b), records,
+             ["/Iinclude"], 31, "miss")
+
+
+def path_probe(root, env, records, cpp_safe=False):
     failures = []
-    for case in (cpp_paths, cmake_paths, cpp_path_semantics, rust_paths):
+    cases = (cpp_paths, cmake_paths, cpp_path_semantics, header_search_paths) if cpp_safe else (
+        cpp_paths, cmake_paths, cpp_path_semantics, rust_paths)
+    if cpp_safe:
+        env = dict(env, SCCACHE_DIRECT="false")
+    for case in cases:
         try:
             case(root, env, records)
         except (AssertionError, subprocess.CalledProcessError) as error:
@@ -245,7 +270,7 @@ def path_probe(root, env, records):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("baseline", "paths"), default="paths")
+    parser.add_argument("--mode", choices=("baseline", "paths", "cpp-safe"), default="cpp-safe")
     args = parser.parse_args()
     output = args.output.resolve()
     records = []
@@ -257,7 +282,7 @@ def main():
         for key in ("SCCACHE_GHA_ENABLED", "SCCACHE_RECACHE", "SCCACHE_BUCKET",
                     "SCCACHE_REDIS", "SCCACHE_MEMCACHED", "SCCACHE_AZURE_CONNECTION_STRING",
                     "SCCACHE_CONF", "SCCACHE_BASEDIRS", "SCCACHE_BASEDIRS_GIT_ROOT",
-                    "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS", "CARGO_ENCODED_RUSTFLAGS",
+                    "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS", "SCCACHE_DIRECT", "CARGO_ENCODED_RUSTFLAGS",
                     "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CL", "_CL_"):
             env.pop(key, None)
         with socket.socket() as port:
@@ -274,8 +299,8 @@ def main():
         versions.update(msvc=os.environ.get("VCToolsVersion"), sdk=os.environ.get("WindowsSDKVersion"))
         run(["sccache", "--start-server"], root, env)
         try:
-            if args.mode == "paths":
-                path_probe(root, env, records)
+            if args.mode in ("paths", "cpp-safe"):
+                path_probe(root, env, records, cpp_safe=args.mode == "cpp-safe")
             else:
                 a, b = root / "cpp-a", root / "cpp-b"
                 cpp_fixture(a)
