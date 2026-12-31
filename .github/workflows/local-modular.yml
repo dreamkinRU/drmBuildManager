@@ -176,9 +176,9 @@ jobs:
           python tests/native/studio-component-cache.py restore
           if ($LASTEXITCODE) { throw 'Invalid Studio cache' }
           "verified=true" >> $env:GITHUB_OUTPUT
-      - name: Restore Cargo target and package downloads on component miss
+      - name: Restore legacy combined cache read-only on component miss
         if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           key: cargo-${{ steps.studio.outputs.deps }}
           path: |
@@ -189,6 +189,55 @@ jobs:
             ~/.cargo/git/db
             builder-output/cache/cargo/registry/cache
             builder-output/cache/cargo/registry/index
+      - name: Identify package lock inputs independently of Studio SHA
+        id: locks
+        if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
+        shell: pwsh
+        run: |
+          $root=$env:DBM_CI_GUI_WORKSPACE
+          $npm=Join-Path $root 'apps/desktop/package-lock.json'
+          $cargo=@(git -C $root ls-files -- Cargo.lock ':(glob)**/Cargo.lock' | Sort-Object -Unique)
+          if ($LASTEXITCODE -or !(Test-Path -LiteralPath $npm) -or !$cargo.Count) { throw 'Missing pinned dependency lockfile' }
+          $entries=@($cargo | ForEach-Object { "$_=$((Get-FileHash -LiteralPath (Join-Path $root $_) -Algorithm SHA256).Hash)" })
+          $bytes=[Text.Encoding]::UTF8.GetBytes(($entries -join "`n"))
+          $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+          "npm=$((Get-FileHash -LiteralPath $npm -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "cargo=$digest" >> $env:GITHUB_OUTPUT
+      - name: Restore and save npm download cache across revisions
+        if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
+        uses: actions/cache@v5
+        with:
+          key: studio-npm-download-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.locks.outputs.npm }}
+          restore-keys: |
+            studio-npm-download-v1-${{ runner.os }}-${{ runner.arch }}-
+          path: ${{ runner.temp }}/npm-studio/_cacache
+      - name: Restore and save Cargo download cache across revisions
+        if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
+        uses: actions/cache@v5
+        with:
+          key: studio-cargo-download-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.locks.outputs.cargo }}
+          restore-keys: |
+            studio-cargo-download-v1-${{ runner.os }}-${{ runner.arch }}-
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            builder-output/cache/cargo/registry/cache
+            builder-output/cache/cargo/registry/index
+      - name: Restore and save isolated Cargo target for exact inputs
+        if: steps.reuse.outputs.reuse != 'true' && steps.imported.outputs.verified != 'true'
+        uses: actions/cache@v5
+        with:
+          key: studio-target-v1-${{ steps.studio.outputs.deps }}
+          path: ${{ runner.temp }}/studio-modular-local/apps/desktop/src-tauri/target/dbm-${{ steps.studio.outputs.family }}-cargo
+      - name: Restore and save immutable Runtime CAS across compatible profiles
+        if: steps.reuse.outputs.reuse != 'true' && steps.studio.outputs.family == 'stable-038'
+        uses: actions/cache@v5
+        with:
+          key: studio-runtime-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/modular/studio-stable-038.json') }}
+          restore-keys: |
+            studio-runtime-cas-v1-${{ runner.os }}-${{ runner.arch }}-
+          path: builder-output/cache/components-v1
       - name: Launch locally compiled Desktop and frozen components through Builder GUI
         if: steps.reuse.outputs.reuse != 'true'
         shell: pwsh

@@ -5,6 +5,10 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import stat
+import re
+import uuid
+from contextlib import contextmanager
 import http.client
 import socket
 import ssl
@@ -19,7 +23,7 @@ FILES = ("drm-stdio-local-worker.exe", "ggml-base.dll", "ggml-cpu.dll", "ggml-vu
 
 
 def valid(path, spec):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != spec["size"]:
+    if reparse(path) or not path.is_file() or path.stat().st_size != spec["size"]:
         return False
     with path.open("rb") as stream:
         sha = hashlib.sha256()
@@ -98,7 +102,97 @@ def acquire(url, dest, spec, opener, sleep):
             sleep(delay)
 
 
-def materialize(pin, root, offline=False, opener=urllib.request.urlopen, sleep=time.sleep):
+# Общий CAS хранит исключительно неизменяемые байты закреплённого pin.
+# Не использует hardlink: рабочая копия может быть перезаписана компилятором.
+def reparse(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def safe_dir(path):
+    if not path.is_absolute():
+        raise ValueError("CAS path must be absolute")
+    for folder in reversed((path, *path.parents)):
+        if reparse(folder):
+            raise ValueError("CAS reparse point: " + str(folder))
+        folder.mkdir(exist_ok=True)
+        if reparse(folder) or not folder.is_dir():
+            raise ValueError("CAS directory invalid: " + str(folder))
+    return path
+
+
+@contextmanager
+def blob_lock(path):
+    # OS lock is released after a crash; never unlink the lock file.
+    if reparse(path):
+        raise ValueError("CAS lock reparse point")
+    with path.open("a+b") as lock:
+        if reparse(path):
+            raise ValueError("CAS lock reparse point")
+        if lock.seek(0, os.SEEK_END) == 0:
+            lock.write(b"0")
+            lock.flush()
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                lock.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("CAS lock timeout")
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def shared_blob(shared, spec):
+    sha = spec["sha256"]
+    if not re.fullmatch(r"[a-f0-9]{64}", sha) or not isinstance(spec["size"], int) or spec["size"] <= 0:
+        raise ValueError("Invalid CAS pin")
+    folder = safe_dir(shared / "sha256" / sha[:2])
+    return folder / sha
+
+
+def restore_shared(shared, dest, spec):
+    blob = shared_blob(shared, spec)
+    with blob_lock(blob.with_suffix(".lock")):
+        if not valid(blob, spec):
+            return False
+        copy_verified(blob, dest, spec)
+        return True
+
+
+def publish_shared(shared, src, spec):
+    blob = shared_blob(shared, spec)
+    with blob_lock(blob.with_suffix(".lock")):
+        if valid(blob, spec):
+            return
+        if reparse(blob):
+            raise ValueError("CAS blob reparse point")
+        if blob.exists():
+            if not blob.is_file():
+                raise ValueError("CAS blob is not a file")
+            # Preserve corrupted bytes for diagnosis; never delete an existing cache.
+            blob.replace(blob.with_name(blob.name + ".bad-" + uuid.uuid4().hex))
+        copy_verified(src, blob, spec)
+
+
+def materialize(pin, root, offline=False, opener=urllib.request.urlopen, sleep=time.sleep, shared=None):
     if (pin["repository"], pin["tag"], pin["sourceSha"]) != ("dreamkinRU/drmLLMstudio", TAG, SHA):
         raise ValueError("Неверная версия Studio")
     if set(pin["assets"]) != set(FILES):
@@ -128,11 +222,15 @@ def materialize(pin, root, offline=False, opener=urllib.request.urlopen, sleep=t
                   and valid(staged, spec)):
                 copy_verified(staged, src, spec)
                 print(f"Runtime: {name} - cache restored from binaries", flush=True)
+            elif shared is not None and restore_shared(shared, src, spec):
+                print(f"Runtime: {name} - shared CAS hit", flush=True)
             elif offline:
                 raise ValueError("Повреждение или отсутствие кэша " + name)
             else:
                 url = f'https://github.com/{pin["repository"]}/releases/download/{TAG}/{name}'
                 acquire(url, src, spec, opener, sleep)
+        if shared is not None:
+            publish_shared(shared, src, spec)
         if not valid(dest, spec):
             copy_verified(src, dest, spec)
         print(f"Studio {TAG} {name} sha256={spec['sha256']}", flush=True)
@@ -140,4 +238,6 @@ def materialize(pin, root, offline=False, opener=urllib.request.urlopen, sleep=t
 
 if __name__ == "__main__":
     pin = json.loads(Path(__file__).with_name("studio-stable-038.json").read_text("utf-8"))
-    materialize(pin, Path("target/dbm-stable-038"), os.getenv("DBM_OFFLINE") == "1")
+    shared = os.getenv("DBM_RUNTIME_CAS")
+    materialize(pin, Path("target/dbm-stable-038"), os.getenv("DBM_OFFLINE") == "1",
+                shared=Path(shared) if shared else None)

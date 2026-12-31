@@ -246,6 +246,65 @@ class ReliableRuntime(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assert_no_replacement()
 
+    def test_shared_cas_across_worktrees_offline(self):
+        shared = Path(self.temp.name).resolve() / "global" / "components-v1"
+        v2.materialize(self.pin, self.root, True, self.opener, self.sleeps.append, shared)
+        other = Path(self.temp.name) / "second"
+        other.mkdir()
+        os.chdir(other)
+        v2.materialize(self.pin, self.root, True, self.opener, self.sleeps.append, shared)
+        self.assertEqual(self.calls, [])
+        for name, blob in self.blobs.items():
+            dest = self.root / "candidate" / name
+            self.assertEqual(dest.read_bytes(), blob)
+            dest.write_bytes(b"changed")
+            self.assertTrue(v2.valid(v2.shared_blob(shared, self.pin["assets"][name]), self.pin["assets"][name]))
+
+    def test_shared_corrupt_blob_preserved_and_repaired(self):
+        shared = Path(self.temp.name).resolve() / "global"
+        spec = self.pin["assets"][self.name]
+        v2.materialize(self.pin, self.root, True, self.opener, self.sleeps.append, shared)
+        blob = v2.shared_blob(shared, spec)
+        blob.write_bytes(b"bad")
+        v2.materialize(self.pin, self.root, True, self.opener, self.sleeps.append, shared)
+        self.assertTrue(v2.valid(blob, spec))
+        self.assertEqual([x.read_bytes() for x in blob.parent.glob(blob.name + ".bad-*")], [b"bad"])
+        self.assertEqual(self.calls, [])
+
+    def test_shared_corrupt_missing_local_offline_fails(self):
+        shared = Path(self.temp.name).resolve() / "global"
+        v2.materialize(self.pin, self.root, True, self.opener, self.sleeps.append, shared)
+        v2.shared_blob(shared, self.pin["assets"][self.name]).write_bytes(b"bad")
+        self.damage()
+        with self.assertRaises(ValueError):
+            v2.materialize(self.pin, self.root, True, self.opener, self.sleeps.append, shared)
+        self.assertEqual(self.calls, [])
+        self.assert_no_replacement()
+
+    def test_shared_parallel_publish(self):
+        from concurrent.futures import ThreadPoolExecutor
+        shared = Path(self.temp.name).resolve() / "global"
+        spec = self.pin["assets"][self.name]
+        src = self.root / "cache" / self.name
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda _: v2.publish_shared(shared, src, spec), range(12)))
+        self.assertTrue(v2.valid(v2.shared_blob(shared, spec), spec))
+        self.assertEqual(list(shared.rglob("*.bad-*")), [])
+
+    def test_shared_rejects_reparse_and_invalid_pin(self):
+        shared = Path(self.temp.name).resolve() / "global"
+        spec = self.pin["assets"][self.name]
+        with self.assertRaises(ValueError):
+            v2.shared_blob(shared, dict(spec, sha256="../wrong"))
+        real = Path(self.temp.name) / "real"
+        real.mkdir()
+        try:
+            shared.symlink_to(real, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlink not available")
+        with self.assertRaises(ValueError):
+            v2.shared_blob(shared, spec)
+
     def test_v2_wiring_leaves_v1_kit_and_receipt_contract(self):
         studio = (ROOT / "portable-next/src/studio.rs").read_text(encoding="utf-8")
         main = (ROOT / "portable-next/src/main.rs").read_text(encoding="utf-8")

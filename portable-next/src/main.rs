@@ -3104,6 +3104,11 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
                     cmd.envs(portable_env.iter().map(|(k,v)|(k,v)));
                     if let Some(mapping)=&native_drive{cmd.current_dir(&mapping.root);}
                 }
+                if step.executable=="python" && step.args.iter().any(|arg|studio::is_038_marker(arg)){
+                    let shared=std::path::absolute(config_file("cache")?.join("components-v1")).map_err(|e|e.to_string())?;
+                    cmd.env("DBM_RUNTIME_CAS",external_path(&shared));
+                    report("info",format!("Runtime CAS: {}",shared.display()),i+1);
+                }
                 let env_allowed=["LLAMA_BUILD_SHARED_LIBS","GGML_CCACHE","GGML_NATIVE","CMAKE_BUILD_PARALLEL_LEVEL","CMAKE_GENERATOR","CARGO_TARGET_DIR","LIBCLANG_PATH","DRM_BUILD_RELEASE_TAG"];
                 for (key,value) in &step.env {if !env_allowed.contains(&key.as_str()){return Err(format!("Переменная окружения не разрешена: {key}"))}cmd.env(key,value);}
                 if step.executable=="cargo" && step.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"){
