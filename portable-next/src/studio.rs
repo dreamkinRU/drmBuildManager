@@ -121,6 +121,19 @@ fn check_release_recipe(root:&Path,sha:&str,tag:&str)->Result<(),String>{
     if actual!=sha{return Err(format!("Тег {tag} не соответствует SHA {sha}"))}
     check_recipe_inputs(root,sha,tag)
 }
+// Only job-level CI routing is not part of the local build recipe.
+// Keep every other line (including step-level if, run, env, permissions,
+// runner image, dependencies and scripts) in the verified contract.
+const WORKFLOW_CONTRACT_SHA256:&str="a368fffdf3b038bc20a7ba60d892de461701e1aa6523a13b0d8bf086b8438162";
+fn workflow_contract(text:&str)->String{
+    let mut jobs=false;
+    let lines:Vec<_>=text.trim().lines().filter(|line|{
+        if *line=="jobs:"{jobs=true;}
+        else if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#'){jobs=false;}
+        !(jobs && line.starts_with("    if: "))
+    }).collect();
+    super::build_graph::digest(lines.join("\n").as_bytes())
+}
 fn check_recipe_inputs(root:&Path,sha:&str,tag:&str)->Result<(),String>{
     if !full_sha(sha)||!release_tag_valid(tag){return Err("Некорректная версия Studio".into())}
     // Полный SHA и список путей фиксированы. Требуем все шесть ответов по порядку.
@@ -135,7 +148,13 @@ fn check_recipe_inputs(root:&Path,sha:&str,tag:&str)->Result<(),String>{
     let blobs=blobs?;
     let mut lines=blobs.lines();
     for (path,blob) in RECIPE_INPUTS {
-        if lines.next()!=Some(blob){return Err(format!("Изменён контракт сборки Studio: {path}; требуется новый проверенный рецепт"))}
+        let actual=lines.next().ok_or_else(||format!("Не найден вход рецепта Studio: {path}"))?;
+        if actual==blob{continue;}
+        if path==".github/workflows/desktop-candidate.yml" && full_sha(actual){
+            let contents=git(root,&["show","--end-of-options",&format!("{sha}:{path}")])?;
+            if workflow_contract(&contents)==WORKFLOW_CONTRACT_SHA256{continue;}
+        }
+        return Err(format!("Изменён контракт сборки Studio: {path}; требуется новый проверенный рецепт"))
     }
     if lines.next().is_some(){return Err("Лишние результаты проверки рецепта Studio".into())}
     let conf=conf.map_err(|_|"Ошибка чтения конфигурации Studio")??;
@@ -674,6 +693,19 @@ mod tests {
         assert!(release_metadata_matches(&modified,tag).is_err());
         let mut missing=expected.clone();missing["assets"].as_array_mut().unwrap().pop();
         assert!(release_metadata_matches(&missing,tag).is_err());
+    }
+    #[test]
+    fn workflow_routing_is_not_local_build_recipe(){
+        let recipe="name: Studio\non: push\njobs:\n  desktop:\n    if: github.ref == 'refs/heads/main'\n    runs-on: windows-latest\n    steps:\n      - if: success()\n        run: cargo build --locked\n";
+        let routing=recipe.replace("github.ref == 'refs/heads/main'","github.head_ref != 'voice-probe'");
+        assert_eq!(workflow_contract(recipe),workflow_contract(&routing));
+        for changed in [
+            recipe.replace("cargo build --locked","cargo build"),
+            recipe.replace("windows-latest","ubuntu-latest"),
+            recipe.replace("if: success()","if: always()"),
+            recipe.replace("    steps:","    env:\n      RUSTFLAGS: unsafe\n    steps:"),
+            recipe.replace("on: push","on: pull_request"),
+        ]{assert_ne!(workflow_contract(recipe),workflow_contract(&changed));}
     }
     #[test]
     fn development_profiles_follow_commits_without_release_identity(){

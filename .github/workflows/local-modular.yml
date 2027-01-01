@@ -68,10 +68,10 @@ jobs:
             pin: studio-stable-038.json
             desktop_sha: '8028501ff9be0f3fefe78aa6fbf3b6cea4298938'
             evidence: drmllmstudio-local-8028501f-native-evidence
-          - profile: drmllmstudio-dev-dfdb62d453611605bc14a1d7b84dbac51182ccda
+          - profile: drmllmstudio-dev-cd01aae13c30ca8f9d73733bcb77b3a62deaa454
             pin: studio-stable-038.json
-            desktop_sha: 'dfdb62d453611605bc14a1d7b84dbac51182ccda'
-            evidence: drmllmstudio-local-dfdb62d4-native-evidence
+            desktop_sha: 'cd01aae13c30ca8f9d73733bcb77b3a62deaa454'
+            evidence: drmllmstudio-local-cd01aae1-native-evidence
           - profile: drmllmstudio-local-4cddb241
             pin: studio-stable-038.json
             desktop_sha: '4cddb241c9590df2bb2d097e0463176c86482de6'
