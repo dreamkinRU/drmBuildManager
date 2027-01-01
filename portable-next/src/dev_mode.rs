@@ -1846,7 +1846,7 @@ fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInn
 fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, initial: bool, cancel: &AtomicBool) -> Result<Option<CoreRestart>, String> {
     let started = std::time::Instant::now();
     let Some(revision) = fetch_revision(session, initial, cancel)? else {
-        if !matches!(session.phase.as_str(), "failed" | "pending") { session.phase = "ready".into(); session.operation = "Отслеживание GitHub · интервал 8 с".into(); publish(inner, session, generation); }
+        if !matches!(session.phase.as_str(), "failed" | "pending") { session.phase = "ready".into(); session.operation = format!("Отслеживание GitHub · интервал 8 с · последняя проверка UNIX {}", now()); publish(inner, session, generation); }
         return Ok(None);
     };
     if session.project == "drmLLMstudio" {
