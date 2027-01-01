@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const devRuntime = require('../../portable-next/ui/dev-runtime.js');
 
 const source = fs.readFileSync(path.join(__dirname, '../../portable-next/ui/app.js'), 'utf8').replace(/\r\n/g, '\n');
 const sha = 'a'.repeat(40);
@@ -29,9 +30,12 @@ function harness(invoke) {
   const get = id => { if(!nodes.has(id)) nodes.set(id,new Element()); return nodes.get(id); };
   const document = {getElementById:get,createElement:()=>new Element(),querySelectorAll:()=>[],addEventListener(){},documentElement:{dataset:{}},adoptedStyleSheets:[]};
   class StyleSheet { replaceSync(css) { this.css=css; } }
-  const context = vm.createContext({document,console,setInterval(){},clearInterval(){},setTimeout,clearTimeout,Option:class{constructor(text,value){this.textContent=text;this.value=value;}},CSSStyleSheet:StyleSheet,
+  const storage = new Map();
+  const location = {pathname:'/index.html',hash:'',search:'',assign(value){calls.push({name:'location.assign',args:{value}});}};
+  const sessionStorage = {getItem(key){return storage.get(key)||null;},setItem(key,value){storage.set(key,String(value));},removeItem(key){storage.delete(key);}};
+  const context = vm.createContext({document,console,setInterval(){},clearInterval(){},setTimeout,clearTimeout,Option:class{constructor(text,value){this.textContent=text;this.value=value;}},CSSStyleSheet:StyleSheet,DBMDevRuntime:devRuntime,URLSearchParams,
     localStorage:{getItem(){return null;},setItem(){}},navigator:{clipboard:{writeText:async()=>{}}},
-    window:{__TAURI__:{core:{async invoke(name,args){calls.push({name,args});return invoke(name,args);}},event:{listen:async()=>{}}},confirm:()=>true,alert(){}}
+    window:{__TAURI__:{core:{async invoke(name,args){calls.push({name,args});return invoke(name,args);}},event:{listen:async()=>{}}},confirm:()=>true,alert(){},location,sessionStorage}
   });
   assert.equal(source.split('\ninit();\n').length,2);
   vm.runInContext(source.replace('\ninit();\n','\n'),context);
@@ -118,24 +122,65 @@ test('Active DEV disables Stable build actions and panel exposes revision eviden
   assert.equal(h.get('devChanges').hidden,false);
 });
 
-test('JS frontend revision is never requested as CSS hot reload',async()=>{
-  let assetCalls=0;
-  const h=harness(async(name,args)=>{
+test('Runtime frontend revision never uses the CSS path or requests a JS bundle',async()=>{
+  const h=harness(async(name)=>{
     if(name==='dev_status')return snapshot({sha:nextSha,runningSha:sha,classification:'frontend-core',phase:'ready',canReturnStable:true,mode:'dev'});
-    if(name==='dev_frontend_asset'){assetCalls++;return 'throw Error("not CSS")';}
     throw Error('Unexpected invoke: '+name);
   });
   await h.run('pollDev()');
-  assert.equal(assetCalls,0);
   assert.equal(h.run('devCssSha'),'');
   assert.equal(h.context.document.adoptedStyleSheets.length,0);
-  assert.equal(h.calls.some(call=>call.name==='start_build'||call.name==='dev_start'),false);
+  assert.equal(h.calls.some(call=>call.name==='dev_frontend_bundle'||call.name==='dev_frontend_asset'||call.name==='start_build'),false);
+});
+
+test('JS revision stages one verified bundle and reloads only the frontend',async()=>{
+  let bundleCalls=0;
+  const html=fs.readFileSync(path.join(__dirname,'../../portable-next/ui/index.html'),'utf8');
+  const h=harness(async(name,args)=>{
+    if(name==='dev_status')return snapshot({sha:nextSha,runningSha:sha,classification:'frontend-js',phase:'ready',canReturnStable:true,mode:'dev'});
+    if(name==='dev_frontend_bundle'){
+      bundleCalls++;assert.equal(args.expectedSha,nextSha);
+      return {schemaVersion:1,project:'drmBuildManager',sha:nextSha,html,css:'body{color:red}',javascript:source};
+    }
+    throw Error('Unexpected invoke: '+name);
+  });
+  await h.run('pollDev()');
+  await h.run('pollDev()');
+  assert.equal(bundleCalls,1);
+  assert.equal(h.run('devBundleSha'),nextSha);
+  assert.equal(h.run('devReloadPending'),true);
+  assert.equal(h.calls.filter(call=>call.name==='location.assign').length,1);
+  assert.equal(h.calls.find(call=>call.name==='location.assign').args.value,'?dev='+nextSha);
+  assert.equal(h.calls.some(call=>call.name==='start_build'||call.name==='dev_start'||call.name==='dev_frontend_asset'),false);
+});
+
+test('Failed frontend SHA is not retried in a loop and a new SHA is allowed',async()=>{
+  let bundleCalls=0;
+  const h=harness(async(name)=>{
+    if(name==='dev_status')return snapshot({sha:nextSha,runningSha:sha,classification:'frontend-js',phase:'ready',canReturnStable:true,mode:'dev'});
+    if(name==='dev_frontend_bundle'){bundleCalls++;throw Error('unexpected');}
+    throw Error('Unexpected invoke: '+name);
+  });
+  h.context.window.__DBM_DEV_FAILED_SHA__=nextSha;
+  await h.run('pollDev()');
+  assert.equal(bundleCalls,0);
+  assert.equal(h.calls.some(call=>call.name==='location.assign'),false);
+});
+
+test('Studio native controls require an exact canonical origin',()=>{
+  const h=harness(async name=>{throw Error('Unexpected invoke: '+name);});
+  h.run(`active=${JSON.stringify({...project,origin:'https://github.com/dreamkinRU/drmLLMstudio-fork.git'})};renderDev()`);
+  assert.equal(h.get('devNativeRow').hidden,true);
+  h.run(`active=${JSON.stringify({...project,origin:'git@github.com:dreamkinRU/drmLLMstudio.git'})};renderDev()`);
+  assert.equal(h.get('devNativeRow').hidden,false);
+  assert.equal(h.run("isStudioOrigin('https://example.com/dreamkinRU/drmLLMstudio')"),false);
 });
 
 test('Native DEV panel contains required controls and explicit scope limits',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../../portable-next/ui/index.html'),'utf8');
-  for(const id of ['devToggle','devBranch','devSwitch','devState','devRevision','devVersion','devClassification','devOperation','devScope','devActions','devDuration','devRecovery','devEvents']) assert.match(html,new RegExp('id="'+id+'"'));
-  assert.match(html,/Builder DEV · CSS hot apply/);
-  assert.match(html,/JS\/HTML — Core restart, не hot reload/);
-  assert.match(html,/Studio orchestration — отдельный A1, drmLLMstudio#575/);
+  for(const id of ['devToggle','devBranch','devSwitch','devNativeRow','devNativeExe','devState','devRevision','devVersion','devClassification','devOperation','devScope','devActions','devDuration','devRecovery','devEvents']) assert.match(html,new RegExp('id="'+id+'"'));
+  assert.match(html,/Live DEV · Builder и Studio/);
+  assert.match(html,/JS\/HTML — automatic frontend reload без Rust/);
+  assert.match(html,/native Core-revision остаётся pending/);
+  assert.match(html,/dev-runtime\.js/);
 });

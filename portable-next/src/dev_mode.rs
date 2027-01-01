@@ -32,6 +32,7 @@ pub(crate) struct DevSnapshot {
     workspace: String,
     sha: String,
     running_sha: String,
+    published_sha: String,
     remote_sha: String,
     commit_date: String,
     version: Option<String>,
@@ -39,11 +40,25 @@ pub(crate) struct DevSnapshot {
     actions: Vec<String>,
     changed_paths: Vec<String>,
     cache_hit: bool,
+    compile_count: u64,
+    publication_count: u64,
     last_duration_ms: Option<u64>,
     operation: String,
     recovery: Option<String>,
     can_return_stable: bool,
+    endpoint_url: Option<String>,
     events: Vec<DevEvent>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DevFrontendBundle {
+    schema_version: u32,
+    project: String,
+    sha: String,
+    html: String,
+    css: String,
+    javascript: String,
 }
 
 impl Default for DevSnapshot {
@@ -59,6 +74,7 @@ impl Default for DevSnapshot {
             workspace: String::new(),
             sha: String::new(),
             running_sha: String::new(),
+            published_sha: String::new(),
             remote_sha: String::new(),
             commit_date: String::new(),
             version: None,
@@ -66,10 +82,13 @@ impl Default for DevSnapshot {
             actions: vec![],
             changed_paths: vec![],
             cache_hit: false,
+            compile_count: 0,
+            publication_count: 0,
             last_duration_ms: None,
             operation: "Stable".into(),
             recovery: None,
             can_return_stable: false,
+            endpoint_url: None,
             events: vec![],
         }
     }
@@ -101,6 +120,20 @@ struct Session {
     last_duration_ms: Option<u64>,
     operation: String,
     recovery: Option<String>,
+    #[serde(default)]
+    studio_root: Option<PathBuf>,
+    #[serde(default)]
+    studio_executable: Option<PathBuf>,
+    #[serde(default)]
+    studio_runtime_sha256: Option<String>,
+    #[serde(default)]
+    studio_executable_sha256: Option<String>,
+    #[serde(default)]
+    published_sha: Option<String>,
+    #[serde(default)]
+    compile_count: u64,
+    #[serde(default)]
+    publication_count: u64,
     #[serde(skip)]
     native_dev: bool,
     #[serde(skip)]
@@ -126,9 +159,10 @@ impl Session {
             origin: self.origin.clone(),
             branch: self.branch.clone(),
             session_root: self.root.to_string_lossy().into_owned(),
-            workspace: self.current_sha.as_ref().map(|sha| self.workspace(sha).to_string_lossy().into_owned()).unwrap_or_default(),
+            workspace: if self.project == "drmLLMstudio" { self.root.join("source").to_string_lossy().into_owned() } else { self.current_sha.as_ref().map(|sha| self.workspace(sha).to_string_lossy().into_owned()).unwrap_or_default() },
             sha: self.current_sha.clone().unwrap_or_default(),
             running_sha: self.running_sha.clone().unwrap_or_default(),
+            published_sha: self.published_sha.clone().unwrap_or_default(),
             remote_sha: self.tracked_sha.clone().unwrap_or_default(),
             commit_date: self.commit_date.clone(),
             version: self.version.clone(),
@@ -136,10 +170,13 @@ impl Session {
             actions: self.actions.clone(),
             changed_paths: self.changed_paths.clone(),
             cache_hit: self.cache_hit,
+            compile_count: self.compile_count,
+            publication_count: self.publication_count,
             last_duration_ms: self.last_duration_ms,
             operation: self.operation.clone(),
             recovery: self.recovery.clone(),
             can_return_stable: self.native_dev,
+            endpoint_url: None,
             events: self.events.clone(),
         }
     }
@@ -147,8 +184,40 @@ impl Session {
     fn save(&self) -> Result<(), String> { write_json(&self.marker(), self) }
 }
 
+struct CoreRestart {
+    sha: String,
+    key: String,
+    executable: PathBuf,
+}
+
+struct RunningCore {
+    running_sha: Option<String>,
+    last_good_sha: Option<String>,
+    last_good_key: Option<String>,
+}
+
+impl RunningCore {
+    fn capture(session: &Session) -> Self {
+        Self { running_sha: session.running_sha.clone(), last_good_sha: session.last_good_sha.clone(), last_good_key: session.last_good_key.clone() }
+    }
+
+    fn restore(self, session: &mut Session) {
+        session.running_sha = self.running_sha;
+        session.last_good_sha = self.last_good_sha;
+        session.last_good_key = self.last_good_key;
+    }
+}
+
+fn activate_core(session: &mut Session, candidate: &CoreRestart) {
+    session.running_sha = Some(candidate.sha.clone());
+    session.last_good_sha = Some(candidate.sha.clone());
+    session.current_sha = Some(candidate.sha.clone());
+    session.last_good_key = Some(candidate.key.clone());
+}
+
 struct DevInner {
     snapshot: DevSnapshot,
+    studio_endpoint: Option<String>,
     session: Option<Session>,
     cancel: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
@@ -157,7 +226,7 @@ struct DevInner {
 
 impl Default for DevInner {
     fn default() -> Self {
-        Self { snapshot: DevSnapshot::default(), session: None, cancel: None, worker: None, generation: 0 }
+        Self { snapshot: DevSnapshot::default(), studio_endpoint: None, session: None, cancel: None, worker: None, generation: 0 }
     }
 }
 
@@ -193,12 +262,24 @@ struct Revision {
 struct CoreReceipt {
     schema_version: u32,
     key: String,
+    native_key: String,
     source_sha: String,
     tree_sha: String,
+    target: String,
+    toolchain_sha256: String,
     executable_sha256: String,
     executable: String,
     created_at: u64,
     duration_ms: u64,
+}
+
+#[derive(Clone)]
+struct CoreIdentity {
+    key: String,
+    native_key: String,
+    tree: String,
+    target: String,
+    toolchain_sha256: String,
 }
 
 fn now() -> u64 {
@@ -272,7 +353,7 @@ fn valid_branch(branch: &str) -> bool {
     })
 }
 
-fn builder_origin(origin: &str) -> Option<String> {
+fn project_origin(origin: &str) -> Option<(&'static str, String)> {
     let normalized = origin.trim().trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/').to_ascii_lowercase();
     let repository = normalized
         .strip_prefix("https://github.com/")
@@ -280,7 +361,61 @@ fn builder_origin(origin: &str) -> Option<String> {
         .or_else(|| normalized.strip_prefix("ssh://git@github.com/"))
         .or_else(|| normalized.strip_prefix("git@github.com:"))
         .unwrap_or(&normalized);
-    (repository == "dreamkinru/drmbuildmanager").then(|| "https://github.com/dreamkinRU/drmBuildManager.git".into())
+    match repository {
+        "dreamkinru/drmbuildmanager" => Some(("drmBuildManager", "https://github.com/dreamkinRU/drmBuildManager.git".into())),
+        "dreamkinru/drmllmstudio" => Some(("drmLLMstudio", "https://github.com/dreamkinRU/drmLLMstudio.git".into())),
+        _ => None,
+    }
+}
+
+fn studio_runtime_identity(root: &Path) -> Result<String, String> {
+    let mut inputs = BTreeMap::new();
+    for name in [
+        "apps/desktop/dev/live.mjs",
+        "apps/desktop/dev/native.mjs",
+        "apps/desktop/dev/client.js",
+        "apps/desktop/dev/client-core.mjs",
+        "apps/desktop/node_modules/esbuild/package.json",
+    ] {
+        add_input(&mut inputs, root, &root.join(name))?;
+    }
+    let lock = root.join("apps/desktop/package-lock.json");
+    if lock.exists() { add_input(&mut inputs, root, &lock)?; }
+    Ok(build_graph::digest(&serde_json::to_vec(&inputs).map_err(|e| e.to_string())?))
+}
+
+#[derive(Clone, Debug)]
+struct StudioLaunch {
+    root: PathBuf,
+    executable: Option<PathBuf>,
+    runtime_sha256: String,
+    executable_sha256: Option<String>,
+}
+
+fn studio_launch(workspace: &str, native_exe: Option<&str>) -> Result<StudioLaunch, String> {
+    let root = PathBuf::from(workspace).canonicalize().map_err(|e| format!("Studio root: {e}"))?;
+    let script = root.join("apps/desktop/dev/live.mjs").canonicalize().map_err(|e| format!("Studio A1 runtime: {e}"))?;
+    if !script.starts_with(&root) || !script.is_file() { return Err("Studio A1 runtime находится вне trusted root".into()); }
+    let runtime = std::fs::read_to_string(&script).map_err(|e| e.to_string())?;
+    if !["export function ready", "export function follow", "export function serve"].iter().all(|marker| runtime.contains(marker)) {
+        return Err("Trusted Studio runtime не поддерживает A1 session contract v1".into());
+    }
+    let dependency = root.join("apps/desktop/node_modules/esbuild/package.json");
+    if !dependency.is_file() { return Err("В trusted Studio copy отсутствует pinned esbuild; выполните npm ci по docs/DEV_LIVE.md".into()); }
+    let runtime_sha256 = studio_runtime_identity(&root)?;
+    let (executable, executable_sha256) = match native_exe {
+        Some(value) if !value.trim().is_empty() => {
+            if !runtime.contains("dbm-dev-contract-v2") {
+                return Err("Native Studio A1 заблокирован: trusted runtime не объявил dbm-dev-contract-v2 и running-status handoff; ready.json подтверждает публикацию source, но не запущенный EXE".into());
+            }
+            let executable = PathBuf::from(value).canonicalize().map_err(|e| format!("Studio DEV EXE: {e}"))?;
+            if !executable.is_file() { return Err("Studio DEV EXE не является файлом".into()); }
+            let hash = file_sha256(&executable)?;
+            (Some(executable), Some(hash))
+        }
+        _ => (None, None),
+    };
+    Ok(StudioLaunch { root, executable, runtime_sha256, executable_sha256 })
 }
 
 fn classify(paths: &[String], initial: bool) -> &'static str {
@@ -298,11 +433,34 @@ fn classify(paths: &[String], initial: bool) -> &'static str {
             matches!(path, "portable-next/Cargo.toml" | "portable-next/Cargo.lock" | "portable-next/build.rs" | "portable-next/tauri.conf.json")
     };
     if paths.iter().all(|path| css(path) || metadata(path)) && paths.iter().any(|path| css(path)) { return "frontend-css"; }
-    if paths.iter().all(|path| frontend(path) || metadata(path)) && paths.iter().any(|path| frontend(path)) { return "frontend-core"; }
+    if paths.iter().all(|path| frontend(path) || metadata(path)) && paths.iter().any(|path| frontend(path)) {
+        if paths.iter().any(|path| path == "portable-next/ui/index.html") { return "frontend-html"; }
+        if paths.iter().any(|path| path == "portable-next/ui/app.js") { return "frontend-js"; }
+        return "frontend-core";
+    }
     if paths.iter().all(|path| metadata(path)) { return "metadata"; }
     if paths.iter().all(|path| ci(path)) { return "ci"; }
     if paths.iter().all(|path| core(path) || frontend(path) || metadata(path)) && paths.iter().any(|path| core(path)) { return "core"; }
     "full"
+}
+
+fn frontend_classification(paths: &[String]) -> Option<&'static str> {
+    let mut classification = None;
+    for path in paths {
+        let next = match path.as_str() {
+            "portable-next/ui/style.css" => "frontend-css",
+            "portable-next/ui/app.js" => "frontend-js",
+            "portable-next/ui/index.html" => "frontend-html",
+            value if value.starts_with("portable-next/ui/") => return None,
+            _ => continue,
+        };
+        classification = Some(match (classification, next) {
+            (Some("frontend-html"), _) | (_, "frontend-html") => "frontend-html",
+            (Some("frontend-js"), _) | (_, "frontend-js") => "frontend-js",
+            _ => "frontend-css",
+        });
+    }
+    classification
 }
 
 fn actions_for(classification: &str, core_required: bool) -> Vec<String> {
@@ -310,14 +468,17 @@ fn actions_for(classification: &str, core_required: bool) -> Vec<String> {
     match classification {
         "none" => actions.push("Изменений нет; сборка не требуется".into()),
         "frontend-css" => actions.push("Применить CSS без Core-сборки и перезапуска".into()),
-        "frontend-core" => actions.push("HTML/JS: точечная Builder Core-сборка и restart; hot reload без Core не входит в пакет".into()),
+        "frontend-js" => actions.push("JS/CSS: проверенный bundle и автоматическая frontend-перезагрузка без Rust".into()),
+        "frontend-html" => actions.push("HTML/JS/CSS: проверенный bundle и автоматическая frontend-перезагрузка без Rust".into()),
+        "frontend-core" => actions.push("Изменён runtime-загрузчик или другой embedded UI: точечная Builder Core-сборка и restart".into()),
         "metadata" => actions.push("Обновить метаданные без компиляции".into()),
         "ci" => actions.push("Workflow изменён; локальный и тяжёлый CI не запускаются".into()),
+        "external" => actions.push("Реальные входы компиляции не изменились; сборка не требуется".into()),
         "core" => actions.push("Собрать только изменённый Builder Core".into()),
         "full" => actions.push("Неизвестные входы: консервативная сборка Builder Core".into()),
         _ => actions.push("Классификация недоступна".into()),
     }
-    if core_required && classification != "frontend-core" && classification != "core" && classification != "full" {
+    if core_required && !matches!(classification, "frontend-core" | "core" | "full") {
         actions.push("Первый запуск DEV: проверить кэш и подготовить Builder Core".into());
     }
     actions
@@ -348,24 +509,41 @@ fn stable_identity() -> Result<(PathBuf, PathBuf), String> {
 }
 
 impl Session {
-    fn create(workspace: &str, branch: &str, dev_root: PathBuf) -> Result<Self, String> {
+    fn create(workspace: &str, branch: &str, dev_root: PathBuf, native_exe: Option<String>) -> Result<Self, String> {
         if !valid_branch(branch) { return Err("Допустимы только develop и feature/<имя>".into()); }
-        let project = inspect(workspace.to_string())?;
-        let origin = builder_origin(&project.origin).ok_or("Builder DEV принимает только dreamkinRU/drmBuildManager; Studio orchestration отдельна: drmLLMstudio#575")?;
+        let inspected = inspect(workspace.to_string())?;
+        let (project, origin) = project_origin(&inspected.origin).ok_or("DEV принимает только канонические dreamkinRU/drmBuildManager и dreamkinRU/drmLLMstudio")?;
+        let studio = if project == "drmLLMstudio" {
+            Some(studio_launch(&inspected.workspace, native_exe.as_deref())?)
+        } else {
+            if native_exe.as_deref().is_some_and(|value| !value.trim().is_empty()) { return Err("nativeExe предназначен только для Studio A1".into()); }
+            None
+        };
         let (stable_exe, stable_config) = stable_identity()?;
-        Self::create_at("drmBuildManager".into(), origin, branch, dev_root, stable_exe, stable_config)
+        Self::create_at(project.into(), origin, branch, dev_root, stable_exe, stable_config, studio)
     }
 
-    fn create_at(project: String, origin: String, branch: &str, dev_root: PathBuf, stable_exe: PathBuf, stable_config: PathBuf) -> Result<Self, String> {
+    fn create_at(project: String, origin: String, branch: &str, dev_root: PathBuf, stable_exe: PathBuf, stable_config: PathBuf, studio: Option<StudioLaunch>) -> Result<Self, String> {
         if !valid_branch(branch) { return Err("Недопустимая ветка DEV".into()); }
-        if builder_origin(&origin).as_deref() != Some(origin.as_str()) { return Err("Недопустимый origin DEV".into()); }
+        if project_origin(&origin).as_ref().map(|(name, canonical)| (*name, canonical.as_str())) != Some((project.as_str(), origin.as_str())) {
+            return Err("Недопустимый origin DEV".into());
+        }
         let native_dev = std::env::var_os("DBM_DEV_SESSION").is_some();
-        let id = build_graph::digest(format!("{origin}\0{branch}").as_bytes())[..16].to_string();
+        let mut identity = format!("{origin}\0{branch}");
+        if let Some(studio) = &studio {
+            identity.push_str(&format!("\0{}\0{}\0{}", studio.root.display(), studio.runtime_sha256, studio.executable.as_ref().map(|path| path.display().to_string()).unwrap_or_default()));
+        }
+        let id = build_graph::digest(identity.as_bytes())[..16].to_string();
         let root = dev_root.canonicalize().map_err(|e| format!("DEV root: {e}"))?.join(&id);
+        if let Some(studio) = &studio {
+            if studio.root.starts_with(&root) || root.starts_with(&studio.root) { return Err("Trusted Studio copy и DEV session должны быть в разных папках".into()); }
+        }
         if root.join("session.json").is_file() {
             let mut session = Self::load(&root)?;
-            if session.origin != origin || session.branch != branch || session.stable_exe != stable_exe || session.stable_config != stable_config {
-                return Err("Сессия DEV привязана к другому источнику или Stable".into());
+            if session.origin != origin || session.branch != branch || session.stable_exe != stable_exe || session.stable_config != stable_config ||
+                session.studio_root != studio.as_ref().map(|value| value.root.clone()) || session.studio_executable != studio.as_ref().and_then(|value| value.executable.clone()) ||
+                session.studio_runtime_sha256 != studio.as_ref().map(|value| value.runtime_sha256.clone()) || session.studio_executable_sha256 != studio.as_ref().and_then(|value| value.executable_sha256.clone()) {
+                return Err("Сессия DEV привязана к другому источнику, A1 runtime или Stable".into());
             }
             session.native_dev = native_dev;
             session.phase = if session.phase == "stopped" { "starting".into() } else { session.phase.clone() };
@@ -399,6 +577,13 @@ impl Session {
             last_duration_ms: None,
             operation: "Инициализация изолированной сессии".into(),
             recovery: None,
+            studio_root: studio.as_ref().map(|value| value.root.clone()),
+            studio_executable: studio.as_ref().and_then(|value| value.executable.clone()),
+            studio_runtime_sha256: studio.as_ref().map(|value| value.runtime_sha256.clone()),
+            studio_executable_sha256: studio.as_ref().and_then(|value| value.executable_sha256.clone()),
+            published_sha: None,
+            compile_count: 0,
+            publication_count: 0,
             native_dev,
             events: vec![],
         };
@@ -415,7 +600,7 @@ impl Session {
     fn load(root: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(root.join("session.json")).map_err(|e| format!("Чтение сессии DEV: {e}"))?;
         let mut session: Self = serde_json::from_slice(&bytes).map_err(|e| format!("Разбор сессии DEV: {e}"))?;
-        if session.schema_version != 1 || session.id.len() != 16 || !valid_branch(&session.branch) || builder_origin(&session.origin).as_deref() != Some(session.origin.as_str()) {
+        if session.schema_version != 1 || session.id.len() != 16 || !valid_branch(&session.branch) || project_origin(&session.origin).as_ref().map(|(name, canonical)| (*name, canonical.as_str())) != Some((session.project.as_str(), session.origin.as_str())) {
             return Err("Некорректный контракт сессии DEV".into());
         }
         let expected = root.canonicalize().map_err(|e| e.to_string())?;
@@ -428,12 +613,30 @@ impl Session {
         if !stable_exe.is_file() || !stable_config.is_dir() || stable_exe.starts_with(&expected) || stable_config.starts_with(&expected) || session.stable_exe != stable_exe || session.stable_config != stable_config {
             return Err("Идентичность Stable для DEV изменена".into());
         }
+        if session.project == "drmLLMstudio" {
+            let studio_root = session.studio_root.as_ref().ok_or("Studio DEV session не содержит trusted root")?;
+            let native = session.studio_executable.as_ref().map(|path| path.to_string_lossy().into_owned());
+            let launch = studio_launch(&studio_root.to_string_lossy(), native.as_deref())?;
+            if launch.root.starts_with(&expected) || expected.starts_with(&launch.root) || session.studio_runtime_sha256.as_deref() != Some(launch.runtime_sha256.as_str()) || session.studio_executable_sha256 != launch.executable_sha256 {
+                return Err("Trusted Studio A1 runtime или DEV EXE изменён".into());
+            }
+        } else if session.studio_root.is_some() || session.studio_executable.is_some() {
+            return Err("Builder DEV session содержит Studio launch identity".into());
+        }
+        if session.project == "drmLLMstudio" {
+            let recovery = recover_studio_transaction(&mut session)?;
+            if recovery.is_some() { session.recovery = recovery; }
+        }
         session.native_dev = std::env::var_os("DBM_DEV_SESSION").is_some_and(|value| PathBuf::from(value).canonicalize().ok().as_ref() == Some(&expected));
         session.events = read_journal(&session.logs());
         Ok(session)
     }
 
     fn recover(&mut self) -> Result<Option<String>, String> {
+        if self.project == "drmLLMstudio" {
+            let recovered = recover_studio_transaction(self)?;
+            if recovered.is_some() { return Ok(recovered); }
+        }
         if !matches!(self.phase.as_str(), "updating" | "building" | "restarting") { return Ok(None); }
         let _lock = UpdateLock::acquire(self)?;
         let pending = self.tracked_sha.clone();
@@ -455,7 +658,9 @@ fn read_journal(logs: &Path) -> Vec<DevEvent> {
 fn publish(inner: &Arc<Mutex<DevInner>>, session: &Session, generation: u64) {
     if let Ok(mut state) = inner.lock() {
         if state.generation != generation { return; }
+        let endpoint = state.studio_endpoint.clone();
         state.snapshot = session.snapshot();
+        state.snapshot.endpoint_url = endpoint;
         state.session = Some(session.clone());
     }
 }
@@ -516,6 +721,20 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
     if let Some(current) = session.current_sha.clone() {
         clean_worktree(session, &session.workspace(&current), &current)?;
     }
+    if session.project == "drmLLMstudio" {
+        if let Some(published) = session.published_sha.clone() {
+            let workspace = session.workspace(&published);
+            clean_worktree(session, &workspace, &published)?;
+            let source = session.root.join("source");
+            if !source.is_dir() || source_digest(&source)? != source_digest(&workspace)? {
+                return Err("Published Studio source изменён или отсутствует; watch остановлен без замены".into());
+            }
+            let marker = read_studio_marker(session)?;
+            if marker.as_ref().and_then(|value| value.get("state")).and_then(|value| value.as_str()) != Some("ready") || marker.as_ref().and_then(|value| value.get("sha")).and_then(|value| value.as_str()) != Some(published.as_str()) {
+                return Err("Studio ready.json не совпадает с последней good generation".into());
+            }
+        }
+    }
     if previous.as_deref() == Some(target.as_str()) && !initial { return Ok(None); }
     if let Some(old) = &previous {
         if old != &target { git(&repo, &["merge-base", "--is-ancestor", old, &target]).map_err(|_| "Ветка DEV переписана; требуется новая сессия без force".to_string())?; }
@@ -553,7 +772,7 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
 fn verify_frontend(session: &Session, revision: &Revision) -> Result<bool, String> {
     clean_worktree(session, &revision.workspace, &revision.sha)?;
     let mut files = BTreeMap::new();
-    for name in ["index.html", "style.css", "app.js"] {
+    for name in ["index.html", "style.css", "app.js", "dev-runtime.js"] {
         let path = revision.workspace.join("portable-next/ui").join(name);
         let bytes = std::fs::read(&path).map_err(|e| format!("Frontend {name}: {e}"))?;
         files.insert(name.to_string(), build_graph::digest(&bytes));
@@ -575,17 +794,141 @@ fn tool_output(executable: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().into())
 }
 
-fn core_key(_session: &Session, revision: &Revision) -> Result<(String, String, String), String> {
+fn add_input(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let canonical = path.canonicalize().map_err(|e| format!("Compile input {}: {e}", path.display()))?;
+    if !canonical.starts_with(root) { return Err(format!("Compile input вне workspace: {}", path.display())); }
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() { return Err(format!("Compile input не является обычным файлом: {}", path.display())); }
+    let relative = canonical.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+    let bytes = std::fs::read(&canonical).map_err(|e| format!("Compile input {}: {e}", canonical.display()))?;
+    inputs.insert(relative, build_graph::digest(&bytes));
+    Ok(canonical)
+}
+
+fn add_input_tree(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<(), String> {
+    let canonical = path.canonicalize().map_err(|e| format!("Compile input directory {}: {e}", path.display()))?;
+    if !canonical.starts_with(root) || !canonical.is_dir() { return Err(format!("Некорректный compile input directory: {}", path.display())); }
+    let mut entries = std::fs::read_dir(&canonical).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if file_type.is_symlink() { return Err(format!("Symlink в compile inputs: {}", entry.path().display())); }
+        if file_type.is_dir() { add_input_tree(inputs, root, &entry.path())?; }
+        else if file_type.is_file() { add_input(inputs, root, &entry.path())?; }
+        else { return Err(format!("Неподдерживаемый compile input: {}", entry.path().display())); }
+    }
+    Ok(())
+}
+
+fn macro_literals(source: &str, name: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut offset = 0;
+    while let Some(found) = source[offset..].find(name) {
+        let start = offset + found + name.len();
+        offset = start;
+        let Some(after) = source[start..].trim_start().strip_prefix('(') else { continue };
+        let Some(after) = after.trim_start().strip_prefix('"') else { continue };
+        if let Some(end) = after.find('"') {
+            values.push(after[..end].replace("\\\\", "\\"));
+            offset = source.len() - after.len() + end + 1;
+        }
+    }
+    values
+}
+
+fn module_declarations(source: &str) -> Vec<(String, Option<String>)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut modules = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("mod ").or_else(|| trimmed.strip_prefix("pub mod ")).or_else(|| trimmed.strip_prefix("pub(crate) mod "));
+        let Some(rest) = rest else { continue };
+        let Some(identifier) = rest.strip_suffix(';').map(str::trim) else { continue };
+        if identifier.is_empty() || !identifier.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { continue; }
+        let explicit = lines[..index].iter().rev().find(|line| !line.trim().is_empty()).and_then(|line| {
+            let value = line.trim().strip_prefix("#[path = \"")?.strip_suffix("\"]")?;
+            Some(value.to_string())
+        });
+        modules.push((identifier.to_string(), explicit));
+    }
+    modules
+}
+
+fn collect_rust(inputs: &mut BTreeMap<String, String>, seen: &mut std::collections::BTreeSet<PathBuf>, root: &Path, path: &Path) -> Result<(), String> {
+    let canonical = add_input(inputs, root, path)?;
+    if !seen.insert(canonical.clone()) { return Ok(()); }
+    let source = std::fs::read_to_string(&canonical).map_err(|e| format!("Rust input {}: {e}", canonical.display()))?;
+    for name in ["include_bytes!", "include_str!"] {
+        for include in macro_literals(&source, name) {
+            add_input(inputs, root, &canonical.parent().ok_or("Нет каталога Rust input")?.join(include))?;
+        }
+    }
+    let parent = canonical.parent().ok_or("Нет каталога Rust module")?;
+    let stem = canonical.file_stem().and_then(|value| value.to_str()).unwrap_or_default();
+    let crate_root = matches!(canonical.file_name().and_then(|value| value.to_str()), Some("main.rs" | "build.rs" | "mod.rs"));
+    for (identifier, explicit) in module_declarations(&source) {
+        let candidates = if let Some(explicit) = explicit {
+            vec![parent.join(explicit)]
+        } else if crate_root {
+            vec![parent.join(format!("{identifier}.rs")), parent.join(&identifier).join("mod.rs")]
+        } else {
+            vec![parent.join(stem).join(format!("{identifier}.rs")), parent.join(stem).join(&identifier).join("mod.rs")]
+        };
+        let Some(module) = candidates.iter().find(|candidate| candidate.is_file()) else {
+            return Err(format!("Rust module {identifier} не найден рядом с {}", canonical.display()));
+        };
+        collect_rust(inputs, seen, root, module)?;
+    }
+    Ok(())
+}
+
+fn core_inputs(revision: &Revision) -> Result<BTreeMap<String, String>, String> {
+    let root = revision.workspace.canonicalize().map_err(|e| e.to_string())?;
+    let portable = root.join("portable-next");
+    let mut inputs = BTreeMap::new();
+    for name in ["Cargo.toml", "Cargo.lock", "build.rs", "tauri.conf.json"] {
+        add_input(&mut inputs, &root, &portable.join(name))?;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    collect_rust(&mut inputs, &mut seen, &root, &portable.join("src/main.rs"))?;
+    collect_rust(&mut inputs, &mut seen, &root, &portable.join("build.rs"))?;
+    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(portable.join("tauri.conf.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let frontend = config.get("build").and_then(|value| value.get("frontendDist")).and_then(|value| value.as_str()).ok_or("frontendDist отсутствует")?;
+    add_input_tree(&mut inputs, &root, &portable.join(frontend))?;
+    let icons = config.get("bundle").and_then(|value| value.get("icon")).and_then(|value| value.as_array()).ok_or("bundle.icon отсутствует")?;
+    for icon in icons {
+        let icon = icon.as_str().ok_or("Некорректный bundle.icon")?;
+        add_input(&mut inputs, &root, &portable.join(icon))?;
+    }
+    for config in [root.join(".cargo/config.toml"), portable.join(".cargo/config.toml")] {
+        if config.exists() { add_input(&mut inputs, &root, &config)?; }
+    }
+    Ok(inputs)
+}
+
+fn identity_digest(inputs: &BTreeMap<String, String>, target: &str, toolchain_sha256: &str, native_only: bool) -> Result<String, String> {
+    let filtered: BTreeMap<&String, &String> = inputs.iter().filter(|(path, _)| {
+        !native_only || !matches!(path.as_str(), "portable-next/ui/index.html" | "portable-next/ui/app.js" | "portable-next/ui/style.css")
+    }).collect();
+    let bytes = serde_json::to_vec(&("dbm-core-inputs-v2", target, toolchain_sha256, filtered)).map_err(|e| e.to_string())?;
+    Ok(build_graph::digest(&bytes))
+}
+
+fn core_key(_session: &Session, revision: &Revision) -> Result<CoreIdentity, String> {
     let tree = git(&revision.workspace, &["rev-parse", "HEAD^{tree}"])?;
     let rustc = tool_output("rustc", &["-vV"])?;
     let cargo = tool_output("cargo", &["--version"])?;
-    let mut recipe = Vec::new();
-    for name in ["Cargo.toml", "Cargo.lock", "build.rs", "tauri.conf.json"] {
-        recipe.extend(std::fs::read(revision.workspace.join("portable-next").join(name)).map_err(|e| format!("{name}: {e}"))?);
+    let host = rustc.lines().find_map(|line| line.strip_prefix("host: ")).ok_or("rustc host отсутствует")?.to_string();
+    let target = std::env::var("CARGO_BUILD_TARGET").unwrap_or(host);
+    let mut toolchain = format!("{rustc}\n{cargo}\ntarget={target}\nos={}\narch={}", std::env::consts::OS, std::env::consts::ARCH);
+    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTC", "CC", "CXX", "RC", "RC_x86_64_pc_windows_msvc"] {
+        if let Some(value) = std::env::var_os(name) { toolchain.push_str(&format!("\n{name}={}", value.to_string_lossy())); }
     }
-    let key = build_graph::digest(format!("{}\0{}\0{}\0{}", revision.sha, tree, rustc, cargo).as_bytes());
-    let key = build_graph::digest(format!("{key}\0{}", build_graph::digest(&recipe)).as_bytes());
-    Ok((key, tree, format!("{rustc}\n{cargo}")))
+    let toolchain_sha256 = build_graph::digest(toolchain.as_bytes());
+    let inputs = core_inputs(revision)?;
+    let key = identity_digest(&inputs, &target, &toolchain_sha256, false)?;
+    let native_key = identity_digest(&inputs, &target, &toolchain_sha256, true)?;
+    Ok(CoreIdentity { key, native_key, tree, target, toolchain_sha256 })
 }
 
 fn verified_paths(session: &Session, key: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -597,41 +940,42 @@ fn verified_paths(session: &Session, key: &str) -> Result<(PathBuf, PathBuf), St
 
 fn cached_core(session: &Session, revision: &Revision) -> Result<Option<(String, PathBuf, u64)>, String> {
     let started = std::time::Instant::now();
-    let (key, tree, _) = core_key(session, revision)?;
-    let (receipt_path, executable) = verified_paths(session, &key)?;
+    let identity = core_key(session, revision)?;
+    let (receipt_path, executable) = verified_paths(session, &identity.key)?;
     if !receipt_path.is_file() { return Ok(None); }
     let receipt: CoreReceipt = serde_json::from_slice(&std::fs::read(&receipt_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let expected_name = format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX);
-    if receipt.schema_version != 1 || receipt.key != key || receipt.source_sha != revision.sha || receipt.tree_sha != tree || receipt.executable != expected_name {
+    if receipt.schema_version != 2 || receipt.key != identity.key || receipt.native_key != identity.native_key || receipt.target != identity.target || receipt.toolchain_sha256 != identity.toolchain_sha256 || receipt.executable != expected_name {
         return Err("Core cache receipt относится к другому входу".into());
     }
     clean_worktree(session, &revision.workspace, &revision.sha)?;
     let actual = file_sha256(&executable)?;
     if actual != receipt.executable_sha256 { return Err("SHA-256 кэшированного Core EXE не совпадает; кэш не принят".into()); }
-    Ok(Some((key, executable, started.elapsed().as_millis() as u64)))
+    Ok(Some((identity.key, executable, started.elapsed().as_millis() as u64)))
 }
 
-fn existing_core(session: &Session) -> Result<(PathBuf, u64), String> {
+fn existing_core(session: &Session, revision: &Revision) -> Result<(String, PathBuf, u64), String> {
     let started = std::time::Instant::now();
-    let sha = session.running_sha.as_ref().ok_or("Нет running SHA для DEV")?;
+    let running_sha = session.running_sha.as_ref().ok_or("Нет running SHA для DEV")?;
     let key = session.last_good_key.as_ref().ok_or("Нет ключа verified Core")?;
     let (receipt_path, executable) = verified_paths(session, key)?;
     let receipt: CoreReceipt = serde_json::from_slice(&std::fs::read(&receipt_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let workspace = session.workspace(sha);
-    let tree = git(&workspace, &["rev-parse", "HEAD^{tree}"])?;
+    let running_workspace = session.workspace(running_sha);
+    clean_worktree(session, &running_workspace, running_sha)?;
+    clean_worktree(session, &revision.workspace, &revision.sha)?;
+    let identity = core_key(session, revision)?;
     let expected_name = format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX);
-    if receipt.schema_version != 1 || receipt.key != key.as_str() || receipt.source_sha != sha.as_str() || receipt.tree_sha != tree || receipt.executable != expected_name {
-        return Err("Verified Core относится к другой ревизии".into());
+    if receipt.schema_version != 2 || receipt.key != key.as_str() || receipt.native_key != identity.native_key || receipt.target != identity.target || receipt.toolchain_sha256 != identity.toolchain_sha256 || receipt.executable != expected_name {
+        return Err("Verified Core относится к другим native inputs".into());
     }
-    clean_worktree(session, &workspace, sha)?;
     if file_sha256(&executable)? != receipt.executable_sha256 { return Err("SHA-256 verified Core не совпадает".into()); }
-    Ok((executable, started.elapsed().as_millis() as u64))
+    Ok((key.clone(), executable, started.elapsed().as_millis() as u64))
 }
 
-fn run_core_build(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, cancel: &AtomicBool) -> Result<(String, PathBuf, u64), String> {
+fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, cancel: &AtomicBool) -> Result<(String, PathBuf, u64), String> {
     let started = std::time::Instant::now();
-    let (key, tree, _) = core_key(session, revision)?;
-    let (receipt_path, verified_exe) = verified_paths(session, &key)?;
+    let identity = core_key(session, revision)?;
+    let (receipt_path, verified_exe) = verified_paths(session, &identity.key)?;
     let target = session.cache().join("target");
     std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(session.logs()).map_err(|e| e.to_string())?;
@@ -648,6 +992,8 @@ fn run_core_build(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session:
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     session.phase = "building".into();
     session.operation = "Core: cargo build --release --locked".into();
+    session.compile_count = session.compile_count.saturating_add(1);
+    session.save()?;
     publish(inner, session, generation);
     record(app, inner, session, generation, "build", format!("Core build started · {}", revision.sha), None);
     #[cfg(windows)]
@@ -679,7 +1025,10 @@ fn run_core_build(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session:
     err_result.map_err(|e| format!("Журнал Core stderr: {e}"))?;
     if !status.success() { return Err(format!("Core build завершился с ошибкой. Журнал: {}", log_path.display())); }
     clean_worktree(session, &revision.workspace, &revision.sha)?;
-    if git(&revision.workspace, &["rev-parse", "HEAD^{tree}"])? != tree { return Err("Дерево исходников изменилось во время Core build".into()); }
+    let verified_identity = core_key(session, revision)?;
+    if verified_identity.key != identity.key || verified_identity.native_key != identity.native_key || verified_identity.toolchain_sha256 != identity.toolchain_sha256 {
+        return Err("Реальные входы изменились во время Core build".into());
+    }
     let built = target.join("release").join(format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX));
     let hash = file_sha256(&built)?;
     let directory = verified_exe.parent().ok_or("Нет каталога verified Core")?;
@@ -689,10 +1038,10 @@ fn run_core_build(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session:
     if file_sha256(&temporary)? != hash { let _ = std::fs::remove_file(&temporary); return Err("Копия Core EXE не прошла SHA-256".into()); }
     std::fs::rename(&temporary, &verified_exe).map_err(|e| format!("Сохранение verified Core: {e}"))?;
     let duration_ms = started.elapsed().as_millis() as u64;
-    let receipt = CoreReceipt { schema_version: 1, key: key.clone(), source_sha: revision.sha.clone(), tree_sha: tree, executable_sha256: hash, executable: format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX), created_at: now(), duration_ms };
+    let receipt = CoreReceipt { schema_version: 2, key: identity.key.clone(), native_key: identity.native_key.clone(), source_sha: revision.sha.clone(), tree_sha: identity.tree.clone(), target: identity.target.clone(), toolchain_sha256: identity.toolchain_sha256.clone(), executable_sha256: hash, executable: format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX), created_at: now(), duration_ms };
     write_json(&receipt_path, &receipt)?;
     record(app, inner, session, generation, "cache", format!("Core EXE сохранён с проверенным SHA-256 · {}", verified_exe.display()), Some(duration_ms));
-    Ok((key, verified_exe, duration_ms))
+    Ok((identity.key, verified_exe, duration_ms))
 }
 
 fn health_file(session: &Session) -> Result<PathBuf, String> {
@@ -772,41 +1121,49 @@ fn rollback_child(child: &mut std::process::Child, health: &Path) {
     let _ = std::fs::remove_file(health);
 }
 
-fn restart_dev(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, executable: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    restart_dev_with_spawn(app, inner, session, generation, cancel, |session| spawn_with_health(session, executable, true))
+fn restart_dev(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, candidate: &CoreRestart, cancel: &AtomicBool) -> Result<(), String> {
+    restart_dev_with_spawn(app, inner, session, generation, candidate, cancel, |session| spawn_with_health(session, &candidate.executable, true))
 }
 
-fn restart_dev_with_spawn<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, cancel: &AtomicBool, spawn: impl FnOnce(&Session) -> Result<(std::process::Child, PathBuf), String>) -> Result<(), String> {
-    let sha = session.running_sha.clone().ok_or("Нет подтверждённого running SHA")?;
-    let workspace = session.workspace(&sha);
-    clean_worktree(session, &workspace, &sha)?;
-    session.phase = "restarting".into();
-    session.operation = "Безопасный restart: ожидание health ack".into();
-    session.save()?;
-    publish(inner, session, generation);
-    let (mut child, health) = spawn(session)?;
-    match wait_for_health(&mut child, &health, cancel) {
-        Ok(()) => {
-            session.phase = "ready".into();
-            session.operation = "DEV health ack получен; отслеживание GitHub продолжено".into();
-            if let Err(error) = session.save() {
-                rollback_child(&mut child, &health);
-                return Err(format!("Сохранение состояния после health ack: {error}"));
+fn restart_dev_with_spawn<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, candidate: &CoreRestart, cancel: &AtomicBool, spawn: impl FnOnce(&Session) -> Result<(std::process::Child, PathBuf), String>) -> Result<(), String> {
+    let previous = RunningCore::capture(session);
+    let result = (|| -> Result<(), String> {
+        let workspace = session.workspace(&candidate.sha);
+        clean_worktree(session, &workspace, &candidate.sha)?;
+        session.phase = "restarting".into();
+        session.operation = "Безопасный restart: ожидание health ack".into();
+        session.save()?;
+        publish(inner, session, generation);
+        let (mut child, health) = spawn(session)?;
+        match wait_for_health(&mut child, &health, cancel) {
+            Ok(()) => {
+                activate_core(session, candidate);
+                session.phase = "ready".into();
+                session.operation = "DEV health ack получен; отслеживание GitHub продолжено".into();
+                if let Err(error) = session.save() {
+                    rollback_child(&mut child, &health);
+                    return Err(format!("Сохранение состояния после health ack: {error}"));
+                }
+                record(app, inner, session, generation, "restart", format!("DEV health ack получен · PID {}", child.id()), None);
+                app.exit_app(0);
+                Ok(())
             }
-            record(app, inner, session, generation, "restart", format!("DEV health ack получен · PID {}", child.id()), None);
-            app.exit_app(0);
-            Ok(())
+            Err(error) => {
+                rollback_child(&mut child, &health);
+                Err(error)
+            }
         }
-        Err(error) => {
-            rollback_child(&mut child, &health);
-            session.phase = if session.last_good_sha.is_some() { "ready".into() } else { "failed".into() };
-            session.operation = "Предыдущий DEV сохранён; restart не выполнен".into();
-            session.recovery = Some(error.clone());
-            session.save()?;
-            record(app, inner, session, generation, "recovery", format!("Restart отклонён; предыдущая версия сохранена: {error}"), None);
-            Err(error)
-        }
+    })();
+    if let Err(error) = result {
+        previous.restore(session);
+        session.phase = if session.running_sha.is_some() { "ready".into() } else { "failed".into() };
+        session.operation = if session.running_sha.is_some() { "Предыдущий DEV сохранён; restart не выполнен".into() } else { "DEV не запущен; restart не выполнен".into() };
+        session.recovery = Some(error.clone());
+        session.save()?;
+        record(app, inner, session, generation, "recovery", format!("Restart отклонён; предыдущая версия сохранена: {error}"), None);
+        return Err(error);
     }
+    Ok(())
 }
 
 fn return_stable(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, cancel: &AtomicBool) -> Result<(), String> {
@@ -840,23 +1197,373 @@ fn return_stable_with_spawn<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevIn
     }
 }
 
-fn process_once(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, initial: bool, cancel: &AtomicBool) -> Result<bool, String> {
+fn studio_path_kind(path: &str) -> &'static str {
+    if path.starts_with("docs/") || path.starts_with("tests/") || path.starts_with("tools/") || path.starts_with(".github/") || path.starts_with("release/") || matches!(path, "AGENTS.md" | "README.md" | "ROADMAP.md") { return "metadata"; }
+    if path.starts_with("apps/desktop/src/") || path.starts_with("packages/visual/") || matches!(path, "apps/desktop/dev/main.tsx" | "apps/desktop/dev/fixture.ts" | "apps/desktop/dev/native-services.ts" | "apps/desktop/dev/tsconfig.json" | "apps/desktop/package.json" | "apps/desktop/package-lock.json" | "apps/desktop/tsconfig.json") { return "frontend"; }
+    if path.starts_with("apps/desktop/dev/") { return "runtime"; }
+    "native"
+}
+
+#[cfg(test)]
+fn studio_classification(paths: &[String], initial: bool) -> &'static str {
+    if paths.is_empty() { return "none"; }
+    if initial { return "frontend"; }
+    let kinds: Vec<&str> = paths.iter().map(|path| studio_path_kind(path)).collect();
+    if kinds.contains(&"native") { return "studio-native-pending"; }
+    if kinds.contains(&"runtime") { return "studio-runtime-pending"; }
+    if kinds.contains(&"frontend") { return "frontend"; }
+    if kinds.iter().all(|kind| *kind == "metadata") { return "metadata"; }
+    "studio-native-pending"
+}
+
+fn studio_inputs_key(files: &BTreeMap<String, String>, kinds: &[&str]) -> Result<String, String> {
+    let filtered: BTreeMap<&String, &String> = files.iter().filter(|(path, _)| kinds.contains(&studio_path_kind(path))).collect();
+    Ok(build_graph::digest(&serde_json::to_vec(&filtered).map_err(|e| e.to_string())?))
+}
+
+fn source_digest(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    fn walk(root: &Path, directory: &Path, files: &mut BTreeMap<String, String>) -> Result<(), String> {
+        let mut entries = std::fs::read_dir(directory).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let relative = entry.path().strip_prefix(root).map_err(|e| e.to_string())?.to_path_buf();
+            if relative == Path::new(".git") { continue; }
+            let file_type = entry.file_type().map_err(|e| e.to_string())?;
+            if file_type.is_symlink() { return Err(format!("Symlink в Studio source: {}", entry.path().display())); }
+            if file_type.is_dir() { walk(root, &entry.path(), files)?; }
+            else if file_type.is_file() {
+                let canonical = entry.path().canonicalize().map_err(|e| e.to_string())?;
+                let name = relative.to_string_lossy().replace('\\', "/");
+                files.insert(name, file_sha256(&canonical)?);
+            } else { return Err(format!("Неподдерживаемый Studio source entry: {}", entry.path().display())); }
+        }
+        Ok(())
+    }
+    let canonical = root.canonicalize().map_err(|e| format!("Studio source {}: {e}", root.display()))?;
+    if !canonical.is_dir() { return Err(format!("Studio source не является каталогом: {}", root.display())); }
+    let mut files = BTreeMap::new();
+    walk(&canonical, &canonical, &mut files)?;
+    Ok(files)
+}
+
+fn copy_source(source: &Path, destination: &Path) -> Result<(), String> {
+    fn copy(root: &Path, source: &Path, destination: &Path) -> Result<(), String> {
+        for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let relative = entry.path().strip_prefix(root).map_err(|e| e.to_string())?.to_path_buf();
+            if relative == Path::new(".git") { continue; }
+            let file_type = entry.file_type().map_err(|e| e.to_string())?;
+            if file_type.is_symlink() { return Err(format!("Symlink в Studio source: {}", entry.path().display())); }
+            let target = destination.join(&relative);
+            if file_type.is_dir() {
+                std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                copy(root, &entry.path(), destination)?;
+            } else if file_type.is_file() {
+                if let Some(parent) = target.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+                std::fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
+            } else { return Err(format!("Неподдерживаемый Studio source entry: {}", entry.path().display())); }
+        }
+        Ok(())
+    }
+    if destination.exists() { return Err(format!("Studio staging уже существует: {}", destination.display())); }
+    std::fs::create_dir(destination).map_err(|e| e.to_string())?;
+    copy(source, source, destination)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StudioTransaction {
+    previous_sha: Option<String>,
+    target_sha: String,
+    previous_marker: Option<serde_json::Value>,
+    previous_publication_count: u64,
+    backup: String,
+    staging: String,
+}
+
+fn studio_transaction_path(session: &Session) -> PathBuf { session.root.join("studio-transaction.json") }
+
+fn studio_marker(session: &Session, sha: &str, state: &str) -> Result<serde_json::Value, String> {
+    let config = std::fs::read(session.repo().join("config")).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({"project":"drmLLMstudio","branch":session.branch,"sha":sha,"state":state,"origin":session.origin,"configSha256":build_graph::digest(&config)}))
+}
+
+fn read_studio_marker(session: &Session) -> Result<Option<serde_json::Value>, String> {
+    let path = session.root.join("ready.json");
+    if !path.exists() { return Ok(None); }
+    Ok(Some(serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?))
+}
+
+fn transaction_directory(session: &Session, name: &str) -> Result<PathBuf, String> {
+    let path = Path::new(name);
+    if path.components().count() != 1 || !name.starts_with(".studio-") { return Err("Некорректный путь Studio transaction".into()); }
+    Ok(session.root.join(path))
+}
+
+fn valid_revision_option(value: &Option<String>) -> bool {
+    value.as_ref().is_none_or(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+}
+
+fn recover_studio_transaction(session: &mut Session) -> Result<Option<String>, String> {
+    let path = studio_transaction_path(session);
+    if !path.is_file() { return Ok(None); }
+    let transaction: StudioTransaction = serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if !valid_revision_option(&transaction.previous_sha) || !valid_revision_option(&Some(transaction.target_sha.clone())) {
+        return Err("Некорректный SHA в Studio transaction".into());
+    }
+    let backup = transaction_directory(session, &transaction.backup)?;
+    let staging = transaction_directory(session, &transaction.staging)?;
+    let source = session.root.join("source");
+    let ready = session.root.join("ready.json");
+    let target_workspace = session.workspace(&transaction.target_sha);
+    let target = (|| -> Result<BTreeMap<String, String>, String> {
+        clean_worktree(session, &target_workspace, &transaction.target_sha)?;
+        source_digest(&target_workspace)
+    })();
+    let marker = read_studio_marker(session)?;
+    let source_files = if source.is_dir() { Some(source_digest(&source)?) } else { None };
+    let completed = target.as_ref().is_ok_and(|expected| source_files.as_ref() == Some(expected)) && marker.as_ref().is_some_and(|value| {
+        value.get("state").and_then(|value| value.as_str()) == Some("ready") && value.get("sha").and_then(|value| value.as_str()) == Some(transaction.target_sha.as_str())
+    });
+    if completed {
+        session.published_sha = Some(transaction.target_sha.clone());
+        session.running_sha = Some(transaction.target_sha.clone());
+        session.last_good_sha = Some(transaction.target_sha.clone());
+        session.current_sha = Some(transaction.target_sha.clone());
+        session.tracked_sha = Some(transaction.target_sha.clone());
+        session.publication_count = transaction.previous_publication_count.saturating_add(1);
+        session.phase = "ready".into();
+        session.recovery = Some(format!("Завершена подтверждённая Studio publication {}", transaction.target_sha));
+        let _ = std::fs::remove_file(&path);
+        if backup.exists() { let _ = std::fs::remove_dir_all(&backup); }
+        if staging.exists() { let _ = std::fs::remove_dir_all(&staging); }
+        session.save()?;
+        return Ok(session.recovery.clone());
+    }
+
+    let previous_files = match &transaction.previous_sha {
+        Some(sha) => {
+            let workspace = session.workspace(sha);
+            clean_worktree(session, &workspace, sha)?;
+            Some(source_digest(&workspace)?)
+        }
+        None => None,
+    };
+    let source_is_previous = source_files.as_ref().is_some() && source_files == previous_files;
+    if source.exists() && !source_is_previous {
+        let preserved = session.logs().join(format!("recovered-studio-{}", nonce()));
+        std::fs::create_dir_all(&preserved).map_err(|e| e.to_string())?;
+        std::fs::rename(&source, preserved.join("source")).map_err(|e| format!("Сохранение pending Studio source: {e}"))?;
+    }
+    if backup.exists() {
+        if source.exists() {
+            let preserved = session.logs().join(format!("recovered-studio-backup-{}", nonce()));
+            std::fs::rename(&backup, preserved).map_err(|e| e.to_string())?;
+        } else {
+            std::fs::rename(&backup, &source).map_err(|e| format!("Восстановление Studio source: {e}"))?;
+        }
+    }
+    if let Some(previous) = &transaction.previous_marker {
+        write_json(&ready, previous)?;
+    } else if ready.exists() {
+        std::fs::remove_file(&ready).map_err(|e| e.to_string())?;
+    }
+    if transaction.previous_sha.is_some() && !source.is_dir() { return Err("Previous Studio source не восстановлен; transaction сохранён".into()); }
+    session.published_sha = transaction.previous_sha.clone();
+    session.running_sha = transaction.previous_sha.clone();
+    session.last_good_sha = transaction.previous_sha.clone();
+    session.current_sha = transaction.previous_sha.clone();
+    session.tracked_sha = transaction.previous_sha.clone();
+    session.publication_count = transaction.previous_publication_count;
+    session.phase = if transaction.previous_sha.is_some() { "ready".into() } else { "starting".into() };
+    session.recovery = Some(format!("Studio publication {} откачена; pending source сохранён", transaction.target_sha));
+    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    session.save()?;
+    Ok(session.recovery.clone())
+}
+
+fn publish_studio_source(session: &mut Session, revision: &Revision) -> Result<(), String> {
+    clean_worktree(session, &revision.workspace, &revision.sha)?;
+    let expected = source_digest(&revision.workspace)?;
+    let source = session.root.join("source");
+    let ready = session.root.join("ready.json");
+    let previous_sha = session.published_sha.clone();
+    let previous_marker = read_studio_marker(session)?;
+    if source.exists() {
+        let previous = previous_sha.as_ref().ok_or("Studio source существует без published SHA")?;
+        let workspace = session.workspace(previous);
+        clean_worktree(session, &workspace, previous)?;
+        if source_digest(&source)? != source_digest(&workspace)? { return Err("Published Studio source изменён; замена заблокирована".into()); }
+        if previous_marker.as_ref().and_then(|value| value.get("sha")).and_then(|value| value.as_str()) != Some(previous.as_str()) {
+            return Err("ready.json не совпадает с published Studio SHA".into());
+        }
+    } else if previous_sha.is_some() {
+        return Err("Published Studio source отсутствует".into());
+    }
+    let nonce = nonce();
+    let staging = session.root.join(format!(".studio-staging-{nonce}"));
+    let backup = session.root.join(format!(".studio-backup-{nonce}"));
+    copy_source(&revision.workspace, &staging)?;
+    if source_digest(&staging)? != expected { return Err("Studio staging digest не совпадает с worktree".into()); }
+    let transaction = StudioTransaction { previous_sha: previous_sha.clone(), target_sha: revision.sha.clone(), previous_marker: previous_marker.clone(), previous_publication_count: session.publication_count, backup: backup.file_name().unwrap().to_string_lossy().into_owned(), staging: staging.file_name().unwrap().to_string_lossy().into_owned() };
+    let transaction_path = studio_transaction_path(session);
+    write_json(&transaction_path, &transaction)?;
+    let result = (|| -> Result<(), String> {
+        write_json(&ready, &studio_marker(session, &revision.sha, "updating")?)?;
+        if source.exists() { std::fs::rename(&source, &backup).map_err(|e| format!("Сохранение previous Studio source: {e}"))?; }
+        if let Err(error) = std::fs::rename(&staging, &source) {
+            if backup.exists() && !source.exists() { let _ = std::fs::rename(&backup, &source); }
+            return Err(format!("Установка Studio source: {error}"));
+        }
+        write_json(&ready, &studio_marker(session, &revision.sha, "ready")?)?;
+        if source_digest(&source)? != expected { return Err("Studio source изменился во время publication".into()); }
+        session.published_sha = Some(revision.sha.clone());
+        session.running_sha = Some(revision.sha.clone());
+        session.last_good_sha = Some(revision.sha.clone());
+        session.current_sha = Some(revision.sha.clone());
+        session.publication_count = transaction.previous_publication_count.saturating_add(1);
+        session.phase = "ready".into();
+        session.save()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let recovery = recover_studio_transaction(session);
+        return match recovery {
+            Ok(_) => Err(error),
+            Err(recovery_error) => Err(format!("{error}; recovery: {recovery_error}")),
+        };
+    }
+    let _ = std::fs::remove_file(&transaction_path);
+    if backup.exists() { let _ = std::fs::remove_dir_all(&backup); }
+    if staging.exists() { let _ = std::fs::remove_dir_all(&staging); }
+    Ok(())
+}
+
+fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, initial: bool, started: std::time::Instant) -> Result<bool, String> {
+    let already_processed = initial && session.published_sha.as_deref() == Some(revision.sha.as_str());
+    let target_files = source_digest(&revision.workspace)?;
+    let previous_files = match &session.published_sha {
+        Some(sha) => source_digest(&session.workspace(sha))?,
+        None => BTreeMap::new(),
+    };
+    let native_changed = studio_inputs_key(&target_files, &["native"])? != studio_inputs_key(&previous_files, &["native"])?;
+    let runtime_changed = studio_inputs_key(&target_files, &["runtime"])? != studio_inputs_key(&previous_files, &["runtime"])?;
+    let frontend_changed = studio_inputs_key(&target_files, &["frontend"])? != studio_inputs_key(&previous_files, &["frontend"])?;
+    let classification = if already_processed {
+        session.classification.as_str()
+    } else if session.published_sha.is_none() {
+        "frontend"
+    } else if native_changed {
+        "studio-native-pending"
+    } else if runtime_changed {
+        "studio-runtime-pending"
+    } else if frontend_changed {
+        "frontend"
+    } else {
+        "metadata"
+    };
+    let classification = match classification {
+        "frontend" => "frontend",
+        "metadata" => "metadata",
+        "none" => "none",
+        "studio-runtime-pending" => "studio-runtime-pending",
+        _ => "studio-native-pending",
+    };
+    session.commit_date = revision.commit_date.clone();
+    session.version = revision.version.clone();
+    session.classification = classification.into();
+    session.changed_paths = revision.changed_paths.iter().take(50).cloned().collect();
+    session.cache_hit = false;
+    session.recovery = None;
+    session.actions = match classification {
+        "frontend" => vec!["Publish checked source to Studio A1; esbuild/HMR без Rust Core".into()],
+        "metadata" => vec!["Metadata получена; ready generation A1 не меняется и esbuild не запускается".into()],
+        "none" => vec!["Изменений нет".into()],
+        "studio-runtime-pending" => vec!["A1 runtime изменён; текущая ready generation сохранена до explicit supervisor handoff".into()],
+        _ => vec!["Studio Core/shell изменён; revision pending до явного A1 contract v2, verified new EXE и running-status handoff".into()],
+    };
+    if already_processed {
+        session.phase = "ready".into();
+        session.operation = "Studio A1 generation уже опубликована; отслеживание GitHub".into();
+        session.last_duration_ms = Some(started.elapsed().as_millis() as u64);
+        session.save()?;
+        publish(inner, session, generation);
+        return Ok(false);
+    }
+    let branch = session.branch.clone();
+    record(app, inner, session, generation, "revision", format!("{} · {} · {}", revision.sha, classification, branch), Some(started.elapsed().as_millis() as u64));
+    match classification {
+        "frontend" => {
+            publish_studio_source(session, revision)?;
+            session.operation = "Studio source опубликован; A1 выполняет адресный frontend build/HMR".into();
+            session.phase = "ready".into();
+        }
+        "metadata" | "none" => {
+            session.operation = "Studio metadata получена; опубликованная A1 generation и compilation counters не изменены".into();
+            session.phase = "ready".into();
+        }
+        "studio-runtime-pending" => {
+            session.operation = "Studio A1 runtime revision pending; last-good source остаётся опубликованным".into();
+            session.phase = "pending".into();
+            session.recovery = Some("Runtime handoff не выполнен; pending SHA и last-good source сохранены".into());
+        }
+        _ => {
+            session.operation = "Studio Core/shell revision pending; старый EXE не перезапускается как будто он новый".into();
+            session.phase = "pending".into();
+            session.recovery = Some("Требуется явный A1 contract v2 с verified build и running-status handoff; last-good source сохранён".into());
+        }
+    }
+    session.last_duration_ms = Some(started.elapsed().as_millis() as u64);
+    session.save()?;
+    let operation = session.operation.clone();
+    let duration = session.last_duration_ms;
+    record(app, inner, session, generation, if classification == "frontend" { "frontend" } else { "studio" }, operation, duration);
+    Ok(false)
+}
+
+fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, initial: bool, cancel: &AtomicBool) -> Result<Option<CoreRestart>, String> {
     let started = std::time::Instant::now();
     let Some(revision) = fetch_revision(session, initial, cancel)? else {
-        if session.phase != "failed" { session.phase = "ready".into(); session.operation = "Отслеживание GitHub · интервал 8 с".into(); publish(inner, session, generation); }
-        return Ok(false);
+        if !matches!(session.phase.as_str(), "failed" | "pending") { session.phase = "ready".into(); session.operation = "Отслеживание GitHub · интервал 8 с".into(); publish(inner, session, generation); }
+        return Ok(None);
     };
+    if session.project == "drmLLMstudio" {
+        return process_studio_revision(app, inner, session, generation, &revision, initial, started).map(|_| None);
+    }
     let already_processed = initial && session.last_good_sha.as_deref() == Some(revision.sha.as_str());
+    let target_identity = core_key(session, &revision)?;
+    let native_changed = if already_processed {
+        false
+    } else if let Some(running) = session.running_sha.clone() {
+        let workspace = session.workspace(&running);
+        clean_worktree(session, &workspace, &running)?;
+        let running_revision = Revision { sha: running, previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![] };
+        core_key(session, &running_revision)?.native_key != target_identity.native_key
+    } else {
+        true
+    };
+    let path_classification = classify(&revision.changed_paths, revision.previous.is_none());
     let classification = if already_processed {
-        if session.classification == "frontend-css" { "frontend-css" } else { "none" }
+        match session.classification.as_str() {
+            "frontend-css" => "frontend-css",
+            "frontend-js" => "frontend-js",
+            "frontend-html" => "frontend-html",
+            "frontend-core" => "frontend-core",
+            "metadata" => "metadata",
+            "ci" => "ci",
+            "external" => "external",
+            "core" => "core",
+            "full" => "full",
+            _ => "none",
+        }
+    } else if !native_changed && session.running_sha.is_some() {
+        frontend_classification(&revision.changed_paths).unwrap_or_else(|| {
+            if matches!(path_classification, "metadata" | "ci" | "none") { path_classification } else { "external" }
+        })
     } else {
-        classify(&revision.changed_paths, revision.previous.is_none())
+        path_classification
     };
-    let core_required = if already_processed { false } else if initial {
-        session.running_sha.is_none() || matches!(classification, "frontend-core" | "core" | "full")
-    } else {
-        matches!(classification, "frontend-core" | "core" | "full")
-    };
+    let core_required = !already_processed && (session.running_sha.is_none() || native_changed);
     session.commit_date = revision.commit_date.clone();
     session.version = revision.version.clone();
     session.classification = classification.into();
@@ -870,7 +1577,7 @@ fn process_once(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &
     let branch = session.branch.clone();
     record(app, inner, session, generation, "revision", format!("{} · {} · {}", revision.sha, classification, branch), Some(started.elapsed().as_millis() as u64));
     verify_frontend(session, &revision)?;
-    let mut restart = false;
+    let mut restart = None;
     if core_required {
         let cached = cached_core(session, &revision)?;
         let (key, executable, duration_ms) = match cached {
@@ -882,34 +1589,227 @@ fn process_once(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &
             }
             None => run_core_build(app, inner, session, generation, &revision, cancel)?,
         };
-        session.running_sha = Some(revision.sha.clone());
-        session.last_good_key = Some(key);
         session.last_duration_ms = Some(duration_ms);
-        restart = true;
         session.actions.push(format!("Verified Core: {}", executable.display()));
+        restart = Some(CoreRestart { sha: revision.sha.clone(), key, executable });
     } else if initial && !session.native_dev && session.running_sha.is_some() {
-        let (executable, duration_ms) = existing_core(session)?;
+        let (key, executable, duration_ms) = existing_core(session, &revision)?;
         session.cache_hit = true;
         session.last_duration_ms = Some(duration_ms);
         session.actions.push("Повторный вход DEV: существующий verified Core проверен без компиляции".into());
         session.actions.push(format!("Verified Core: {}", executable.display()));
-        restart = true;
+        restart = Some(CoreRestart { sha: revision.sha.clone(), key, executable });
         record(app, inner, session, generation, "cache", "Повторный вход DEV использует проверенный Core cache".into(), Some(duration_ms));
     }
     session.current_sha = Some(revision.sha.clone());
-    session.last_good_sha = Some(revision.sha.clone());
+    if restart.is_none() { session.last_good_sha = Some(revision.sha.clone()); }
     session.phase = "ready".into();
-    session.operation = if restart { "Core готов; безопасный restart".into() } else { "Отслеживание GitHub · интервал 8 с".into() };
+    session.operation = if restart.is_some() { "Core готов; безопасный restart".into() } else { "Отслеживание GitHub · интервал 8 с".into() };
     session.last_duration_ms = Some(started.elapsed().as_millis() as u64);
     session.save()?;
     let operation = session.operation.clone();
     let duration_ms = session.last_duration_ms;
-    record(app, inner, session, generation, if restart { "restart" } else { "frontend" }, operation, duration_ms);
+    record(app, inner, session, generation, if restart.is_some() { "restart" } else { "frontend" }, operation, duration_ms);
     Ok(restart)
+}
+
+struct StudioChild {
+    child: std::process::Child,
+    #[cfg(windows)]
+    job: process_tree::Job,
+    output: std::sync::mpsc::Receiver<String>,
+    readers: Vec<JoinHandle<()>>,
+    started: std::time::Instant,
+}
+
+impl Drop for StudioChild {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = self.job.terminate();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for reader in self.readers.drain(..) { let _ = reader.join(); }
+    }
+}
+
+#[derive(Default)]
+struct StudioRuntime {
+    child: Option<StudioChild>,
+    restart_at: Option<std::time::Instant>,
+    attempts: u32,
+}
+
+fn studio_endpoint(line: &str) -> Option<String> {
+    let value = line.trim();
+    let rest = value.strip_prefix("http://127.0.0.1:").or_else(|| value.strip_prefix("http://[::1]:"))?;
+    let (port, prefix) = rest.split_once('/')?;
+    let bytes = prefix.as_bytes();
+    if port.parse::<u16>().ok().is_none_or(|port| port == 0) || bytes.len() != 33 || bytes[32] != b'/' || !bytes[..32].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn studio_log_message(line: &str) -> String {
+    let lower = line.to_lowercase();
+    if ["token", "secret", "authorization", "password", "api key", "api-key", "credential"].iter().any(|marker| lower.contains(marker)) || line.contains("http://127.0.0.1:") || line.contains("http://[::1]:") {
+        return "[redacted Studio output]".into();
+    }
+    line.chars().take(1000).collect()
+}
+
+fn studio_output_reader(reader: impl Read + Send + 'static, sender: std::sync::mpsc::Sender<String>) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        loop {
+            let mut bytes = Vec::new();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&bytes).trim().to_string();
+                    if !line.is_empty() && sender.send(line).is_err() { break; }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn ensure_studio_appdata(session: &Session) -> Result<PathBuf, String> {
+    fn checked_directory(path: &Path) -> Result<(), String> {
+        let metadata = std::fs::symlink_metadata(path).map_err(|e| format!("Studio appdata {}: {e}", path.display()))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() { return Err(format!("Studio appdata не является обычным каталогом: {}", path.display())); }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 { return Err(format!("Studio appdata reparse point запрещён: {}", path.display())); }
+        }
+        Ok(())
+    }
+    let root = session.root.canonicalize().map_err(|e| e.to_string())?;
+    checked_directory(&root)?;
+    let appdata = root.join("appdata");
+    match std::fs::symlink_metadata(&appdata) {
+        Ok(_) => checked_directory(&appdata)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&appdata).map_err(|e| e.to_string())?,
+        Err(error) => return Err(format!("Studio appdata: {error}")),
+    }
+    checked_directory(&appdata)?;
+    let canonical = appdata.canonicalize().map_err(|e| e.to_string())?;
+    if canonical.parent() != Some(root.as_path()) || canonical == session.stable_config || session.studio_root.as_deref() == Some(canonical.as_path()) {
+        return Err("Studio appdata выйдет за изолированную сессию".into());
+    }
+    Ok(canonical)
+}
+
+fn spawn_studio(session: &Session) -> Result<StudioChild, String> {
+    if session.project != "drmLLMstudio" { return Err("Studio supervisor запрошен для другого проекта".into()); }
+    let published = session.published_sha.as_ref().ok_or("Нет опубликованной Studio generation")?;
+    let marker = read_studio_marker(session)?.ok_or("Studio ready.json отсутствует")?;
+    if marker.get("state").and_then(|value| value.as_str()) != Some("ready") || marker.get("sha").and_then(|value| value.as_str()) != Some(published.as_str()) {
+        return Err("Studio supervisor не запущен для неподтверждённой generation".into());
+    }
+    let root = session.studio_root.as_ref().ok_or("Нет trusted Studio root")?;
+    let native = session.studio_executable.as_ref().map(|path| path.to_string_lossy().into_owned());
+    let launch = studio_launch(&root.to_string_lossy(), native.as_deref())?;
+    if session.studio_runtime_sha256.as_deref() != Some(launch.runtime_sha256.as_str()) || session.studio_executable_sha256 != launch.executable_sha256 {
+        return Err("Trusted Studio runtime или EXE изменён после создания сессии".into());
+    }
+    if launch.root.starts_with(&session.root) || session.root.starts_with(&launch.root) { return Err("Studio supervisor пути пересекаются".into()); }
+    let appdata = ensure_studio_appdata(session)?;
+    let script = launch.root.join("apps/desktop/dev/live.mjs").canonicalize().map_err(|e| e.to_string())?;
+    let mut command = Command::new("node");
+    command.arg(script).arg("--session").arg(&session.root);
+    if let Some(executable) = &launch.executable { command.arg("--native").arg(executable); }
+    command.current_dir(&launch.root).env("APPDATA", &appdata).env("DBM_CONFIG_DIR", session.data()).env("DBM_DEV_SESSION", &session.root)
+        .env_remove("DBM_UPDATE_HEALTH_FILE").env_remove("DBM_UPDATE_MODE").env_remove("DBM_DEV_HEALTH_FILE")
+        .env_remove("DBM_DEV_STABLE_EXE").env_remove("DBM_DEV_STABLE_CONFIG")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") { command.env_remove(name); }
+    }
+    #[cfg(windows)]
+    let (mut child, job) = process_tree::Job::spawn(&mut command).map_err(|e| format!("Запуск Studio A1: {e}"))?;
+    #[cfg(not(windows))]
+    let mut child = command.spawn().map_err(|e| format!("Запуск Studio A1: {e}"))?;
+    let stdout = child.stdout.take().ok_or("Studio stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("Studio stderr unavailable")?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let readers = vec![studio_output_reader(stdout, sender.clone()), studio_output_reader(stderr, sender)];
+    Ok(StudioChild { child, #[cfg(windows)] job, output: receiver, readers, started: std::time::Instant::now() })
+}
+
+fn service_studio<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, cancel: &AtomicBool, runtime: &mut StudioRuntime) -> Result<(), String> {
+    if session.project != "drmLLMstudio" || cancel.load(Ordering::Relaxed) { return Ok(()); }
+    if runtime.child.as_ref().is_some_and(|child| child.started.elapsed() >= Duration::from_secs(30)) { runtime.attempts = 0; }
+    let lines = runtime.child.as_ref().map(|child| child.output.try_iter().collect::<Vec<_>>()).unwrap_or_default();
+    for line in lines {
+        if let Some(endpoint) = studio_endpoint(&line) {
+            {
+                let mut state = inner.lock().map_err(|e| e.to_string())?;
+                if state.generation == generation {
+                    state.studio_endpoint = Some(endpoint.clone());
+                    state.snapshot.endpoint_url = Some(endpoint);
+                }
+            }
+            record(app, inner, session, generation, "studio", "Studio loopback endpoint готов; URL показан только в локальном snapshot".into(), None);
+        } else {
+            let message = studio_log_message(&line);
+            if !message.is_empty() { record(app, inner, session, generation, "studio-output", message, None); }
+        }
+    }
+    let exited = match runtime.child.as_mut() {
+        Some(child) => child.child.try_wait().map_err(|e| e.to_string())?,
+        None => None,
+    };
+    if let Some(status) = exited {
+        runtime.child = None;
+        if cancel.load(Ordering::Relaxed) { return Ok(()); }
+        runtime.attempts = runtime.attempts.saturating_add(1);
+        let message = format!("Studio A1 supervisor завершился: {status}; last-good generation сохранена");
+        session.recovery = Some(message.clone());
+        if runtime.attempts <= 3 && session.published_sha.is_some() {
+            if !matches!(session.phase.as_str(), "pending") { session.phase = "ready".into(); }
+            runtime.restart_at = Some(std::time::Instant::now() + Duration::from_secs(2));
+        } else {
+            session.phase = "failed".into();
+            runtime.restart_at = None;
+        }
+        session.save()?;
+        record(app, inner, session, generation, "recovery", message, None);
+    }
+    let restart = runtime.restart_at.is_some_and(|at| std::time::Instant::now() >= at);
+    let initial = runtime.child.is_none() && runtime.restart_at.is_none() && runtime.attempts == 0 && session.published_sha.is_some();
+    if runtime.child.is_none() && (restart || initial) && !matches!(session.phase.as_str(), "failed" | "stopped") {
+        match spawn_studio(session) {
+            Ok(child) => {
+                runtime.child = Some(child);
+                runtime.restart_at = None;
+                session.recovery = None;
+                session.operation = "Studio A1 supervisor запущен; frontend HMR и loopback recovery принадлежат A1".into();
+                session.save()?;
+                record(app, inner, session, generation, "recovery", "Studio A1 supervisor запущен без компиляции Rust".into(), None);
+            }
+            Err(error) => {
+                runtime.attempts = runtime.attempts.saturating_add(1);
+                session.recovery = Some(error.clone());
+                if runtime.attempts <= 3 {
+                    runtime.restart_at = Some(std::time::Instant::now() + Duration::from_secs(2));
+                } else {
+                    runtime.restart_at = None;
+                    session.phase = "failed".into();
+                }
+                session.save()?;
+                record(app, inner, session, generation, "error", format!("Studio A1 launch: {error}"), None);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: Session, generation: u64, cancel: Arc<AtomicBool>) {
     let mut initial = true;
+    let mut studio = StudioRuntime::default();
     loop {
         if cancel.load(Ordering::Relaxed) { break; }
         let _update = match UpdateLock::acquire(&session) {
@@ -923,21 +1823,26 @@ fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: S
             }
         };
         match process_once(&app, &inner, &mut session, generation, initial, &cancel) {
-            Ok(restart) => {
+            Ok(candidate) => {
                 initial = false;
-                if restart {
-                    let key = session.last_good_key.clone().unwrap_or_default();
-                    let executable = verified_paths(&session, &key).map(|(_, path)| path);
-                    match executable {
-                        Ok(executable) => {
-                            let current = std::env::current_exe().ok().and_then(|path| path.canonicalize().ok());
-                            let same = current.as_ref().and_then(|path| path.canonicalize().ok()).zip(executable.canonicalize().ok()).is_some_and(|(current, executable)| current == executable);
-                            if session.native_dev && same && session.current_sha == session.running_sha {
-                                record(&app, &inner, &mut session, generation, "cache", "Текущий process уже использует этот verified EXE; restart не требуется".into(), None);
-                            } else if restart_dev(&app, &inner, &mut session, generation, &executable, &cancel).is_ok() { return; }
+                if let Some(candidate) = candidate {
+                    let current = std::env::current_exe().ok().and_then(|path| path.canonicalize().ok());
+                    let same = current.as_ref().and_then(|path| path.canonicalize().ok()).zip(candidate.executable.canonicalize().ok()).is_some_and(|(current, executable)| current == executable);
+                    if session.native_dev && same {
+                        let previous = RunningCore::capture(&session);
+                        activate_core(&mut session, &candidate);
+                        session.phase = "ready".into();
+                        session.operation = "Текущий process уже использует verified EXE; restart не требуется".into();
+                        session.recovery = None;
+                        if let Err(error) = session.save() {
+                            previous.restore(&mut session);
+                            session.recovery = Some(error.clone());
+                            let _ = session.save();
+                            record(&app, &inner, &mut session, generation, "error", error, None);
+                        } else {
+                            record(&app, &inner, &mut session, generation, "cache", "Текущий process уже использует этот verified EXE; restart не требуется".into(), None);
                         }
-                        Err(error) => record(&app, &inner, &mut session, generation, "error", error, None),
-                    }
+                    } else if restart_dev(&app, &inner, &mut session, generation, &candidate, &cancel).is_ok() { return; }
                 }
             }
             Err(error) => {
@@ -949,9 +1854,21 @@ fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: S
                 initial = false;
             }
         }
+        if let Err(error) = service_studio(&app, &inner, &mut session, generation, &cancel, &mut studio) {
+            session.phase = "failed".into();
+            let _ = session.save();
+            record(&app, &inner, &mut session, generation, "error", error, None);
+            return;
+        }
         drop(_update);
         for _ in 0..(POLL_INTERVAL.as_millis() / 200) {
             if cancel.load(Ordering::Relaxed) { return; }
+            if let Err(error) = service_studio(&app, &inner, &mut session, generation, &cancel, &mut studio) {
+                session.phase = "failed".into();
+                let _ = session.save();
+                record(&app, &inner, &mut session, generation, "error", error, None);
+                return;
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
     }
@@ -960,6 +1877,8 @@ fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: S
 fn retire_worker(inner: &Arc<Mutex<DevInner>>) -> Option<JoinHandle<()>> {
     let mut state = inner.lock().ok()?;
     state.generation = state.generation.wrapping_add(1);
+    state.studio_endpoint = None;
+    state.snapshot.endpoint_url = None;
     if let Some(cancel) = &state.cancel { cancel.store(true, Ordering::Relaxed); }
     state.cancel = None;
     state.worker.take()
@@ -985,7 +1904,7 @@ fn starting_snapshot(workspace: &str, branch: &str) -> DevSnapshot {
 }
 
 #[tauri::command]
-pub(crate) async fn dev_start(app: tauri::AppHandle, app_state: tauri::State<'_, AppState>, state: tauri::State<'_, DevState>, workspace: String, branch: String) -> Result<DevSnapshot, String> {
+pub(crate) async fn dev_start(app: tauri::AppHandle, app_state: tauri::State<'_, AppState>, state: tauri::State<'_, DevState>, workspace: String, branch: String, native_exe: Option<String>) -> Result<DevSnapshot, String> {
     if !valid_branch(&branch) { return Err("Допустимы только develop и feature/<имя>".into()); }
     let job = app_state.0.lock().map_err(|e| e.to_string())?;
     if job.running || job.updating || launched_app_running()? { return Err("Завершите Stable-сборку, обновление или запущенное приложение перед DEV".into()); }
@@ -1011,7 +1930,7 @@ pub(crate) async fn dev_start(app: tauri::AppHandle, app_state: tauri::State<'_,
         let result = (|| -> Result<Session, String> {
             let dev_root = dev_root()?;
             std::fs::create_dir_all(&dev_root).map_err(|e| e.to_string())?;
-            Session::create(&workspace, &branch, dev_root)
+            Session::create(&workspace, &branch, dev_root, native_exe)
         })();
         match result {
             Ok(mut session) => {
@@ -1096,19 +2015,58 @@ pub(crate) async fn dev_stop(app: tauri::AppHandle, state: tauri::State<'_, DevS
     }).await.map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub(crate) fn dev_frontend_asset(state: tauri::State<'_, DevState>, asset: String) -> Result<String, String> {
-    if asset != "style.css" { return Err("Builder DEV применяет только style.css; JS/HTML hot reload без Core не реализован".into()); }
-    let state = state.inner.lock().map_err(|e| e.to_string())?;
-    let session = state.session.as_ref().ok_or("DEV-сессия не активна")?;
-    if !session.native_dev { return Err("CSS из DEV применяется только внутри изолированного DEV-процесса".into()); }
-    if session.phase != "ready" || session.classification != "frontend-css" { return Err("Текущая ревизия не является CSS-only обновлением".into()); }
+fn frontend_revision(session: &Session, expected_sha: &str, classifications: &[&str]) -> Result<Revision, String> {
+    if !session.native_dev { return Err("Frontend DEV применяется только внутри изолированного DEV-процесса".into()); }
+    if session.project != "drmBuildManager" { return Err("Этот frontend bundle предназначен только для Builder".into()); }
+    if session.phase != "ready" || !classifications.contains(&session.classification.as_str()) { return Err("Текущая ревизия не допускает запрошенный frontend action".into()); }
     let sha = session.current_sha.as_ref().ok_or("Нет SHA frontend")?;
+    if sha != expected_sha { return Err("DEV-ревизия изменилась после запроса frontend bundle".into()); }
     let workspace = session.workspace(sha);
     clean_worktree(session, &workspace, sha)?;
     let revision = Revision { sha: sha.clone(), previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![] };
     verify_frontend(session, &revision)?;
-    Ok(std::fs::read_to_string(session.workspace(sha).join("portable-next/ui/style.css")).map_err(|e| e.to_string())?)
+    Ok(revision)
+}
+
+#[tauri::command]
+pub(crate) fn dev_frontend_asset(state: tauri::State<'_, DevState>, asset: String, expected_sha: Option<String>) -> Result<String, String> {
+    if asset != "style.css" { return Err("Этот command применяет только style.css".into()); }
+    let state = state.inner.lock().map_err(|e| e.to_string())?;
+    let session = state.session.as_ref().ok_or("DEV-сессия не активна")?;
+    let current = session.current_sha.clone().ok_or("Нет SHA frontend")?;
+    let expected = expected_sha.as_deref().unwrap_or(&current);
+    let revision = frontend_revision(session, expected, &["frontend-css"])?;
+    Ok(std::fs::read_to_string(revision.workspace.join("portable-next/ui/style.css")).map_err(|e| e.to_string())?)
+}
+
+fn frontend_bundle(session: &Session, expected_sha: &str) -> Result<DevFrontendBundle, String> {
+    let revision = frontend_revision(session, expected_sha, &["frontend-js", "frontend-html"])?;
+    let ui = revision.workspace.join("portable-next/ui");
+    Ok(DevFrontendBundle {
+        schema_version: 1,
+        project: session.project.clone(),
+        sha: revision.sha,
+        html: std::fs::read_to_string(ui.join("index.html")).map_err(|e| e.to_string())?,
+        css: std::fs::read_to_string(ui.join("style.css")).map_err(|e| e.to_string())?,
+        javascript: std::fs::read_to_string(ui.join("app.js")).map_err(|e| e.to_string())?,
+    })
+}
+
+#[tauri::command]
+pub(crate) fn dev_frontend_bundle(state: tauri::State<'_, DevState>, expected_sha: String) -> Result<DevFrontendBundle, String> {
+    let state = state.inner.lock().map_err(|e| e.to_string())?;
+    let session = state.session.as_ref().ok_or("DEV-сессия не активна")?;
+    frontend_bundle(session, &expected_sha)
+}
+
+#[tauri::command]
+pub(crate) fn dev_frontend_javascript(window: tauri::WebviewWindow, state: tauri::State<'_, DevState>, expected_sha: String) -> Result<(), String> {
+    let bundle = {
+        let state = state.inner.lock().map_err(|e| e.to_string())?;
+        let session = state.session.as_ref().ok_or("DEV-сессия не активна")?;
+        frontend_bundle(session, &expected_sha)?
+    };
+    window.eval(&bundle.javascript).map_err(|e| format!("DEV JavaScript rejected: {e}"))
 }
 
 #[cfg(test)]
@@ -1130,9 +2088,36 @@ mod tests {
         std::fs::write(ui.join("index.html"), "<main>fixture</main>").unwrap();
         std::fs::write(ui.join("style.css"), css).unwrap();
         std::fs::write(ui.join("app.js"), "void 0;").unwrap();
+        std::fs::write(ui.join("dev-runtime.js"), "void 0;").unwrap();
         std::fs::write(root.join("portable-next/tauri.conf.json"), "{\"version\":\"1.0.0\"}").unwrap();
         std::fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
         std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+    }
+
+    fn write_core_inputs(root: &Path) {
+        write_frontend(root, "fixture");
+        let portable = root.join("portable-next");
+        std::fs::create_dir_all(portable.join("src")).unwrap();
+        std::fs::create_dir_all(portable.join("icons")).unwrap();
+        std::fs::create_dir_all(root.join("profiles/fixture")).unwrap();
+        std::fs::write(portable.join("Cargo.toml"), "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\n").unwrap();
+        std::fs::write(portable.join("Cargo.lock"), "").unwrap();
+        std::fs::write(portable.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(portable.join("src/main.rs"), "mod child;\nconst PROFILE: &[u8] = include_bytes!(\"../../profiles/fixture/profile.json\");\nfn main() {}\n").unwrap();
+        std::fs::write(portable.join("src/child.rs"), "pub fn child() {}\n").unwrap();
+        std::fs::write(portable.join("icons/icon.ico"), b"icon").unwrap();
+        std::fs::write(root.join("profiles/fixture/profile.json"), "{\"fixture\":1}").unwrap();
+        std::fs::write(portable.join("tauri.conf.json"), "{\"version\":\"1.0.0\",\"build\":{\"frontendDist\":\"ui\"},\"bundle\":{\"icon\":[\"icons/icon.ico\"]}}").unwrap();
+    }
+
+    fn verified_fixture_core(session: &Session, revision: &Revision) -> CoreIdentity {
+        let identity = core_key(session, revision).unwrap();
+        let (receipt_path, executable) = verified_paths(session, &identity.key).unwrap();
+        std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+        std::fs::write(&executable, b"verified-fixture").unwrap();
+        let receipt = CoreReceipt { schema_version: 2, key: identity.key.clone(), native_key: identity.native_key.clone(), source_sha: revision.sha.clone(), tree_sha: identity.tree.clone(), target: identity.target.clone(), toolchain_sha256: identity.toolchain_sha256.clone(), executable_sha256: file_sha256(&executable).unwrap(), executable: format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX), created_at: now(), duration_ms: 1 };
+        write_json(&receipt_path, &receipt).unwrap();
+        identity
     }
 
     fn commit_fixture(root: &Path, message: &str) -> String {
@@ -1179,9 +2164,51 @@ mod tests {
             last_duration_ms: None,
             operation: String::new(),
             recovery: None,
+            studio_root: None,
+            studio_executable: None,
+            studio_runtime_sha256: None,
+            studio_executable_sha256: None,
+            published_sha: None,
+            compile_count: 0,
+            publication_count: 0,
             native_dev: false,
             events: vec![],
         }
+    }
+
+    fn write_studio_runtime(root: &Path, native_v2: bool, serve_fixture: bool) {
+        let dev = root.join("apps/desktop/dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::create_dir_all(root.join("apps/desktop/node_modules/esbuild")).unwrap();
+        std::fs::write(root.join("apps/desktop/node_modules/esbuild/package.json"), "{\"name\":\"esbuild\"}").unwrap();
+        std::fs::write(root.join("apps/desktop/package-lock.json"), "{\"lockfileVersion\":3}").unwrap();
+        for (name, source) in [("native.mjs", "export const runtime = \"native\";\n"), ("client.js", "export const client = true;\n"), ("client-core.mjs", "export const core = true;\n")] {
+            std::fs::write(dev.join(name), source).unwrap();
+        }
+        let contract = if native_v2 { "const contract = \"dbm-dev-contract-v2\";\n" } else { "" };
+        let server = if serve_fixture {
+            "import { createServer } from 'node:http';\nconst server = createServer((_req, res) => res.end('ok'));\nserver.listen(0, '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}/${'a'.repeat(32)}/`));\n"
+        } else {
+            ""
+        };
+        std::fs::write(dev.join("live.mjs"), format!("{contract}{server}export function ready() {{}}\nexport function follow() {{}}\nexport function serve() {{}}\n")).unwrap();
+    }
+
+    fn fixture_studio_session(root: &Path, origin: &Path, stable_exe: &Path, stable_config: &Path, trusted: &Path) -> Session {
+        let mut session = fixture_session(root, origin, stable_exe, stable_config);
+        session.project = "drmLLMstudio".into();
+        session.origin = "https://github.com/dreamkinRU/drmLLMstudio.git".into();
+        session.studio_root = Some(trusted.canonicalize().unwrap());
+        session.studio_runtime_sha256 = Some(studio_launch(&trusted.to_string_lossy(), None).unwrap().runtime_sha256);
+        session
+    }
+
+    fn write_studio_repository(root: &Path) {
+        std::fs::create_dir_all(root.join("apps/desktop/src")).unwrap();
+        std::fs::create_dir_all(root.join("apps/desktop/dev")).unwrap();
+        std::fs::write(root.join("apps/desktop/src/StudioApp.tsx"), "export const version = 1;\n").unwrap();
+        std::fs::write(root.join("apps/desktop/dev/main.tsx"), "import { version } from '../src/StudioApp';\nconsole.log(version);\n").unwrap();
+        std::fs::write(root.join("README.md"), "fixture\n").unwrap();
     }
 
     #[derive(Default)]
@@ -1220,12 +2247,13 @@ mod tests {
     }
 
     #[test]
-    fn branches_and_builder_only_origin_are_allowlisted() {
+    fn branches_and_project_origins_are_allowlisted() {
         for branch in ["develop", "feature/voice", "feature/agent-2/live_dev"] { assert!(valid_branch(branch), "{branch}"); }
         for branch in ["main", "stable", "release/x", "feature/../main", "feature/.hidden", "feature/x.lock", "feature/x..y"] { assert!(!valid_branch(branch), "{branch}"); }
-        assert_eq!(builder_origin("git@github.com:dreamkinRU/drmBuildManager.git").as_deref(), Some("https://github.com/dreamkinRU/drmBuildManager.git"));
-        assert_eq!(builder_origin("https://github.com/dreamkinRU/drmLLMstudio.git"), None);
-        assert_eq!(builder_origin("https://example.com/dreamkinRU/drmBuildManager.git"), None);
+        assert_eq!(project_origin("git@github.com:dreamkinRU/drmBuildManager.git"), Some(("drmBuildManager", "https://github.com/dreamkinRU/drmBuildManager.git".into())));
+        assert_eq!(project_origin("https://github.com/dreamkinRU/drmLLMstudio.git"), Some(("drmLLMstudio", "https://github.com/dreamkinRU/drmLLMstudio.git".into())));
+        assert_eq!(project_origin("https://example.com/dreamkinRU/drmBuildManager.git"), None);
+        assert_eq!(project_origin("https://github.com/dreamkinRU/drmLLMstudio-fork.git"), None);
     }
 
     #[test]
@@ -1233,16 +2261,257 @@ mod tests {
         assert_eq!(classify(&[], false), "none");
         assert_eq!(classify(&strings(&["portable-next/ui/style.css"]), false), "frontend-css");
         assert_eq!(classify(&strings(&["portable-next/ui/style.css", "docs/DEV_LIVE.md"]), false), "frontend-css");
-        assert_eq!(classify(&strings(&["portable-next/ui/app.js"]), false), "frontend-core");
+        assert_eq!(classify(&strings(&["portable-next/ui/app.js"]), false), "frontend-js");
+        assert_eq!(classify(&strings(&["portable-next/ui/index.html"]), false), "frontend-html");
+        assert_eq!(classify(&strings(&["portable-next/ui/dev-runtime.js"]), false), "frontend-core");
         assert_eq!(classify(&strings(&["portable-next/src/main.rs"]), false), "core");
         assert_eq!(classify(&strings(&["docs/DEV_LIVE.md", "tests/dev/test_live.py"]), false), "metadata");
         assert_eq!(classify(&strings(&[".github/workflows/portable-next.yml"]), false), "ci");
         assert_eq!(classify(&strings(&["unknown/binary.bin"]), false), "full");
         assert_eq!(classify(&strings(&["portable-next/ui/style.css"]), true), "full");
         assert!(!actions_for("frontend-css", false).iter().any(|action| action.contains("cargo")));
-        let frontend_actions = actions_for("frontend-core", true).join("\n");
-        assert!(frontend_actions.contains("Core-сборка и restart"), "{frontend_actions}");
-        assert!(frontend_actions.contains("hot reload без Core не входит в пакет"), "{frontend_actions}");
+        let frontend_actions = actions_for("frontend-js", false).join("\n");
+        assert!(frontend_actions.contains("без Rust"), "{frontend_actions}");
+        assert!(!frontend_actions.contains("Core-сборка"), "{frontend_actions}");
+        let runtime_actions = actions_for("frontend-core", true).join("\n");
+        assert!(runtime_actions.contains("Core-сборка и restart"), "{runtime_actions}");
+    }
+
+    #[test]
+    fn studio_contract_classification_and_endpoint_are_fail_closed() {
+        let base = std::env::temp_dir().join(format!("dbm-studio-contract-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let trusted = base.join("trusted");
+        write_studio_runtime(&trusted, false, false);
+        let browser = studio_launch(&trusted.to_string_lossy(), None).unwrap();
+        assert!(browser.executable.is_none());
+        std::fs::write(trusted.join("apps/desktop/dev/native.mjs"), "export const runtime = \"changed\";\n").unwrap();
+        let changed = studio_launch(&trusted.to_string_lossy(), None).unwrap();
+        assert_ne!(changed.runtime_sha256, browser.runtime_sha256);
+        let error = studio_launch(&trusted.to_string_lossy(), Some("missing.exe")).unwrap_err();
+        assert!(error.contains("dbm-dev-contract-v2"), "{error}");
+        write_studio_runtime(&trusted, true, false);
+        let executable = base.join("studio.exe");
+        std::fs::write(&executable, b"debug-fixture").unwrap();
+        let native = studio_launch(&trusted.to_string_lossy(), Some(&executable.to_string_lossy())).unwrap();
+        assert_eq!(native.executable_sha256.as_deref(), Some(file_sha256(&executable).unwrap().as_str()));
+        assert_eq!(studio_classification(&strings(&["apps/desktop/src/StudioApp.tsx", "docs/DEV_LIVE.md"]), false), "frontend");
+        assert_eq!(studio_classification(&strings(&["docs/DEV_LIVE.md"]), false), "metadata");
+        assert_eq!(studio_classification(&strings(&["apps/desktop/dev/live.mjs"]), false), "studio-runtime-pending");
+        assert_eq!(studio_classification(&strings(&["crates/core/lib.rs"]), false), "studio-native-pending");
+        let endpoint = format!("http://127.0.0.1:43210/{}/", "a".repeat(32));
+        assert_eq!(studio_endpoint(&endpoint).as_deref(), Some(endpoint.as_str()));
+        for invalid in ["https://127.0.0.1:43210/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/", "http://example.com:43210/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/", "http://127.0.0.1:43210/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/", "http://127.0.0.1:43210/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé/"] {
+            assert_eq!(studio_endpoint(invalid), None, "{invalid}");
+        }
+        assert_eq!(studio_log_message("Authorization: secret-value"), "[redacted Studio output]");
+        assert_eq!(studio_log_message(&format!("embedded {}", endpoint)), "[redacted Studio output]");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn studio_publication_skips_metadata_and_native_revert_preserves_last_good() {
+        fn process(app: &FixtureApp, inner: &Arc<Mutex<DevInner>>, session: &mut Session, revision: &Revision, initial: bool) {
+            process_studio_revision(app, inner, session, 0, revision, initial, std::time::Instant::now()).unwrap();
+        }
+        let base = std::env::temp_dir().join(format!("dbm-studio-publish-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_studio_repository(&remote);
+        commit_fixture(&remote, "base");
+        let trusted = base.join("trusted");
+        write_studio_runtime(&trusted, false, false);
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("settings.json"), b"stable-owner").unwrap();
+        let mut session = fixture_studio_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable, &trusted);
+        let app = FixtureApp::default();
+        let inner = Arc::new(Mutex::new(DevInner::default()));
+        let cancel = AtomicBool::new(false);
+        let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        process(&app, &inner, &mut session, &first, true);
+        assert_eq!(session.published_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.publication_count, 1);
+        assert_eq!(session.compile_count, 0);
+        assert!(session.root.join("source/apps/desktop/src/StudioApp.tsx").is_file());
+        let first_source = source_digest(&session.root.join("source")).unwrap();
+
+        std::fs::create_dir_all(remote.join("docs")).unwrap();
+        std::fs::write(remote.join("docs/DEV_LIVE.md"), "metadata").unwrap();
+        commit_fixture(&remote, "docs");
+        let docs = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        process(&app, &inner, &mut session, &docs, false);
+        assert_eq!(session.classification, "metadata");
+        assert_eq!(session.published_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.current_sha.as_deref(), Some(docs.sha.as_str()));
+        assert_eq!(session.publication_count, 1);
+        assert_eq!(source_digest(&session.root.join("source")).unwrap(), first_source);
+        assert_eq!(read_studio_marker(&session).unwrap().unwrap().get("sha").and_then(|value| value.as_str()), Some(first.sha.as_str()));
+
+        std::fs::write(remote.join("apps/desktop/src/StudioApp.tsx"), "export const version = 2;\n").unwrap();
+        commit_fixture(&remote, "frontend");
+        let frontend = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        process(&app, &inner, &mut session, &frontend, false);
+        assert_eq!(session.classification, "frontend");
+        assert_eq!(session.published_sha.as_deref(), Some(frontend.sha.as_str()));
+        assert_eq!(session.publication_count, 2);
+        assert_eq!(session.compile_count, 0);
+        let frontend_source = source_digest(&session.root.join("source")).unwrap();
+
+        std::fs::create_dir_all(remote.join("crates/core")).unwrap();
+        std::fs::write(remote.join("crates/core/lib.rs"), "pub fn core() {}\n").unwrap();
+        commit_fixture(&remote, "native");
+        let native = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        process(&app, &inner, &mut session, &native, false);
+        assert_eq!(session.phase, "pending");
+        assert_eq!(session.classification, "studio-native-pending");
+        assert_eq!(session.published_sha.as_deref(), Some(frontend.sha.as_str()));
+        assert_eq!(source_digest(&session.root.join("source")).unwrap(), frontend_source);
+        assert!(session.recovery.as_deref().is_some_and(|value| value.contains("contract v2")));
+
+        std::fs::remove_file(remote.join("crates/core/lib.rs")).unwrap();
+        commit_fixture(&remote, "revert native");
+        let reverted = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        process(&app, &inner, &mut session, &reverted, false);
+        assert_eq!(session.phase, "ready");
+        assert_eq!(session.classification, "metadata");
+        assert_eq!(session.published_sha.as_deref(), Some(frontend.sha.as_str()));
+        assert_eq!(session.publication_count, 2);
+
+        let owner = session.root.join("source/owner.txt");
+        std::fs::write(&owner, "keep-owner").unwrap();
+        std::fs::write(remote.join("docs/DEV_LIVE.md"), "metadata two").unwrap();
+        commit_fixture(&remote, "docs two");
+        let error = match fetch_revision(&mut session, false, &cancel) {
+            Err(error) => error,
+            Ok(_) => panic!("dirty published Studio source was accepted"),
+        };
+        assert!(error.contains("Published Studio source"), "{error}");
+        assert_eq!(std::fs::read_to_string(owner).unwrap(), "keep-owner");
+        assert_eq!(std::fs::read(stable.join("settings.json")).unwrap(), b"stable-owner");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn studio_transaction_finalizes_completed_and_rolls_back_prepared() {
+        let base = std::env::temp_dir().join(format!("dbm-studio-transaction-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_studio_repository(&remote);
+        commit_fixture(&remote, "base");
+        let trusted = base.join("trusted");
+        write_studio_runtime(&trusted, false, false);
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        let mut session = fixture_studio_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable, &trusted);
+        let app = FixtureApp::default();
+        let inner = Arc::new(Mutex::new(DevInner::default()));
+        let cancel = AtomicBool::new(false);
+        let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        process_studio_revision(&app, &inner, &mut session, 0, &first, true, std::time::Instant::now()).unwrap();
+        std::fs::write(remote.join("apps/desktop/src/StudioApp.tsx"), "export const version = 2;\n").unwrap();
+        commit_fixture(&remote, "second");
+        let second = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        let previous_marker = read_studio_marker(&session).unwrap();
+        let backup = session.root.join(".studio-backup-complete");
+        std::fs::rename(session.root.join("source"), &backup).unwrap();
+        copy_source(&second.workspace, &session.root.join("source")).unwrap();
+        write_json(&session.root.join("ready.json"), &studio_marker(&session, &second.sha, "ready").unwrap()).unwrap();
+        let transaction = StudioTransaction { previous_sha: Some(first.sha.clone()), target_sha: second.sha.clone(), previous_marker, previous_publication_count: 1, backup: ".studio-backup-complete".into(), staging: ".studio-staging-complete".into() };
+        write_json(&studio_transaction_path(&session), &transaction).unwrap();
+        let recovery = recover_studio_transaction(&mut session).unwrap().unwrap();
+        assert!(recovery.contains("Завершена"), "{recovery}");
+        assert_eq!(session.published_sha.as_deref(), Some(second.sha.as_str()));
+        assert_eq!(session.publication_count, 2);
+        assert!(!studio_transaction_path(&session).exists());
+        assert!(!backup.exists());
+
+        std::fs::write(remote.join("apps/desktop/src/StudioApp.tsx"), "export const version = 3;\n").unwrap();
+        commit_fixture(&remote, "third");
+        let third = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        let previous_marker = read_studio_marker(&session).unwrap();
+        let staging = session.root.join(".studio-staging-rollback");
+        copy_source(&third.workspace, &staging).unwrap();
+        write_json(&session.root.join("ready.json"), &studio_marker(&session, &third.sha, "updating").unwrap()).unwrap();
+        let transaction = StudioTransaction { previous_sha: Some(second.sha.clone()), target_sha: third.sha.clone(), previous_marker, previous_publication_count: 2, backup: ".studio-backup-rollback".into(), staging: ".studio-staging-rollback".into() };
+        write_json(&studio_transaction_path(&session), &transaction).unwrap();
+        let recovery = recover_studio_transaction(&mut session).unwrap().unwrap();
+        assert!(recovery.contains("откачена"), "{recovery}");
+        assert_eq!(session.published_sha.as_deref(), Some(second.sha.as_str()));
+        assert_eq!(session.publication_count, 2);
+        assert_eq!(read_studio_marker(&session).unwrap().unwrap().get("sha").and_then(|value| value.as_str()), Some(second.sha.as_str()));
+        assert_eq!(source_digest(&session.root.join("source")).unwrap(), source_digest(&second.workspace).unwrap());
+        assert!(staging.is_dir());
+        assert!(!studio_transaction_path(&session).exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn studio_appdata_rejects_symlink_without_touching_target() {
+        let base = std::env::temp_dir().join(format!("dbm-studio-appdata-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        let session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("owner.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, session.root.join("appdata")).unwrap();
+        assert!(ensure_studio_appdata(&session).is_err());
+        assert_eq!(std::fs::read_to_string(outside.join("owner.txt")).unwrap(), "keep");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn studio_supervisor_owns_loopback_child_and_keeps_capability_url_out_of_journal() {
+        let base = std::env::temp_dir().join(format!("dbm-studio-supervisor-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_studio_repository(&remote);
+        commit_fixture(&remote, "base");
+        let trusted = base.join("trusted");
+        write_studio_runtime(&trusted, false, true);
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        let mut session = fixture_studio_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable, &trusted);
+        let app = FixtureApp::default();
+        let inner = Arc::new(Mutex::new(DevInner::default()));
+        let cancel = AtomicBool::new(false);
+        let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        process_studio_revision(&app, &inner, &mut session, 0, &first, true, std::time::Instant::now()).unwrap();
+        let child = spawn_studio(&session).unwrap();
+        let pid = child.child.id();
+        let mut runtime = StudioRuntime { child: Some(child), restart_at: None, attempts: 0 };
+        for _ in 0..50 {
+            service_studio(&app, &inner, &mut session, 0, &cancel, &mut runtime).unwrap();
+            if inner.lock().unwrap().snapshot.endpoint_url.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let endpoint = inner.lock().unwrap().snapshot.endpoint_url.clone().unwrap();
+        assert!(endpoint.starts_with("http://127.0.0.1:"));
+        let journal = std::fs::read_to_string(session.logs().join("dev.jsonl")).unwrap();
+        assert!(!journal.contains("http://127.0.0.1"), "capability URL leaked into journal");
+        session.phase = "pending".into();
+        session.classification = "studio-native-pending".into();
+        session.save().unwrap();
+        runtime.child.as_mut().unwrap().child.kill().unwrap();
+        for _ in 0..50 {
+            service_studio(&app, &inner, &mut session, 0, &cancel, &mut runtime).unwrap();
+            if runtime.child.is_none() { break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(runtime.child.is_none());
+        assert_eq!(session.phase, "pending");
+        assert!(runtime.restart_at.is_some());
+        drop(runtime);
+        assert!(!pid_running(pid), "Studio child {pid} survived owner drop");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1425,29 +2694,39 @@ mod tests {
         let previous = base.join("last-good.exe");
         std::fs::write(&candidate, b"candidate").unwrap();
         std::fs::write(&previous, b"previous-good").unwrap();
+        let candidate_restart = CoreRestart { sha: revision.sha.clone(), key: "b".repeat(64), executable: candidate.clone() };
 
         let valid_path = session.logs().join("dev-health-restart-valid.ready");
         let spawn_path = valid_path.clone();
         let spawn_candidate = candidate.clone();
-        restart_dev_with_spawn(&app, &inner, &mut session, 0, &cancel, move |_| {
+        restart_dev_with_spawn(&app, &inner, &mut session, 0, &candidate_restart, &cancel, move |_| {
             assert!(spawn_candidate.is_file());
             Ok((health_child("valid", &spawn_path), spawn_path.clone()))
         }).unwrap();
         assert_eq!(session.phase, "ready");
         assert_eq!(session.running_sha.as_deref(), Some(revision.sha.as_str()));
+        assert_eq!(session.last_good_key.as_deref(), Some(candidate_restart.key.as_str()));
         assert_eq!(*app.exits.lock().unwrap(), vec![0]);
         assert!(valid_path.is_file());
         assert_eq!(std::fs::read(&previous).unwrap(), b"previous-good");
         std::fs::remove_file(&valid_path).unwrap();
 
+        let previous_sha = "d".repeat(40);
+        session.running_sha = Some(previous_sha.clone());
+        session.last_good_sha = Some(previous_sha.clone());
+        session.last_good_key = Some("a".repeat(64));
+        session.current_sha = Some(revision.sha.clone());
         let wrong_path = session.logs().join("dev-health-restart-wrong.ready");
         let spawn_path = wrong_path.clone();
-        let error = restart_dev_with_spawn(&app, &inner, &mut session, 0, &cancel, move |_| {
+        let error = restart_dev_with_spawn(&app, &inner, &mut session, 0, &candidate_restart, &cancel, move |_| {
             Ok((health_child("wrong", &spawn_path), spawn_path.clone()))
         }).unwrap_err();
         assert!(error.contains("принадлежит другому"), "{error}");
         assert_eq!(session.phase, "ready");
-        assert_eq!(session.running_sha.as_deref(), Some(revision.sha.as_str()));
+        assert_eq!(session.running_sha.as_deref(), Some(previous_sha.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(previous_sha.as_str()));
+        assert_eq!(session.last_good_key.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(session.current_sha.as_deref(), Some(revision.sha.as_str()));
         assert!(session.recovery.as_deref().is_some_and(|value| value.contains("принадлежит другому")));
         assert_eq!(*app.exits.lock().unwrap(), vec![0]);
         assert!(app.events.lock().unwrap().iter().any(|kind| kind == "recovery"));
@@ -1509,16 +2788,162 @@ mod tests {
     }
 
     #[test]
+    fn builder_process_skips_metadata_frontend_and_uses_verified_native_cache() {
+        let base = std::env::temp_dir().join(format!("dbm-builder-process-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_core_inputs(&remote);
+        commit_fixture(&remote, "base");
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        let cancel = AtomicBool::new(false);
+        let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        let first_identity = verified_fixture_core(&session, &first);
+        session.running_sha = Some(first.sha.clone());
+        session.last_good_sha = Some(first.sha.clone());
+        session.current_sha = Some(first.sha.clone());
+        session.tracked_sha = Some(first.sha.clone());
+        session.last_good_key = Some(first_identity.key.clone());
+        session.phase = "ready".into();
+        session.native_dev = true;
+        let app = FixtureApp::default();
+        let inner = Arc::new(Mutex::new(DevInner::default()));
+
+        std::fs::create_dir_all(remote.join("docs")).unwrap();
+        std::fs::write(remote.join("docs/DEV_LIVE.md"), "docs").unwrap();
+        commit_fixture(&remote, "docs");
+        assert!(process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().is_none());
+        assert_eq!(session.classification, "metadata");
+        assert_eq!(session.running_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.compile_count, 0);
+
+        std::fs::write(remote.join("portable-next/ui/app.js"), "console.log('hot');").unwrap();
+        commit_fixture(&remote, "frontend");
+        assert!(process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().is_none());
+        assert_eq!(session.classification, "frontend-js");
+        assert_eq!(session.running_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.compile_count, 0);
+
+        std::fs::create_dir_all(remote.join("misc")).unwrap();
+        std::fs::write(remote.join("misc/note.bin"), b"unrelated").unwrap();
+        commit_fixture(&remote, "unrelated");
+        assert!(process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().is_none());
+        assert_eq!(session.classification, "external");
+        assert_eq!(session.compile_count, 0);
+        let previous = session.current_sha.clone().unwrap();
+
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"native\"); }\n").unwrap();
+        commit_fixture(&remote, "native");
+        let native = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        let native_identity = verified_fixture_core(&session, &native);
+        session.tracked_sha = Some(previous.clone());
+        session.current_sha = Some(previous.clone());
+        session.last_good_sha = Some(previous.clone());
+        session.phase = "ready".into();
+        let candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().expect("native revision requires restart");
+        assert_eq!(session.classification, "core");
+        assert_eq!(candidate.sha, native.sha);
+        assert_eq!(candidate.key, native_identity.key);
+        assert_eq!(session.running_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(previous.as_str()));
+        assert_eq!(session.last_good_key.as_deref(), Some(first_identity.key.as_str()));
+        assert!(session.cache_hit);
+        assert_eq!(session.compile_count, 0);
+
+        let wrong_path = session.logs().join("dev-health-process-wrong.ready");
+        let spawn_path = wrong_path.clone();
+        let error = restart_dev_with_spawn(&app, &inner, &mut session, 0, &candidate, &cancel, move |_| {
+            Ok((health_child("wrong", &spawn_path), spawn_path.clone()))
+        }).unwrap_err();
+        assert!(error.contains("принадлежит другому"), "{error}");
+        assert_eq!(session.running_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(previous.as_str()));
+        assert_eq!(session.last_good_key.as_deref(), Some(first_identity.key.as_str()));
+        assert_eq!(session.current_sha.as_deref(), Some(native.sha.as_str()));
+
+        let (receipt_path, _) = verified_paths(&session, &native_identity.key).unwrap();
+        let mut receipt: CoreReceipt = serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        receipt.native_key = "0".repeat(64);
+        write_json(&receipt_path, &receipt).unwrap();
+        assert!(cached_core(&session, &native).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn core_cache_uses_inputs_not_revision_and_rejects_changed_inputs() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-inputs-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_core_inputs(&remote);
+        commit_fixture(&remote, "base");
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("stable.exe"), b"stable").unwrap();
+        let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        let cancel = AtomicBool::new(false);
+        let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        let first_identity = core_key(&session, &first).unwrap();
+        let inputs = core_inputs(&first).unwrap();
+        for path in ["portable-next/src/main.rs", "portable-next/src/child.rs", "portable-next/ui/dev-runtime.js", "portable-next/icons/icon.ico", "profiles/fixture/profile.json", "portable-next/Cargo.lock"] {
+            assert!(inputs.contains_key(path), "missing input {path}");
+        }
+        assert!(!inputs.contains_key("docs/DEV_LIVE.md"));
+        let (receipt_path, executable) = verified_paths(&session, &first_identity.key).unwrap();
+        std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+        std::fs::write(&executable, b"verified-fixture").unwrap();
+        let receipt = CoreReceipt { schema_version: 2, key: first_identity.key.clone(), native_key: first_identity.native_key.clone(), source_sha: first.sha.clone(), tree_sha: first_identity.tree.clone(), target: first_identity.target.clone(), toolchain_sha256: first_identity.toolchain_sha256.clone(), executable_sha256: file_sha256(&executable).unwrap(), executable: format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX), created_at: now(), duration_ms: 1 };
+        write_json(&receipt_path, &receipt).unwrap();
+
+        std::fs::create_dir_all(remote.join("docs")).unwrap();
+        std::fs::write(remote.join("docs/DEV_LIVE.md"), "metadata only").unwrap();
+        commit_fixture(&remote, "docs");
+        let docs = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        let docs_identity = core_key(&session, &docs).unwrap();
+        assert_ne!(docs.sha, first.sha);
+        assert_ne!(docs_identity.tree, first_identity.tree);
+        assert_eq!(docs_identity.key, first_identity.key);
+        assert_eq!(docs_identity.native_key, first_identity.native_key);
+        let cached = cached_core(&session, &docs).unwrap().unwrap();
+        assert_eq!(cached.0, first_identity.key);
+        let stored: CoreReceipt = serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(stored.source_sha, first.sha);
+
+        std::fs::write(remote.join("portable-next/ui/app.js"), "console.log('changed');").unwrap();
+        commit_fixture(&remote, "frontend");
+        let frontend = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        let frontend_identity = core_key(&session, &frontend).unwrap();
+        assert_ne!(frontend_identity.key, docs_identity.key);
+        assert_eq!(frontend_identity.native_key, docs_identity.native_key);
+        assert!(cached_core(&session, &frontend).unwrap().is_none());
+
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"changed\"); }\n").unwrap();
+        commit_fixture(&remote, "rust");
+        let rust = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        let rust_identity = core_key(&session, &rust).unwrap();
+        assert_ne!(rust_identity.native_key, frontend_identity.native_key);
+        assert!(cached_core(&session, &rust).unwrap().is_none());
+
+        std::fs::write(remote.join("profiles/fixture/profile.json"), "{\"fixture\":2}").unwrap();
+        commit_fixture(&remote, "included profile");
+        let profile = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        assert_ne!(core_key(&session, &profile).unwrap().native_key, rust_identity.native_key);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn core_cache_rejects_tampering() {
         let root = std::env::temp_dir().join(format!("dbm-dev-cache-{}-{}", std::process::id(), nonce()));
         let session = Session {
-            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: false, events: vec![],
+            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, events: vec![],
         };
         let key = "a".repeat(64);
         let (receipt_path, executable) = verified_paths(&session, &key).unwrap();
         std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
         std::fs::write(&executable, b"first").unwrap();
-        let receipt = CoreReceipt { schema_version: 1, key: key.clone(), source_sha: "b".repeat(40), tree_sha: "c".repeat(40), executable_sha256: file_sha256(&executable).unwrap(), executable: format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX), created_at: now(), duration_ms: 1 };
+        let receipt = CoreReceipt { schema_version: 2, key: key.clone(), native_key: "d".repeat(64), source_sha: "b".repeat(40), tree_sha: "c".repeat(40), target: "fixture-target".into(), toolchain_sha256: "e".repeat(64), executable_sha256: file_sha256(&executable).unwrap(), executable: format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX), created_at: now(), duration_ms: 1 };
         write_json(&receipt_path, &receipt).unwrap();
         let parsed: CoreReceipt = serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
         assert_eq!(parsed.executable_sha256, receipt.executable_sha256);
@@ -1532,7 +2957,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("dbm-dev-lock-{}-{}", std::process::id(), nonce()));
         std::fs::create_dir_all(root.join("logs")).unwrap();
         let session = Session {
-            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "none".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: false, events: vec![],
+            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "none".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, events: vec![],
         };
         let first = UpdateLock::acquire(&session).unwrap();
         assert!(UpdateLock::acquire(&session).is_err());
@@ -1555,7 +2980,7 @@ mod tests {
         let old = "a".repeat(40);
         let pending = "b".repeat(40);
         let mut session = Session {
-            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: Some(pending.clone()), current_sha: Some(pending.clone()), last_good_sha: Some(old.clone()), running_sha: Some(old.clone()), last_good_key: Some("c".repeat(64)), phase: "building".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: true, events: vec![],
+            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: Some(pending.clone()), current_sha: Some(pending.clone()), last_good_sha: Some(old.clone()), running_sha: Some(old.clone()), last_good_key: Some("c".repeat(64)), phase: "building".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: true, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, events: vec![],
         };
         session.save().unwrap();
         std::fs::create_dir_all(session.workspace(&pending)).unwrap();

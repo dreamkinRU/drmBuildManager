@@ -42,7 +42,7 @@ function refresh(root, previous) {
   const css = read(dir, 'style.css');
   const js = read(dir, 'app.js');
   const style = /<link rel="stylesheet" href="style\.css"\s*\/?>/i;
-  const script = /<script defer src="app\.js"><\/script>/i;
+  const script = /<script defer src="dev-runtime\.js"><\/script>/i;
   if (!style.test(html) || !script.test(html) || !/<main\b/i.test(html) || !/<\/html>/i.test(html) ||
       !css.trim() || !js.trim() || /<\/style/i.test(css)) throw Error('Неполный макет');
   new Script(js, { filename: 'app.js' }); // Только разбор синтаксиса.
