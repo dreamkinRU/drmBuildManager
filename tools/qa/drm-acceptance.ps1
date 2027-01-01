@@ -409,6 +409,15 @@ function Complete-SyntheticCoreRestart {
     return $true
 }
 
+function Copy-ContractFields {
+    param([System.Collections.IDictionary]$Record)
+    $copy = [ordered]@{}
+    foreach ($key in $Record.Keys) {
+        $copy[$key] = $Record[$key]
+    }
+    return $copy
+}
+
 function Assert-IntegratedRevisionContract {
     param([object]$Pull, [string]$SourceSha)
     if ($Pull['merged'] -ne $true -or $Pull['baseRef'] -cne 'develop') {
@@ -758,7 +767,7 @@ function Assert-OutputDirectory {
     $full = [IO.Path]::GetFullPath($Path)
     Assert-NoReparsePointsInExistingAncestors $full 'OutputDirectory'
     $roots = Get-RootConfiguration
-    foreach ($root in @($roots['builderRoot'], $roots['studioRoot'])) {
+    foreach ($root in @($roots['scriptRoot'], $roots['builderRoot'], $roots['studioRoot'])) {
         if (Test-PathWithin $root $full) {
             throw 'OutputDirectory must be outside Builder and Studio checkouts'
         }
@@ -786,9 +795,11 @@ function Write-Report {
     if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
         return $null
     }
-    Assert-OutputDirectory $OutputDirectory $ProtectedPath
+    # Этот путь выполняется и после ошибки предварительной проверки.
+    $outputProtectedPaths = @($ProtectedPath) + @($DevDataPath, $StableDataPath, $SessionRoot)
+    Assert-OutputDirectory $OutputDirectory $outputProtectedPaths
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
-    Assert-OutputDirectory $OutputDirectory $ProtectedPath
+    Assert-OutputDirectory $OutputDirectory $outputProtectedPaths
     $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssffffZ')
     $name = "drm-acceptance-$Mode-$stamp-$([guid]::NewGuid().ToString('N').Substring(0, 8)).json"
     $path = Join-Path $OutputDirectory $name
@@ -1136,10 +1147,10 @@ function Invoke-SelfTest {
                     reviewer = 'lead'
                 }
                 Assert-IntegratedRevisionContract $pull $integrated | Out-Null
-                $squash = $pull.Clone()
+                $squash = Copy-ContractFields $pull
                 $squash['ancestryVerified'] = $false
                 Assert-IntegratedRevisionContract $squash $integrated | Out-Null
-                $stale = $pull.Clone()
+                $stale = Copy-ContractFields $pull
                 $stale['integratedReviewSha'] = $feature
                 $message = ''
                 try {
@@ -1173,7 +1184,7 @@ function Invoke-SelfTest {
                     [ordered]@{ name = 'self-review'; field = 'reviewer'; value = 'owner' }
                 )
                 foreach ($case in $negative) {
-                    $candidate = $evidence.Clone()
+                    $candidate = Copy-ContractFields $evidence
                     $candidate[$case['field']] = $case['value']
                     $message = ''
                     try {

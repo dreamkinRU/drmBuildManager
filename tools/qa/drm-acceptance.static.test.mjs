@@ -131,15 +131,19 @@ test("Output guard проверяет ancestors и ProtectedPath до и пос�
   assert.match(guard, /foreach \(\$protected in @\(\$ProtectedPaths\)\)/);
   assert.match(guard, /Assert-NoReparsePointsInExistingAncestors \$protectedFull 'ProtectedPath'/);
   assert.match(guard, /OutputDirectory must not overlap ProtectedPath/);
-  assert.match(guard, /Assert-OutputDirectory \$OutputDirectory \$ProtectedPath\s+New-Item[\s\S]+Assert-OutputDirectory \$OutputDirectory \$ProtectedPath/);
+  assert.ok(guard.includes("$roots['scriptRoot']"));
+  assert.ok(guard.includes("$outputProtectedPaths = @($ProtectedPath) + @($DevDataPath, $StableDataPath, $SessionRoot)"));
+  assert.match(guard, /Assert-OutputDirectory \$OutputDirectory \$outputProtectedPaths\s+New-Item[\s\S]+Assert-OutputDirectory \$OutputDirectory \$outputProtectedPaths/);
 });
 
 test("Remove-Fixture проверяет root, marker и всё дерево перед recursive removal", () => {
   const removal = section("function Remove-Fixture", "function New-DirectoryReparsePoint");
   const deleteIndex = removal.indexOf("Remove-Item -LiteralPath $root -Recurse -Force");
   assert.ok(deleteIndex > 0);
-  assert.ok(removal.lastIndexOf("Assert-NoReparsePointsInTree $root 'Fixture root'") < deleteIndex);
-  assert.ok(removal.lastIndexOf("Assert-NotReparsePoint $markerPath 'Fixture marker'") < deleteIndex);
+  for (const check of ["Assert-NoReparsePointsInTree $root 'Fixture root'", "Assert-NotReparsePoint $markerPath 'Fixture marker'"]) {
+    const index = removal.lastIndexOf(check);
+    assert.ok(index >= 0 && index < deleteIndex, check);
+  }
   assert.match(removal, /Fixture root must be a directory/);
 });
 
@@ -213,6 +217,8 @@ test("A2 synthetic digest отделяет provenance от фактически�
 });
 
 test("A3 synthetic contract покрывает integrated SHA и недоверенные evidence", () => {
+  assert.doesNotMatch(source, /\$(pull|evidence)\.Clone\(/);
+  assert.match(source, /\$candidate = Copy-ContractFields \$evidence/);
   assert.match(source, /function Assert-IntegratedRevisionContract/);
   assert.match(source, /function Assert-PhysicalEvidenceContract/);
   assert.match(source, /Invoke-FixtureCase 'a3-release-contract' 'independent-review'/);

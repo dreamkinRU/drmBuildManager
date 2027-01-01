@@ -28,7 +28,7 @@ Fixture PASS не закрывает продуктовый gate. В JSON report
 
 - Целевая среда: Windows 10 x64, Windows PowerShell 5.1; для аппаратной приёмки — видимая AMD RX 7800 XT и установленный драйвер.
 - Сценарий использует PowerShell 5.1-совместимые конструкции: `#Requires -Version 5.1`, `[ordered]`, `ConvertTo-Json`, `Get-CimInstance`, `Get-FileHash`, .NET Framework file APIs; без `??`, ternary, `&&`, `||`, `ForEach-Object -Parallel` и `-AsHashtable`.
-- Static Node tests проверяют исходные контракты, но не заменяют Windows PowerShell 5.1 parser и dynamic execution. В текущем окружении `pwsh` и `powershell` отсутствуют: parser/SelfTest — `NOT_RUN`/`UNAVAILABLE`, а не PASS.
+- Static Node tests проверяют исходные контракты, но не заменяют Windows PowerShell 5.1 parser и dynamic execution. Самотест с одним повтором прошёл в PowerShell 7.4.19 на Linux. Windows PowerShell 5.1 и Windows Junction остаются `NOT_RUN`.
 - Git с поддержкой `worktree` и `branch --show-current` нужен для `SELF_TEST`. Node.js 22 нужен только для статических контрактных тестов. Установка компонентов сценарием не выполняется.
 - Windows Junction и SymbolicLink имеют отдельные `junctionStatus`, `symbolicLinkStatus` и aggregate `platformCoverage`. Linux SymbolicLink не доказывает Windows Junction; создание symlink может быть `BLOCKED` политикой Windows, и это нельзя скрывать общим fixture PASS.
 
@@ -80,7 +80,7 @@ powershell -NoProfile -File tools/qa/drm-acceptance.ps1 `
 
 ## Адресные независимые регрессии A1–A3
 
-Текущая матрица привязана к signed HEAD после исправлений. Предыдущие `CONFIRMED GAP` и defective SHA сохранены как история в `DEV_RC_REVIEW.md`, но помечены `STALE` и не выдаются за состояние новых HEAD. `REAL PASS` ниже означает фактически выполненный source/targeted check, не физическую приёмку и не independent approval. Авторский handoff новых HEAD ещё требует независимого review.
+Результаты интеграции и точные ревизии приведены в [журнале проверки](DEV_RC_REVIEW.md). Таблица ниже сохраняет авторские результаты до исправлений интегратора. Их нельзя переносить на последующие SHA.
 
 | ID | Exact HEAD и фактическая регрессия | Текущий REAL result | Остаток / продуктовый run |
 |---|---|---|---|
