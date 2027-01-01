@@ -1012,7 +1012,7 @@ fn identity_digest(inputs: &BTreeMap<String, String>, target: &str, toolchain_sh
     let filtered: BTreeMap<&String, &String> = inputs.iter().filter(|(path, _)| {
         !native_only || !matches!(path.as_str(), "portable-next/ui/index.html" | "portable-next/ui/app.js" | "portable-next/ui/style.css")
     }).collect();
-    let bytes = serde_json::to_vec(&("dbm-core-inputs-v2", target, toolchain_sha256, filtered)).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(&("dbm-core-inputs-v3-live-dev", target, toolchain_sha256, filtered)).map_err(|e| e.to_string())?;
     Ok(build_graph::digest(&bytes))
 }
 
@@ -1086,7 +1086,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let manifest = revision.workspace.join("portable-next/Cargo.toml");
     let mut command = hidden_command("cargo");
-    command.args(["+1.100.1", "build", "--release", "--locked", "--manifest-path"]).arg(git_path_argument(&manifest)?)
+    command.args(["+1.100.1", "build", "--profile", "live-dev", "--locked", "--manifest-path"]).arg(git_path_argument(&manifest)?)
         .current_dir(git_path_argument(&revision.workspace)?)
         .env("CARGO_TARGET_DIR", git_path_argument(&target)?)
         .env("CARGO_TERM_COLOR", "never")
@@ -1094,7 +1094,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         .env("DBM_DEV_BUILD", "1")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     session.phase = "building".into();
-    session.operation = "Core: cargo build --release --locked".into();
+    session.operation = "Core: cargo build --profile live-dev --locked".into();
     session.compile_count = session.compile_count.saturating_add(1);
     session.save()?;
     publish(inner, session, generation);
@@ -1135,7 +1135,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     if verified_identity.key != identity.key || verified_identity.native_key != identity.native_key || verified_identity.toolchain_sha256 != identity.toolchain_sha256 {
         return Err("Реальные входы изменились во время Core build".into());
     }
-    let built = target.join("release").join(format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX));
+    let built = target.join("live-dev").join(format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX));
     let hash = file_sha256(&built)?;
     let directory = verified_exe.parent().ok_or("Нет каталога verified Core")?;
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
