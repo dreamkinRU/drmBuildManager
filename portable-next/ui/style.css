@@ -193,3 +193,17 @@ main{overflow-x:hidden}
 #doctorPanel{position:fixed;right:12px;bottom:52px;width:min(460px,94vw);max-height:65vh;overflow:auto;overflow-wrap:anywhere;white-space:normal;background:var(--panel,#151d24);border:1px solid var(--border);border-radius:12px;padding:14px;box-shadow:0 10px 32px #0005;z-index:30}
 #doctorChecks>div{border-top:1px solid var(--border);padding:7px 0}
 #doctorChecks small{display:block;letter-spacing:normal;text-transform:none;white-space:normal;overflow-wrap:anywhere}
+
+.dev-toggle{flex:none;min-width:54px;color:var(--green)!important;border-color:var(--green)!important}
+#devPanel[data-state=building],#devPanel[data-state=updating],#devPanel[data-state=restarting],#devPanel[data-state=starting]{border-color:var(--green)}
+#devPanel[data-state=failed] #devModeBadge{background:#653b42;color:#ffd7dd}
+.dev-controls{display:grid;grid-template-columns:minmax(180px,1fr) auto;gap:8px;align-items:end}
+.dev-controls label{grid-column:1/-1;margin:0}
+.dev-controls input{width:100%;font:12px Consolas,monospace}
+.dev-facts{margin-top:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.dev-facts strong,.dev-facts code,.dev-facts span{font-size:12px;overflow-wrap:anywhere}
+#devOperation{color:var(--text)}
+#devRecovery{padding:10px;border:1px solid #a66b3d;border-radius:8px;color:#ffd39d;white-space:pre-wrap}
+.dev-events{height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;background:#080f16;color:#bfd0d9;border:1px solid var(--border);border-radius:8px;font:11px/1.5 Consolas,monospace}
+#devChangeRows{max-height:140px;overflow:auto;font:11px/1.5 Consolas,monospace;overflow-wrap:anywhere}
+@media(max-width:650px){.dev-facts{grid-template-columns:1fr}.dev-controls{grid-template-columns:1fr}.dev-toggle{min-width:42px;padding-inline:6px}}

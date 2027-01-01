@@ -32,7 +32,7 @@ on:
         default: ''
 concurrency:
   group: studio-production-${{ github.event.label.name == 'verify-preview-update' && 'verify' || 'build' }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 jobs:
   retired-preview-publication:
     if: (github.event_name == 'workflow_dispatch' && inputs.publish_update) || (github.event_name == 'pull_request' && github.event.label.name == 'publish-preview-update')
@@ -176,8 +176,6 @@ jobs:
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/target
             ${{ runner.temp }}/studio/apps/desktop/src-tauri/permissions
           key: studio-compiled-compact-vulkan-v7-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
-          restore-keys: |
-            studio-compiled-compact-vulkan-v6-${{ runner.os }}-${{ env.STUDIO_IMAGE }}-${{ hashFiles('profiles/drmllmstudio/profile.json') }}-j${{ env.BUILD_PARALLELISM }}
       - name: Restore clean tracked inputs on an exact target hit
         if: steps.studio-target.outputs.cache-matched-key != ''
         shell: pwsh

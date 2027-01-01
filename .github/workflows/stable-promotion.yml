@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: stable-promotion
+  group: stable-publication-global
   cancel-in-progress: false
 jobs:
   preflight:

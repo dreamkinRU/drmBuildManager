@@ -4,6 +4,7 @@ use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{B
 use tauri::{Emitter,Manager};
 mod app_update;
 mod build_graph;
+mod dev_mode;
 mod studio;
 mod profile_recovery;
 mod window_probe;
@@ -3453,9 +3454,10 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
     Ok(cached_only && group_cached)
 }
 #[tauri::command]
-async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,workspace:String,profile_id:String,launch:bool,expected_sha:String)->Result<(),String>{
+async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,dev:tauri::State<'_,dev_mode::DevState>,workspace:String,profile_id:String,launch:bool,expected_sha:String)->Result<(),String>{
     {
         let mut job=state.0.lock().map_err(|e|e.to_string())?;
+        if dev.active(){return Err("Stable-сборка недоступна пока активен изолированный DEV".into())}
         if job.running||job.updating||launched_app_running()?{return Err("Сборка, обновление или запущенное приложение уже выполняется".into())}
         job.running=true;job.cancel=false;
     }
@@ -3503,7 +3505,7 @@ async fn open_output(path:String)->Result<(),String>{
     Ok(())
 }
 #[tauri::command]
-fn window_action(window:tauri::Window,action:String,state:tauri::State<'_,AppState>)->Result<(),String>{
+fn window_action(window:tauri::Window,action:String,state:tauri::State<'_,AppState>,dev:tauri::State<'_,dev_mode::DevState>)->Result<(),String>{
     let result=match action.as_str(){
         "drag"=>window.start_dragging(),
         "minimize"=>window.hide(),
@@ -3511,6 +3513,7 @@ fn window_action(window:tauri::Window,action:String,state:tauri::State<'_,AppSta
         "close"=>{
             let job=state.0.lock().map_err(|e|e.to_string())?;
             if job.running||job.updating{return Err("Дождитесь завершения сборки или обновления".into())}
+            if dev.busy(){return Err("Остановите DEV кнопкой возврата к Stable до завершения операции".into())}
             window.app_handle().exit(0);Ok(())
         },
         _=>return Err("Unknown window action".into())
@@ -3932,11 +3935,13 @@ fn main(){
         std::process::exit(code);
     }
     tauri::Builder::default().manage(AppState(Arc::new(Mutex::new(JobState::default()))))
+        .manage(dev_mode::DevState::default())
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window,event| {
             if let tauri::WindowEvent::CloseRequested { api, .. }=event {
                 let state=window.state::<AppState>();
                 if state.0.lock().map(|job|job.running||job.updating).unwrap_or(true){api.prevent_close();}
+                if window.state::<dev_mode::DevState>().busy(){api.prevent_close();}
             }
         })
         .setup(move |app| {
@@ -4035,7 +4040,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,check_staged_update,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,cleanup_service_projects,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,check_staged_update,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,cleanup_service_projects,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready,dev_mode::dev_start,dev_mode::dev_status,dev_mode::dev_stop,dev_mode::dev_frontend_asset,dev_mode::dev_frontend_bundle,dev_mode::dev_frontend_javascript])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]

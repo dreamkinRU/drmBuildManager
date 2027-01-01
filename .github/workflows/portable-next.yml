@@ -32,7 +32,7 @@ permissions:
   pull-requests: read
 concurrency:
   group: builder-fast-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 jobs:
   fast:
     runs-on: windows-latest
