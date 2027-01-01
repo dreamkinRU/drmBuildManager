@@ -20,10 +20,16 @@ SPEC.loader.exec_module(rc)
 REPO = "dreamkinRU/drmBuildManager"
 OWNER = "dreamkinRU"
 SOURCE = "a" * 40
+HEAD = "b" * 40
 OLD_SOURCE = "0" * 40
 TREE = "c" * 40
 RECIPE = "d" * 40
 ENVIRONMENT = "e" * 40
+PARENT = "f" * 40
+BLOB = "1" * 40
+REVIEWER = "lead"
+ACCEPTOR = "acceptor"
+AUTHOR = "author"
 
 
 def write_json(path: Path, value: object) -> None:
@@ -152,6 +158,21 @@ class MockTransport:
         del self.releases[tag]
 
 
+class MockGitHubTransport:
+    def __init__(self, responses: dict[str, object]):
+        self.responses = responses
+        self.requests: list[tuple[str, str]] = []
+
+    def get(self, repo: str, path: str) -> object:
+        self.requests.append((repo, path))
+        if repo != REPO or path not in self.responses:
+            raise rc.ReleaseError(f"HTTP 404 {repo}/{path}")
+        value = self.responses[path]
+        if isinstance(value, Exception):
+            raise value
+        return copy.deepcopy(value)
+
+
 class PublicationFixture:
     def __init__(self, root: Path, mode: str):
         self.root = root
@@ -162,8 +183,10 @@ class PublicationFixture:
         write_json(self.candidate / "update.json", {"version": "0.2.0", "sourceSha": SOURCE})
         fast = root / "fast.json"
         production = root / "production.json"
+        review = root / "review.json"
         write_json(fast, proof(SOURCE, ["fast", "native"]))
         write_json(production, proof(SOURCE, ["production", "profile"]))
+        write_json(review, proof(SOURCE, ["review"]))
         manifest_args = argparse.Namespace(
             root=self.candidate,
             project="drmBuildManager",
@@ -175,7 +198,7 @@ class PublicationFixture:
             recipe_sha=RECIPE,
             environment_recipe=".github/actions/dbm-cache/action.yml",
             environment_recipe_sha=ENVIRONMENT,
-            proof=[str(fast), str(production)],
+            proof=[str(fast), str(production), str(review)],
         )
         self.manifest_sha = rc.create_manifest(manifest_args)["manifest_sha256"]
         self.baseline = root / "baseline"
@@ -201,20 +224,70 @@ class PublicationFixture:
         self.after = root / "after.json"
         write_json(self.before, self.metadata)
         write_json(self.after, self.metadata)
-        self.physical = root / "physical.json"
-        write_json(self.physical, {
-            "schema": "drm.physical-evidence.v1",
+        self.pr = 111
+        self.issue = 108
+        self.comment_id = 500
+        manifest_value = json.loads((self.candidate / "rc-manifest.json").read_text(encoding="utf-8"))
+        self.physical_evidence = {
+            "schema": "drm.physical-evidence.v2",
             "project": "drmBuildManager",
+            "cycle_id": "cycle-1",
             "source_sha": SOURCE,
+            "manifest_sha256": self.manifest_sha,
             "result": "PASS",
             "windows10": True,
-            "owner": OWNER,
-            "evidence_url": "https://github.com/dreamkinRU/drmBuildManager/issues/108#physical",
+            "windows_architecture": "x64",
+            "acceptor": ACCEPTOR,
             "tested_at": "2027-01-01T12:00:00Z",
-            "artifact_sha256": hashlib.sha256((self.candidate / "drmbuildmanager.exe").read_bytes()).hexdigest(),
-        })
-        self.review = root / "review.json"
-        write_json(self.review, {"status": "PASS", "gate": "review", "source_sha": SOURCE, "reviewer": "lead"})
+            "artifacts": [{"path": record["path"], "sha256": record["sha256"], "bytes": record["bytes"]} for record in manifest_value["payload"]],
+        }
+        comparison = {
+            "status": "ahead",
+            "merge_base_commit": {"sha": PARENT},
+            "files": [{"filename": "README.md", "previous_filename": None, "status": "modified", "sha": BLOB}],
+        }
+        issue_url = f"https://github.com/{REPO}/issues/{self.issue}"
+        self.responses = {
+            f"pulls/{self.pr}": {
+                "number": self.pr,
+                "head": {"sha": HEAD, "repo": {"full_name": REPO}},
+                "base": {"ref": "develop", "sha": PARENT, "repo": {"full_name": REPO}},
+                "user": {"login": AUTHOR},
+                "merged": True,
+                "merged_at": "2027-01-01T11:00:00Z",
+                "merge_commit_sha": SOURCE,
+                "html_url": f"https://github.com/{REPO}/pull/{self.pr}",
+            },
+            f"pulls/{self.pr}/reviews?per_page=100": [{
+                "state": "APPROVED",
+                "commit_id": HEAD,
+                "user": {"login": REVIEWER},
+                "author_association": "MEMBER",
+                "html_url": f"https://github.com/{REPO}/pull/{self.pr}#pullrequestreview-1",
+            }],
+            f"pulls/{self.pr}/commits?per_page=100": [{"sha": HEAD, "author": {"login": AUTHOR}}],
+            f"commits/{SOURCE}": {"sha": SOURCE, "parents": [{"sha": PARENT}, {"sha": HEAD}]},
+            f"compare/{PARENT}...{HEAD}?per_page=100": copy.deepcopy(comparison),
+            f"compare/{PARENT}...{SOURCE}?per_page=100": copy.deepcopy(comparison),
+            "git/refs/heads/develop": {"ref": "refs/heads/develop", "object": {"type": "commit", "sha": SOURCE}},
+            f"compare/{SOURCE}...{SOURCE}?per_page=100": {"status": "identical", "merge_base_commit": {"sha": SOURCE}, "files": []},
+            f"issues/{self.issue}": {
+                "number": self.issue,
+                "repository_url": f"https://api.github.com/repos/{REPO}",
+                "html_url": issue_url,
+            },
+            f"issues/comments/{self.comment_id}": {
+                "id": self.comment_id,
+                "issue_url": f"https://api.github.com/repos/{REPO}/issues/{self.issue}",
+                "html_url": f"{issue_url}#issuecomment-{self.comment_id}",
+                "user": {"login": ACCEPTOR},
+                "author_association": "COLLABORATOR",
+                "minimized": False,
+                "updated_at": "2027-01-01T12:01:00Z",
+                "body": "",
+            },
+        }
+        self.github = MockGitHubTransport(self.responses)
         self.transport = MockTransport(root)
         self.transport.add_release(self.baseline_tag, self.metadata, self.baseline)
         self.args = argparse.Namespace(
@@ -228,9 +301,14 @@ class PublicationFixture:
             version="0.2.0",
             manifest_sha256=self.manifest_sha,
             primary_asset="drmbuildmanager.exe",
-            physical_evidence=self.physical,
-            physical_evidence_sha256=rc.digest(self.physical),
-            review_proof=self.review,
+            pr=self.pr,
+            reviewer=REVIEWER,
+            physical_issue=self.issue,
+            physical_comment_id=self.comment_id,
+            physical_evidence_sha256="",
+            physical_acceptor=ACCEPTOR,
+            physical_proof_output=root / "physical-proof.json",
+            review_proof_output=root / "review-proof.json",
             baseline_root=self.baseline,
             baseline_before=self.before,
             baseline_after=self.after,
@@ -241,6 +319,18 @@ class PublicationFixture:
             baseline_manifest_sha256=rc.digest(self.baseline / "update.json"),
             output=root / "publication-report.json",
         )
+        self.refresh_physical()
+
+    def refresh_physical(self) -> None:
+        body = json.dumps(self.physical_evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        self.responses[f"issues/comments/{self.comment_id}"]["body"] = body
+        self.args.physical_evidence_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+    def publish(self) -> dict[str, object]:
+        return rc.publish_release(self.args, self.transport, self.github)
+
+    def verify_review(self) -> dict[str, object]:
+        return rc.verify_review(self.args, self.github)
 
     def refresh_update_baseline(self) -> None:
         published = self.transport.get_release("latest")
@@ -284,66 +374,146 @@ class PublicationTests(unittest.TestCase):
         else:
             os.environ["DRM_PUBLICATION_LOCK"] = self.old_lock
 
-    def test_review_requires_merged_develop_and_independent_exact_head(self):
-        pull = {
-            "number": 111,
-            "head": {"sha": SOURCE},
-            "base": {"ref": "develop"},
-            "user": {"login": "author"},
-            "merged": True,
-            "html_url": "https://example.invalid/pr/111",
-        }
-        reviews = [{
-            "state": "APPROVED",
-            "commit_id": SOURCE,
-            "user": {"login": "lead"},
-            "html_url": "https://example.invalid/review/1",
-        }]
-        result = rc.evaluate_review(pull, reviews, SOURCE)
-        self.assertEqual(result["status"], "PASS")
-        self.assertEqual(result["reviewer"], "lead")
-        reviews.append({"state": "CHANGES_REQUESTED", "commit_id": SOURCE, "user": {"login": "lead"}})
-        with self.assertRaises(rc.ReleaseError):
-            rc.evaluate_review(pull, reviews, SOURCE)
-        reviews.pop()
-        reviews[0]["user"]["login"] = "author"
-        with self.assertRaises(rc.ReleaseError):
-            rc.evaluate_review(pull, reviews, SOURCE)
-        reviews[0]["user"]["login"] = "lead"
-        reviews[0]["commit_id"] = "b" * 40
-        with self.assertRaises(rc.ReleaseError):
-            rc.evaluate_review(pull, reviews, SOURCE)
-        pull["merged"] = False
-        with self.assertRaises(rc.ReleaseError):
-            rc.evaluate_review(pull, reviews, SOURCE)
+    def assert_rejected_without_mutation(self, mutate) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            mutate(fixture)
+            with self.assertRaises(rc.ReleaseError):
+                fixture.publish()
+            self.assertEqual(fixture.transport.mutations, [])
+            self.assertFalse(fixture.args.output.exists())
+
+    def test_review_supports_merge_squash_and_later_develop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            result = fixture.verify_review()
+            self.assertEqual(result["merge_method"], "merge")
+            self.assertEqual(result["head"], HEAD)
+            self.assertEqual(result["source_sha"], SOURCE)
+            fixture.responses[f"commits/{SOURCE}"]["parents"] = [{"sha": PARENT}]
+            self.assertEqual(fixture.verify_review()["merge_method"], "squash")
+            fixture.args.dispatch_sha = SOURCE
+            self.assertEqual(fixture.verify_review()["dispatch_sha"], SOURCE)
+            fixture.args.dispatch_sha = HEAD
+            with self.assertRaises(rc.ReleaseError):
+                fixture.verify_review()
+            fixture.args.dispatch_sha = SOURCE
+            later = "2" * 40
+            fixture.responses["git/refs/heads/develop"]["object"]["sha"] = later
+            fixture.responses[f"compare/{SOURCE}...{later}?per_page=100"] = {"status": "ahead", "merge_base_commit": {"sha": SOURCE}, "files": []}
+            result = fixture.verify_review()
+            self.assertEqual(result["source_sha"], SOURCE)
+            self.assertEqual(result["develop_sha"], later)
+
+    def test_review_rejects_stale_foreign_and_substituted_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            reviews = fixture.responses[f"pulls/{fixture.pr}/reviews?per_page=100"]
+            reviews[0]["commit_id"] = SOURCE
+            with self.assertRaises(rc.ReleaseError):
+                fixture.verify_review()
+            reviews[0]["commit_id"] = HEAD
+            reviews[0]["author_association"] = "NONE"
+            with self.assertRaises(rc.ReleaseError):
+                fixture.verify_review()
+            reviews[0]["author_association"] = "MEMBER"
+            fixture.args.reviewer = AUTHOR
+            with self.assertRaises(rc.ReleaseError):
+                fixture.verify_review()
+            fixture.args.reviewer = REVIEWER
+            fixture.responses[f"pulls/{fixture.pr}/commits?per_page=100"][0]["author"]["login"] = REVIEWER
+            with self.assertRaises(rc.ReleaseError):
+                fixture.verify_review()
+            fixture.responses[f"pulls/{fixture.pr}/commits?per_page=100"][0]["author"]["login"] = AUTHOR
+            fixture.responses[f"compare/{PARENT}...{SOURCE}?per_page=100"]["files"][0]["sha"] = "2" * 40
+            with self.assertRaises(rc.ReleaseError):
+                fixture.verify_review()
+            fixture.responses[f"compare/{PARENT}...{SOURCE}?per_page=100"]["files"][0]["sha"] = BLOB
+            fixture.responses[f"compare/{SOURCE}...{SOURCE}?per_page=100"]["status"] = "diverged"
+            with self.assertRaises(rc.ReleaseError):
+                fixture.verify_review()
+
+    def test_physical_evidence_rejects_foreign_self_stale_and_tampering(self):
+        def foreign_author(fixture):
+            fixture.responses[f"issues/comments/{fixture.comment_id}"]["user"]["login"] = "mallory"
+
+        def untrusted_author(fixture):
+            fixture.responses[f"issues/comments/{fixture.comment_id}"]["author_association"] = "NONE"
+
+        def self_acceptance(fixture):
+            fixture.responses[f"issues/comments/{fixture.comment_id}"]["user"]["login"] = AUTHOR
+            fixture.responses[f"issues/comments/{fixture.comment_id}"]["author_association"] = "OWNER"
+            fixture.args.physical_acceptor = AUTHOR
+            fixture.physical_evidence["acceptor"] = AUTHOR
+            fixture.refresh_physical()
+
+        def stale_sha(fixture):
+            fixture.physical_evidence["source_sha"] = OLD_SOURCE
+            fixture.refresh_physical()
+
+        def artifact_tamper(fixture):
+            fixture.physical_evidence["artifacts"][0]["sha256"] = "0" * 64
+            fixture.refresh_physical()
+
+        def manifest_tamper(fixture):
+            fixture.physical_evidence["manifest_sha256"] = "0" * 64
+            fixture.refresh_physical()
+
+        def missing_source(fixture):
+            del fixture.responses[f"issues/comments/{fixture.comment_id}"]
+
+        def body_substitution(fixture):
+            fixture.responses[f"issues/comments/{fixture.comment_id}"]["body"] = "{}"
+
+        def wrong_repository(fixture):
+            fixture.responses[f"issues/comments/{fixture.comment_id}"]["issue_url"] = f"https://api.github.com/repos/other/repo/issues/{fixture.issue}"
+
+        for mutate in (foreign_author, untrusted_author, self_acceptance, stale_sha, artifact_tamper, manifest_tamper, missing_source, body_substitution, wrong_repository):
+            with self.subTest(mutate=mutate.__name__):
+                self.assert_rejected_without_mutation(mutate)
+
+    def test_publish_refetches_and_overwrites_local_proof_substitution(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            write_json(fixture.args.review_proof_output, {"status": "PASS", "gate": "review", "source_sha": SOURCE, "reviewer": "mallory"})
+            write_json(fixture.args.physical_proof_output, {"status": "PASS", "gate": "physical", "source_sha": SOURCE, "acceptor": "mallory"})
+            report = fixture.publish()
+            self.assertEqual(report["status"], "PUBLISHED")
+            review = json.loads(fixture.args.review_proof_output.read_text(encoding="utf-8"))
+            physical = json.loads(fixture.args.physical_proof_output.read_text(encoding="utf-8"))
+            self.assertEqual(review["reviewer"], REVIEWER)
+            self.assertEqual(review["head"], HEAD)
+            self.assertEqual(physical["acceptor"], ACCEPTOR)
+            self.assertEqual(physical["source"]["comment_id"], fixture.comment_id)
+            self.assertEqual(physical["manifest_sha256"], fixture.manifest_sha)
 
     def test_create_publication_and_repeat_are_exact_and_idempotent(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = PublicationFixture(Path(temporary), "create")
-            report = rc.publish_release(fixture.args, fixture.transport)
+            report = fixture.publish()
             self.assertEqual(report["status"], "PUBLISHED")
             self.assertEqual(report["lock"], rc.PUBLICATION_LOCK)
             self.assertEqual(set(report["gates"]), rc.PUBLICATION_GATES)
             target = fixture.transport.get_release("v0.2.0")
             rc.require_release_payload(target, json.loads((fixture.candidate / "rc-manifest.json").read_text(encoding="utf-8"))["payload"])
             mutations = len(fixture.transport.mutations)
-            repeated = rc.publish_release(fixture.args, fixture.transport)
+            repeated = fixture.publish()
             self.assertEqual(repeated["status"], "ALREADY_PUBLISHED")
             self.assertEqual(len(fixture.transport.mutations), mutations)
             target["body"] = "foreign transaction"
             fixture.transport.releases["v0.2.0"] = target
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertEqual(len(fixture.transport.mutations), mutations)
 
     def test_update_publication_and_repeat_are_idempotent(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = PublicationFixture(Path(temporary), "update")
-            report = rc.publish_release(fixture.args, fixture.transport)
+            report = fixture.publish()
             self.assertEqual(report["status"], "PUBLISHED")
             fixture.refresh_update_baseline()
             mutations = len(fixture.transport.mutations)
-            repeated = rc.publish_release(fixture.args, fixture.transport)
+            repeated = fixture.publish()
             self.assertEqual(repeated["status"], "ALREADY_PUBLISHED")
             self.assertEqual(len(fixture.transport.mutations), mutations)
 
@@ -352,7 +522,7 @@ class PublicationTests(unittest.TestCase):
             fixture = PublicationFixture(Path(temporary), "create")
             fixture.transport.fail_upload_at = 2
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertIsNone(fixture.transport.get_release_optional("v0.2.0"))
             report = json.loads(fixture.args.output.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "ROLLED_BACK")
@@ -364,7 +534,7 @@ class PublicationTests(unittest.TestCase):
             fixture = PublicationFixture(Path(temporary), "update")
             fixture.transport.fail_edit_at = 1
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             report = json.loads(fixture.args.output.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "ROLLED_BACK")
             current = fixture.transport.get_release("latest")
@@ -385,7 +555,7 @@ class PublicationTests(unittest.TestCase):
             fixture.transport.create_release = foreign_create
             fixture.transport.fail_upload_at = 1
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertEqual(fixture.transport.get_release("v0.2.0")["body"], "foreign transaction")
             report = json.loads(fixture.args.output.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "ROLLBACK_FAILED")
@@ -395,7 +565,7 @@ class PublicationTests(unittest.TestCase):
             fixture = PublicationFixture(Path(temporary), "create")
             fixture.args.physical_evidence_sha256 = "0" * 64
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertEqual(fixture.transport.mutations, [])
             self.assertFalse(fixture.args.output.exists())
         with tempfile.TemporaryDirectory() as temporary:
@@ -404,7 +574,7 @@ class PublicationTests(unittest.TestCase):
             changed["name"] = "Concurrent change"
             fixture.transport.releases[fixture.baseline_tag] = changed
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertEqual(fixture.transport.mutations, [])
 
     def test_create_and_asset_cas_failures_before_mutation_do_not_roll_back(self):
@@ -412,14 +582,14 @@ class PublicationTests(unittest.TestCase):
             fixture = PublicationFixture(Path(temporary), "create")
             fixture.transport.fail_create = True
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertEqual(fixture.transport.mutations, [])
             self.assertFalse(fixture.args.output.exists())
         with tempfile.TemporaryDirectory() as temporary:
             fixture = PublicationFixture(Path(temporary), "update")
             fixture.transport.fail_cas_upload_at = 1
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertEqual(fixture.transport.mutations, [])
             self.assertFalse(fixture.args.output.exists())
 
@@ -435,7 +605,7 @@ class PublicationTests(unittest.TestCase):
 
             fixture.transport.edit_release = foreign_edit
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertEqual(fixture.transport.get_release("latest")["name"], "foreign metadata")
             report = json.loads(fixture.args.output.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "ROLLBACK_FAILED")
@@ -444,10 +614,10 @@ class PublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = PublicationFixture(Path(temporary), "create")
             fixture.use_checksum_baseline()
-            report = rc.publish_release(fixture.args, fixture.transport)
+            report = fixture.publish()
             self.assertEqual(report["status"], "PUBLISHED")
             mutations = len(fixture.transport.mutations)
-            repeated = rc.publish_release(fixture.args, fixture.transport)
+            repeated = fixture.publish()
             self.assertEqual(repeated["status"], "ALREADY_PUBLISHED")
             self.assertEqual(len(fixture.transport.mutations), mutations)
         with tempfile.TemporaryDirectory() as temporary:
@@ -456,7 +626,7 @@ class PublicationTests(unittest.TestCase):
             manifest.write_text(f"{'0' * 64}  {fixture.args.primary_asset}\n", encoding="ascii")
             fixture.args.baseline_manifest_sha256 = rc.digest(manifest)
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertEqual(fixture.transport.mutations, [])
             self.assertFalse(fixture.args.output.exists())
 
@@ -465,7 +635,7 @@ class PublicationTests(unittest.TestCase):
             fixture = PublicationFixture(Path(temporary), "create")
             os.environ["DRM_PUBLICATION_LOCK"] = "wrong-lock"
             with self.assertRaises(rc.ReleaseError):
-                rc.publish_release(fixture.args, fixture.transport)
+                fixture.publish()
             self.assertEqual(fixture.transport.mutations, [])
 
 

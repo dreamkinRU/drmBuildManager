@@ -18,9 +18,11 @@ PLAN_SCHEMA = "drm.stable-promotion-plan.v1"
 MANIFEST_NAME = "rc-manifest.json"
 CHECKSUM_NAME = "RC-SHA256SUMS.txt"
 RELEASE_COMMAND = "Готовим релиз"
-REQUIRED_GATES = {"fast", "production", "native", "profile"}
-PUBLICATION_GATES = REQUIRED_GATES | {"physical", "review"}
+REQUIRED_GATES = {"fast", "production", "native", "profile", "review"}
+PUBLICATION_GATES = REQUIRED_GATES | {"physical"}
 PUBLICATION_LOCK = "stable-publication-global"
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+PHYSICAL_SCHEMA = "drm.physical-evidence.v2"
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 ARTIFACT_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -185,10 +187,7 @@ def dev_check(base: str, head: str, root: Path) -> dict[str, object]:
 def authorize(actor: str, owner: str, ref: str, command: str, stage: str) -> None:
     require(actor == owner and bool(actor), "Repository owner approval required")
     require(command == RELEASE_COMMAND, "Exact owner command required: Готовим релиз")
-    if stage == "stable":
-        require(ref == "refs/heads/develop", "Stable dry-run requires develop")
-    else:
-        require(ref == "refs/heads/develop" or ref.startswith("refs/heads/feature/"), "RC requires develop or feature/*")
+    require(ref == "refs/heads/develop", f"{stage} requires an integrated develop revision")
 
 
 def api(repo: str, path: str) -> object:
@@ -545,65 +544,300 @@ def require_release_payload(release: dict[str, object], payload: list[dict[str, 
         require(asset["digest"] == f"sha256:{record['sha256']}" and asset["bytes"] == record["bytes"], f"Published asset digest mismatch: {name}")
 
 
-def evaluate_review(pull: dict[str, object], reviews: list[dict[str, object]], source_sha: str) -> dict[str, object]:
+class GhGitHubTransport:
+    def get(self, repo: str, path: str) -> object:
+        return api(repo, path)
+
+
+def comparison_files(comparison: dict[str, object]) -> list[dict[str, object]]:
+    require(isinstance(comparison, dict), "Invalid compare API response")
+    files = comparison.get("files")
+    require(isinstance(files, list) and len(files) < 100, "Compare response is missing or paginated; narrower exact review required")
+    records: list[dict[str, object]] = []
+    for value in files:
+        require(isinstance(value, dict), "Invalid compare file entry")
+        filename = value.get("filename")
+        previous = value.get("previous_filename")
+        status = value.get("status")
+        blob_sha = value.get("sha")
+        require(isinstance(filename, str) and safe_path(filename).as_posix() == filename, "Invalid compared filename")
+        require(previous is None or isinstance(previous, str), "Invalid compared previous filename")
+        require(isinstance(status, str) and bool(status), "Compared file status missing")
+        require(isinstance(blob_sha, str) and HEX40.fullmatch(blob_sha) is not None, "Compared blob SHA missing")
+        records.append({"filename": filename, "previous_filename": previous, "status": status, "sha": blob_sha})
+    return sorted(records, key=lambda record: str(record["filename"]))
+
+
+def evaluate_review(
+    pull: dict[str, object],
+    reviews: list[dict[str, object]],
+    source_sha: str,
+    integration: dict[str, object],
+    expected_reviewer: str,
+    dispatch_sha: str | None = None,
+) -> dict[str, object]:
+    require(HEX40.fullmatch(source_sha) is not None, "Invalid integrated source SHA")
+    require(isinstance(pull, dict) and isinstance(integration, dict), "Invalid review integration response")
+    require(len(reviews) < 100, "Review response is paginated; narrower exact review required")
     head = pull.get("head") or {}
     base = pull.get("base") or {}
     author = pull.get("user") or {}
-    require(isinstance(head, dict) and head.get("sha") == source_sha, "Review PR head mismatch")
+    repo = integration.get("repo")
+    require(isinstance(repo, str) and bool(repo), "Review repository missing")
+    require(isinstance(head, dict) and isinstance(head.get("sha"), str) and HEX40.fullmatch(head["sha"]) is not None, "Review PR head missing")
+    head_sha = str(head["sha"])
+    head_repo = head.get("repo") or {}
+    require(isinstance(head_repo, dict) and head_repo.get("full_name") == repo, "Review PR head repository mismatch")
     require(isinstance(base, dict) and base.get("ref") == "develop", "Review PR base must be develop")
-    require(pull.get("merged") is True, "Review PR is not merged")
+    base_repo = base.get("repo") or {}
+    require(isinstance(base_repo, dict) and base_repo.get("full_name") == repo, "Review PR base repository mismatch")
+    require(pull.get("merged") is True and bool(pull.get("merged_at")), "Review PR is not merged")
+    require(pull.get("merge_commit_sha") == source_sha, "RC source is not the integrated PR merge commit")
     require(isinstance(author, dict) and bool(author.get("login")), "Review PR author missing")
+    commit_values = integration.get("commits")
+    require(isinstance(commit_values, list) and 0 < len(commit_values) < 100, "Review PR commits are missing or paginated")
+    authors = {str(author["login"])}
+    for value in commit_values:
+        require(isinstance(value, dict) and isinstance(value.get("sha"), str) and HEX40.fullmatch(value["sha"]) is not None, "Invalid review PR commit")
+        commit_author = value.get("author") or {}
+        require(isinstance(commit_author, dict) and bool(commit_author.get("login")), "Review PR commit author missing")
+        authors.add(str(commit_author["login"]))
+    require(any(value["sha"] == head_sha for value in commit_values), "Review PR head commit missing")
+    require(bool(expected_reviewer) and expected_reviewer not in authors, "Independent reviewer policy mismatch")
+    if dispatch_sha is not None:
+        require(HEX40.fullmatch(dispatch_sha) is not None and dispatch_sha == source_sha, "RC dispatch is not the exact integrated develop SHA")
+    integrated_commit = integration.get("commit")
+    require(isinstance(integrated_commit, dict) and integrated_commit.get("sha") == source_sha, "Integrated commit identity mismatch")
+    parents = integrated_commit.get("parents")
+    require(isinstance(parents, list) and parents, "Integrated commit parents missing")
+    parent_shas: list[str] = []
+    for parent in parents:
+        require(isinstance(parent, dict) and isinstance(parent.get("sha"), str) and HEX40.fullmatch(parent["sha"]) is not None, "Invalid integrated commit parent")
+        parent_shas.append(str(parent["sha"]))
+    if len(parent_shas) == 2 and parent_shas[1] == head_sha and source_sha != head_sha:
+        merge_method = "merge"
+    elif len(parent_shas) == 1 and source_sha != head_sha:
+        merge_method = "squash"
+    else:
+        raise ReleaseError("Unsupported merge identity; ordinary merge or squash required")
+    parent_sha = parent_shas[0]
+    reviewed_comparison = integration.get("reviewed_compare")
+    integrated_comparison = integration.get("integrated_compare")
+    require(isinstance(reviewed_comparison, dict) and isinstance(integrated_comparison, dict), "Review diff response missing")
+    reviewed_files = comparison_files(reviewed_comparison)
+    integrated_files = comparison_files(integrated_comparison)
+    reviewed_base = reviewed_comparison.get("merge_base_commit") or {}
+    require(isinstance(reviewed_base, dict) and isinstance(reviewed_base.get("sha"), str) and HEX40.fullmatch(reviewed_base["sha"]) is not None, "Reviewed diff merge base missing")
+    require(bool(reviewed_files), "Reviewed PR diff is empty")
+    require(integrated_files == reviewed_files, "Integrated diff differs from the independently reviewed PR head")
+    integrated_base = integrated_comparison.get("merge_base_commit") or {}
+    require(isinstance(integrated_base, dict) and integrated_base.get("sha") == parent_sha, "Integrated diff base mismatch")
+    develop_sha = integration.get("develop_sha")
+    develop_comparison = integration.get("develop_compare")
+    require(isinstance(develop_sha, str) and HEX40.fullmatch(develop_sha) is not None, "Current develop SHA missing")
+    require(isinstance(develop_comparison, dict), "Develop ancestry response missing")
+    require(develop_comparison.get("status") in {"identical", "ahead"}, "RC source is not contained in current develop")
+    develop_base = develop_comparison.get("merge_base_commit") or {}
+    require(isinstance(develop_base, dict) and develop_base.get("sha") == source_sha, "Develop ancestry merge base mismatch")
     approved = []
     for index, review in enumerate(reviews):
+        require(isinstance(review, dict), "Invalid review entry")
         reviewer = review.get("user") or {}
-        if not isinstance(reviewer, dict) or not reviewer.get("login") or reviewer.get("login") == author.get("login"):
+        if not isinstance(reviewer, dict) or reviewer.get("login") != expected_reviewer or reviewer.get("login") == author.get("login"):
             continue
-        if review.get("state") != "APPROVED" or review.get("commit_id") != source_sha:
+        if review.get("author_association") not in TRUSTED_ASSOCIATIONS:
+            continue
+        if review.get("state") != "APPROVED" or review.get("commit_id") != head_sha:
             continue
         blocked = any(
-            isinstance(later.get("user"), dict)
-            and later["user"].get("login") == reviewer.get("login")
+            isinstance(later, dict)
+            and isinstance(later.get("user"), dict)
+            and later["user"].get("login") == expected_reviewer
             and later.get("state") in {"CHANGES_REQUESTED", "DISMISSED"}
             for later in reviews[index + 1:]
         )
         if not blocked:
             approved.append(review)
-    require(approved, "Independent exact-head approval missing")
+    require(approved, "Independent exact-head approval with trusted association missing")
     selected = approved[-1]
     reviewer = selected.get("user") or {}
+    encoded_diff = json.dumps(reviewed_files, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return {
         "status": "PASS",
         "gate": "review",
+        "gates": ["review"],
         "source_sha": source_sha,
+        "merge_commit_sha": source_sha,
+        "merge_method": merge_method,
         "pr": pull.get("number"),
         "base": base.get("ref"),
-        "head": head.get("sha"),
+        "head": head_sha,
         "author": author.get("login"),
+        "authors": sorted(authors),
         "reviewer": reviewer.get("login"),
+        "reviewer_association": selected.get("author_association"),
         "url": pull.get("html_url"),
         "review_url": selected.get("html_url"),
+        "develop_sha": develop_sha,
+        "dispatch_sha": dispatch_sha,
+        "files": reviewed_files,
+        "diff_sha256": hashlib.sha256(encoded_diff).hexdigest(),
     }
 
 
-def evaluate_physical(evidence: dict[str, object], project: str, source_sha: str, primary_asset: str, payload: list[dict[str, object]], owner: str) -> dict[str, object]:
-    require(evidence.get("schema") == "drm.physical-evidence.v1", "Physical evidence schema mismatch")
-    require(evidence.get("project") == project and evidence.get("source_sha") == source_sha, "Physical evidence candidate mismatch")
+def verify_review(args: argparse.Namespace, github: GhGitHubTransport) -> dict[str, object]:
+    source_sha = args.source_sha.lower()
+    require(HEX40.fullmatch(source_sha) is not None, "Invalid integrated source SHA")
+    require(isinstance(args.pr, int) and args.pr > 0, "Invalid review PR")
+    pull = github.get(args.repo, f"pulls/{args.pr}")
+    require(isinstance(pull, dict), "Invalid pull API response")
+    require(pull.get("merge_commit_sha") == source_sha, "RC source is not the integrated PR merge commit")
+    head = pull.get("head") or {}
+    require(isinstance(head, dict) and isinstance(head.get("sha"), str) and HEX40.fullmatch(head["sha"]) is not None, "Review PR head missing")
+    head_sha = str(head["sha"])
+    reviews = github.get(args.repo, f"pulls/{args.pr}/reviews?per_page=100")
+    require(isinstance(reviews, list), "Invalid review API response")
+    commits = github.get(args.repo, f"pulls/{args.pr}/commits?per_page=100")
+    require(isinstance(commits, list), "Invalid review commits API response")
+    integrated_commit = github.get(args.repo, f"commits/{source_sha}")
+    require(isinstance(integrated_commit, dict), "Invalid integrated commit API response")
+    parents = integrated_commit.get("parents")
+    require(isinstance(parents, list) and parents and isinstance(parents[0], dict), "Integrated commit parents missing")
+    parent_sha = parents[0].get("sha")
+    require(isinstance(parent_sha, str) and HEX40.fullmatch(parent_sha) is not None, "Integrated parent SHA missing")
+    reviewed_compare = github.get(args.repo, f"compare/{parent_sha}...{head_sha}?per_page=100")
+    integrated_compare = github.get(args.repo, f"compare/{parent_sha}...{source_sha}?per_page=100")
+    develop_ref = github.get(args.repo, "git/refs/heads/develop")
+    require(isinstance(develop_ref, dict) and develop_ref.get("ref") == "refs/heads/develop", "Develop ref response mismatch")
+    develop_object = develop_ref.get("object") or {}
+    require(isinstance(develop_object, dict) and develop_object.get("type") == "commit", "Develop ref is not a commit")
+    develop_sha = develop_object.get("sha")
+    require(isinstance(develop_sha, str) and HEX40.fullmatch(develop_sha) is not None, "Current develop SHA missing")
+    develop_compare = github.get(args.repo, f"compare/{source_sha}...{develop_sha}?per_page=100")
+    integration = {
+        "repo": args.repo,
+        "commit": integrated_commit,
+        "commits": commits,
+        "reviewed_compare": reviewed_compare,
+        "integrated_compare": integrated_compare,
+        "develop_sha": develop_sha,
+        "develop_compare": develop_compare,
+    }
+    return evaluate_review(pull, reviews, source_sha, integration, args.reviewer, getattr(args, "dispatch_sha", None))
+
+
+def evaluate_physical(
+    evidence: dict[str, object],
+    project: str,
+    cycle_id: str,
+    source_sha: str,
+    manifest_sha256: str,
+    primary_asset: str,
+    payload: list[dict[str, object]],
+    acceptor: str,
+    review: dict[str, object],
+) -> dict[str, object]:
+    require(project in {"drmBuildManager", "drmLLMstudio"}, "Unknown physical evidence project")
+    require(evidence.get("schema") == PHYSICAL_SCHEMA, "Physical evidence schema mismatch")
+    require(evidence.get("project") == project and evidence.get("cycle_id") == cycle_id, "Physical evidence cycle mismatch")
+    require(evidence.get("source_sha") == source_sha, "Physical evidence integrated SHA mismatch")
+    require(HEX64.fullmatch(manifest_sha256) is not None and evidence.get("manifest_sha256") == manifest_sha256, "Physical evidence manifest SHA-256 mismatch")
     require(evidence.get("result") == "PASS" and evidence.get("windows10") is True, "Physical Windows 10 PASS required")
-    require(evidence.get("owner") == owner, "Physical evidence owner mismatch")
-    require(str(evidence.get("evidence_url", "")).startswith("https://github.com/"), "Physical evidence URL must be a GitHub link")
+    require(evidence.get("windows_architecture") == "x64", "Physical Windows 10 x64 required")
+    require(isinstance(review, dict) and review.get("status") == "PASS" and review.get("gate") == "review", "Independent review proof mismatch")
+    require(review.get("source_sha") == source_sha and review.get("merge_commit_sha") == source_sha, "Review integrated SHA mismatch")
+    require(isinstance(review.get("author"), str) and bool(review["author"]), "Review author missing")
+    authors = review.get("authors")
+    require(isinstance(authors, list) and review["author"] in authors, "Review commit authors missing")
+    require(bool(acceptor) and evidence.get("acceptor") == acceptor, "Physical evidence acceptor mismatch")
+    require(acceptor not in authors, "Self-acceptance is forbidden")
     require(isinstance(evidence.get("tested_at"), str) and bool(evidence["tested_at"]), "Physical evidence timestamp missing")
-    records = [record for record in payload if record.get("path") == primary_asset]
-    require(len(records) == 1, f"Primary asset missing from RC payload: {primary_asset}")
-    require(evidence.get("artifact_sha256") == records[0].get("sha256"), "Physical evidence artifact SHA-256 mismatch")
+    expected = sorted(({"path": record["path"], "sha256": record["sha256"], "bytes": record["bytes"]} for record in payload), key=lambda record: str(record["path"]))
+    require(any(record["path"] == primary_asset for record in expected), f"Primary asset missing from RC payload: {primary_asset}")
+    artifacts = evidence.get("artifacts")
+    require(isinstance(artifacts, list), "Physical evidence artifact inventory missing")
+    actual: list[dict[str, object]] = []
+    for record in artifacts:
+        require(isinstance(record, dict), "Invalid physical evidence artifact")
+        path = record.get("path")
+        sha256 = record.get("sha256")
+        size = record.get("bytes")
+        require(isinstance(path, str) and safe_path(path).as_posix() == path, "Invalid physical evidence artifact path")
+        require(isinstance(sha256, str) and HEX64.fullmatch(sha256) is not None, "Invalid physical evidence artifact SHA-256")
+        require(isinstance(size, int) and size >= 0, "Invalid physical evidence artifact size")
+        actual.append({"path": path, "sha256": sha256, "bytes": size})
+    actual.sort(key=lambda record: str(record["path"]))
+    require(actual == expected, "Physical evidence artifact inventory or SHA-256 mismatch")
+    hardware: dict[str, object] = {"windows10": True, "windows_architecture": "x64"}
+    if project == "drmLLMstudio":
+        require(evidence.get("gpu") == "RX 7800 XT", "Studio physical RX 7800 XT required")
+        vulkan = evidence.get("vulkan")
+        require(isinstance(vulkan, dict), "Studio Vulkan evidence missing")
+        require(vulkan.get("status") == "PASS" and vulkan.get("backend") == "vulkan" and vulkan.get("device") == "RX 7800 XT", "Studio RX 7800 XT Vulkan PASS required")
+        hardware["gpu"] = evidence["gpu"]
+        hardware["vulkan"] = dict(vulkan)
     return {
         "status": "PASS",
         "gate": "physical",
+        "gates": ["physical"],
         "source_sha": source_sha,
-        "artifact_sha256": evidence["artifact_sha256"],
-        "evidence_url": evidence["evidence_url"],
+        "cycle_id": cycle_id,
+        "manifest_sha256": manifest_sha256,
+        "artifacts": expected,
+        "acceptor": acceptor,
         "tested_at": evidence["tested_at"],
-        "owner": evidence["owner"],
+        "hardware": hardware,
     }
+
+
+def verify_physical(args: argparse.Namespace, github: GhGitHubTransport, review: dict[str, object], payload: list[dict[str, object]]) -> dict[str, object]:
+    require(isinstance(args.physical_issue, int) and args.physical_issue > 0, "Invalid physical evidence issue")
+    require(isinstance(args.physical_comment_id, int) and args.physical_comment_id > 0, "Invalid physical evidence comment ID")
+    expected_body_sha = args.physical_evidence_sha256.lower()
+    require(HEX64.fullmatch(expected_body_sha) is not None, "Invalid physical evidence body SHA-256")
+    issue = github.get(args.repo, f"issues/{args.physical_issue}")
+    comment = github.get(args.repo, f"issues/comments/{args.physical_comment_id}")
+    require(isinstance(issue, dict) and isinstance(comment, dict), "Invalid physical evidence API response")
+    require(issue.get("number") == args.physical_issue, "Physical evidence issue ID mismatch")
+    require(issue.get("repository_url") == f"https://api.github.com/repos/{args.repo}", "Physical evidence issue repository mismatch")
+    expected_issue_urls = {
+        f"https://github.com/{args.repo}/issues/{args.physical_issue}",
+        f"https://github.com/{args.repo}/pull/{args.physical_issue}",
+    }
+    require(issue.get("html_url") in expected_issue_urls, "Physical evidence issue URL mismatch")
+    require(comment.get("id") == args.physical_comment_id, "Physical evidence comment ID mismatch")
+    require(comment.get("issue_url") == f"https://api.github.com/repos/{args.repo}/issues/{args.physical_issue}", "Physical evidence comment repository mismatch")
+    require(comment.get("html_url") == f"{issue['html_url']}#issuecomment-{args.physical_comment_id}", "Physical evidence comment URL mismatch")
+    require(comment.get("minimized") is not True, "Minimized physical evidence is forbidden")
+    require(isinstance(comment.get("updated_at"), str) and bool(comment["updated_at"]), "Physical evidence comment timestamp missing")
+    author = comment.get("user") or {}
+    require(isinstance(author, dict) and author.get("login") == args.physical_acceptor, "Physical evidence author is not the authorized acceptor")
+    require(comment.get("author_association") in TRUSTED_ASSOCIATIONS, "Physical evidence author association is not trusted")
+    body = comment.get("body")
+    require(isinstance(body, str), "Physical evidence comment body missing")
+    actual_body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    require(actual_body_sha == expected_body_sha, "Physical evidence comment body SHA-256 mismatch")
+    try:
+        evidence = json.loads(body)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(f"Invalid physical evidence JSON: {error}") from error
+    require(isinstance(evidence, dict), "Invalid physical evidence JSON")
+    proof = evaluate_physical(evidence, args.project, args.cycle_id, args.source_sha.lower(), args.manifest_sha256.lower(), args.primary_asset, payload, args.physical_acceptor, review)
+    proof.update({
+        "evidence_url": comment.get("html_url"),
+        "source": {
+            "type": "github_issue_comment",
+            "repo": args.repo,
+            "issue": args.physical_issue,
+            "comment_id": args.physical_comment_id,
+            "url": comment.get("html_url"),
+            "body_sha256": actual_body_sha,
+            "author": author.get("login"),
+            "author_association": comment.get("author_association"),
+            "updated_at": comment.get("updated_at"),
+        },
+    })
+    return proof
 
 
 def run_mutation(command: list[str], mutation: bool = False) -> None:
@@ -692,8 +926,9 @@ def release_metadata(release: dict[str, object]) -> dict[str, object]:
     return {key: release.get(key) for key in ("name", "body", "draft", "prerelease", "target_commitish")}
 
 
-def publish_release(args: argparse.Namespace, transport: GhReleaseTransport) -> dict[str, object]:
+def publish_release(args: argparse.Namespace, transport: GhReleaseTransport, github: GhGitHubTransport | None = None) -> dict[str, object]:
     require(os.environ.get("DRM_PUBLICATION_LOCK") == PUBLICATION_LOCK, "Global publication lock required")
+    github = github or GhGitHubTransport()
     source_sha = args.source_sha.lower()
     require(args.candidate_root.is_dir() and not args.candidate_root.is_symlink(), "Candidate root must be a regular directory")
     require(args.baseline_root.is_dir() and not args.baseline_root.is_symlink(), "Baseline root must be a regular directory")
@@ -701,13 +936,10 @@ def publish_release(args: argparse.Namespace, transport: GhReleaseTransport) -> 
     manifest = verify_manifest(candidate_root, args.manifest_sha256.lower(), args.project, args.cycle_id, source_sha, args.version)
     payload = manifest["payload"]
     require(isinstance(payload, list) and payload, "RC payload missing")
-    physical_path = args.physical_evidence
-    require(digest(physical_path) == args.physical_evidence_sha256.lower(), "Physical evidence SHA-256 mismatch")
-    physical_value = read_json(physical_path)
-    require(isinstance(physical_value, dict), "Invalid physical evidence")
-    physical = evaluate_physical(physical_value, args.project, source_sha, args.primary_asset, payload, args.owner)
-    review = read_json(args.review_proof)
-    require(isinstance(review, dict) and review.get("status") == "PASS" and review.get("gate") == "review" and review.get("source_sha") == source_sha, "Independent review proof mismatch")
+    review = verify_review(args, github)
+    physical = verify_physical(args, github, review, payload)
+    write_json(args.review_proof_output, review)
+    write_json(args.physical_proof_output, physical)
     before = read_json(args.baseline_before)
     after = read_json(args.baseline_after)
     require(isinstance(before, dict) and before == after, "Stable baseline changed during preflight")
@@ -856,7 +1088,9 @@ def build_parser() -> argparse.ArgumentParser:
     review = sub.add_parser("verify-review")
     review.add_argument("--repo", required=True)
     review.add_argument("--pr", type=int, required=True)
+    review.add_argument("--reviewer", required=True)
     review.add_argument("--source-sha", required=True)
+    review.add_argument("--dispatch-sha")
     review.add_argument("--output", type=Path, required=True)
     manifest = sub.add_parser("manifest")
     manifest.add_argument("--root", type=Path, required=True)
@@ -897,9 +1131,14 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument("--version", required=True)
     publish.add_argument("--manifest-sha256", required=True)
     publish.add_argument("--primary-asset", required=True)
-    publish.add_argument("--physical-evidence", type=Path, required=True)
+    publish.add_argument("--pr", type=int, required=True)
+    publish.add_argument("--reviewer", required=True)
+    publish.add_argument("--physical-issue", type=int, required=True)
+    publish.add_argument("--physical-comment-id", type=int, required=True)
     publish.add_argument("--physical-evidence-sha256", required=True)
-    publish.add_argument("--review-proof", type=Path, required=True)
+    publish.add_argument("--physical-acceptor", required=True)
+    publish.add_argument("--physical-proof-output", type=Path, required=True)
+    publish.add_argument("--review-proof-output", type=Path, required=True)
     publish.add_argument("--baseline-root", type=Path, required=True)
     publish.add_argument("--baseline-before", type=Path, required=True)
     publish.add_argument("--baseline-after", type=Path, required=True)
@@ -928,14 +1167,11 @@ def main(argv: list[str] | None = None) -> int:
             write_json(args.output, proof)
             print(json.dumps({"status": "PASS", "run": proof["run"], "gates": proof["gates"]}, ensure_ascii=False, sort_keys=True))
         elif args.command == "verify-review":
-            pull = api(args.repo, f"pulls/{args.pr}")
-            reviews = api(args.repo, f"pulls/{args.pr}/reviews?per_page=100")
-            require(isinstance(pull, dict) and isinstance(reviews, list), "Invalid review API response")
-            proof = evaluate_review(pull, reviews, args.source_sha.lower())
+            proof = verify_review(args, GhGitHubTransport())
             write_json(args.output, proof)
             print(json.dumps(proof, ensure_ascii=False, sort_keys=True))
         elif args.command == "publish":
-            report = publish_release(args, GhReleaseTransport(args.repo))
+            report = publish_release(args, GhReleaseTransport(args.repo), GhGitHubTransport())
             print(json.dumps(report, ensure_ascii=False, sort_keys=True))
         elif args.command == "manifest":
             print(json.dumps(create_manifest(args), ensure_ascii=False, sort_keys=True))

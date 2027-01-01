@@ -22,10 +22,6 @@ on:
         description: 'Успешный manual run rc-candidate.yml'
         required: true
         type: string
-      rc_dispatch_sha:
-        description: 'HEAD dispatch-ветки RC run'
-        required: true
-        type: string
       rc_artifact_id:
         description: 'Точный ID неизменяемого RC-артефакта'
         required: true
@@ -78,7 +74,6 @@ jobs:
       DRM_CYCLE_ID: ${{ inputs.cycle_id }}
       DRM_VERSION: ${{ inputs.version }}
       DRM_RC_RUN_ID: ${{ inputs.rc_run_id }}
-      DRM_RC_DISPATCH_SHA: ${{ inputs.rc_dispatch_sha }}
       DRM_RC_ARTIFACT_ID: ${{ inputs.rc_artifact_id }}
       DRM_RC_ARTIFACT_NAME: ${{ inputs.rc_artifact_name }}
       DRM_RC_ARTIFACT_DIGEST: ${{ inputs.rc_artifact_digest }}
@@ -91,6 +86,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify owner command and Stable route
         env:
@@ -105,10 +102,11 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --run-id "$DRM_RC_RUN_ID" \
             --workflow .github/workflows/rc-candidate.yml \
-            --source-sha "$DRM_RC_DISPATCH_SHA" \
+            --source-sha "$DRM_SOURCE_SHA" \
             --owner "$GITHUB_REPOSITORY_OWNER" \
             --job rc \
             --step 'Verify owner command and RC route' \
+            --step 'Verify independent integrated develop review' \
             --step 'Create immutable RC manifest' \
             --gate rc \
             --artifact "$DRM_RC_ARTIFACT_ID:$DRM_RC_ARTIFACT_NAME" \

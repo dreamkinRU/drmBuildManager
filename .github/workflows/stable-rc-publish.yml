@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       source_sha:
-        description: 'Исходный SHA кандидата из RC-манифеста'
+        description: 'Точный integrated merge/squash SHA из develop и RC-манифеста'
         required: true
         type: string
       version:
@@ -19,11 +19,7 @@ on:
         required: true
         type: string
       rc_run_id:
-        description: 'Успешный manual run rc-candidate.yml'
-        required: true
-        type: string
-      rc_dispatch_sha:
-        description: 'HEAD dispatch-ветки RC run'
+        description: 'Успешный manual run rc-candidate.yml на source_sha'
         required: true
         type: string
       rc_artifact_id:
@@ -42,16 +38,28 @@ on:
         description: 'SHA-256 rc-manifest.json'
         required: true
         type: string
-      physical_evidence_json:
-        description: 'JSON drm.physical-evidence.v1 с PASS Windows 10 и SHA-256 primary asset'
+      physical_issue:
+        description: 'Номер issue или PR с физическим доказательством в этом репозитории'
+        required: true
+        type: string
+      physical_comment_id:
+        description: 'Неизменяемый ID GitHub issue comment с JSON drm.physical-evidence.v2'
         required: true
         type: string
       physical_evidence_sha256:
-        description: 'SHA-256 точных байтов physical_evidence_json'
+        description: 'SHA-256 точных UTF-8 байтов body GitHub comment'
+        required: true
+        type: string
+      physical_acceptor:
+        description: 'Ожидаемый независимый автор comment с доверенной association'
         required: true
         type: string
       review_pr:
-        description: 'Merged PR в develop с независимым APPROVED на source_sha'
+        description: 'Merged PR в develop; source_sha обязан совпасть с merge_commit_sha'
+        required: true
+        type: string
+      review_reviewer:
+        description: 'Ожидаемый независимый reviewer с APPROVED на exact PR head'
         required: true
         type: string
       baseline_id:
@@ -75,6 +83,8 @@ on:
 permissions:
   contents: write
   actions: read
+  issues: read
+  pull-requests: read
 
 concurrency:
   group: stable-publication-global
@@ -90,14 +100,16 @@ jobs:
       DRM_CYCLE_ID: ${{ inputs.cycle_id }}
       DRM_VERSION: ${{ inputs.version }}
       DRM_RC_RUN_ID: ${{ inputs.rc_run_id }}
-      DRM_RC_DISPATCH_SHA: ${{ inputs.rc_dispatch_sha }}
       DRM_RC_ARTIFACT_ID: ${{ inputs.rc_artifact_id }}
       DRM_RC_ARTIFACT_NAME: ${{ inputs.rc_artifact_name }}
       DRM_RC_ARTIFACT_DIGEST: ${{ inputs.rc_artifact_digest }}
       DRM_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
-      DRM_PHYSICAL_EVIDENCE_JSON: ${{ inputs.physical_evidence_json }}
+      DRM_PHYSICAL_ISSUE: ${{ inputs.physical_issue }}
+      DRM_PHYSICAL_COMMENT_ID: ${{ inputs.physical_comment_id }}
       DRM_PHYSICAL_EVIDENCE_SHA256: ${{ inputs.physical_evidence_sha256 }}
+      DRM_PHYSICAL_ACCEPTOR: ${{ inputs.physical_acceptor }}
       DRM_REVIEW_PR: ${{ inputs.review_pr }}
+      DRM_REVIEW_REVIEWER: ${{ inputs.review_reviewer }}
       DRM_BASELINE_ID: ${{ inputs.baseline_id }}
       DRM_BASELINE_TAG: ${{ inputs.baseline_tag }}
       DRM_BASELINE_VERSION: ${{ inputs.baseline_version }}
@@ -107,6 +119,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify owner command and Stable route
         env:
@@ -121,10 +135,11 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --run-id "$DRM_RC_RUN_ID" \
             --workflow .github/workflows/rc-candidate.yml \
-            --source-sha "$DRM_RC_DISPATCH_SHA" \
+            --source-sha "$DRM_SOURCE_SHA" \
             --owner "$GITHUB_REPOSITORY_OWNER" \
             --job rc \
             --step 'Verify owner command and RC route' \
+            --step 'Verify independent integrated develop review' \
             --step 'Create immutable RC manifest' \
             --gate rc \
             --artifact "$DRM_RC_ARTIFACT_ID:$DRM_RC_ARTIFACT_NAME" \
@@ -143,11 +158,9 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$DRM_BASELINE_TAG" > baseline-before.json
           gh release download "$DRM_BASELINE_TAG" --repo "$GITHUB_REPOSITORY" --dir baseline --pattern '*'
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$DRM_BASELINE_TAG" > baseline-after.json
-      - name: Preserve exact physical evidence bytes
-        run: printf '%s' "$DRM_PHYSICAL_EVIDENCE_JSON" > physical-evidence.json
-      - name: Verify independent exact-head review
-        run: python tools/release/rc_release.py verify-review --repo "$GITHUB_REPOSITORY" --pr "$DRM_REVIEW_PR" --source-sha "$DRM_SOURCE_SHA" --output review-proof.json
-      - name: Publish exact RC with CAS and publication-error rollback
+      - name: Verify independent integrated review
+        run: python tools/release/rc_release.py verify-review --repo "$GITHUB_REPOSITORY" --pr "$DRM_REVIEW_PR" --reviewer "$DRM_REVIEW_REVIEWER" --source-sha "$DRM_SOURCE_SHA" --output review-proof.json
+      - name: Publish exact RC with fresh GitHub proofs CAS and publication-error rollback
         run: |
           set -euo pipefail
           python tools/release/rc_release.py publish \
@@ -161,9 +174,14 @@ jobs:
             --version "$DRM_VERSION" \
             --manifest-sha256 "$DRM_MANIFEST_SHA256" \
             --primary-asset drmbuildmanager.exe \
-            --physical-evidence physical-evidence.json \
+            --pr "$DRM_REVIEW_PR" \
+            --reviewer "$DRM_REVIEW_REVIEWER" \
+            --physical-issue "$DRM_PHYSICAL_ISSUE" \
+            --physical-comment-id "$DRM_PHYSICAL_COMMENT_ID" \
             --physical-evidence-sha256 "$DRM_PHYSICAL_EVIDENCE_SHA256" \
-            --review-proof review-proof.json \
+            --physical-acceptor "$DRM_PHYSICAL_ACCEPTOR" \
+            --physical-proof-output physical-proof.json \
+            --review-proof-output review-proof.json \
             --baseline-root baseline \
             --baseline-before baseline-before.json \
             --baseline-after baseline-after.json \
@@ -181,7 +199,7 @@ jobs:
           path: |
             publication-report.json
             review-proof.json
-            physical-evidence.json
+            physical-proof.json
             rc-proof.json
           if-no-files-found: warn
           retention-days: 90

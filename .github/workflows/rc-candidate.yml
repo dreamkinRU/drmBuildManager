@@ -11,7 +11,15 @@ on:
         required: true
         type: string
       source_sha:
-        description: 'Полный SHA кандидата Fast и Production'
+        description: 'Точный integrated merge/squash SHA из develop для Fast и Production'
+        required: true
+        type: string
+      review_pr:
+        description: 'Merged PR в develop с merge_commit_sha равным source_sha'
+        required: true
+        type: string
+      review_reviewer:
+        description: 'Независимый reviewer с APPROVED на exact PR head'
         required: true
         type: string
       version:
@@ -34,6 +42,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 concurrency:
   group: rc-builder-${{ inputs.cycle_id }}
@@ -46,6 +55,8 @@ jobs:
     timeout-minutes: 10
     env:
       DRM_SOURCE_SHA: ${{ inputs.source_sha }}
+      DRM_REVIEW_PR: ${{ inputs.review_pr }}
+      DRM_REVIEW_REVIEWER: ${{ inputs.review_reviewer }}
       DRM_CYCLE_ID: ${{ inputs.cycle_id }}
       DRM_VERSION: ${{ inputs.version }}
       DRM_FAST_RUN_ID: ${{ inputs.fast_run_id }}
@@ -54,6 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify owner command and RC route
@@ -63,11 +75,15 @@ jobs:
           DRM_REF: ${{ github.ref }}
           DRM_RELEASE_COMMAND: ${{ inputs.release_command }}
         run: python tools/release/rc_release.py authorize --actor "$DRM_ACTOR" --owner "$DRM_OWNER" --ref "$DRM_REF" --release-command "$DRM_RELEASE_COMMAND" --stage rc
+      - name: Verify independent integrated develop review
+        env:
+          DRM_DISPATCH_SHA: ${{ github.sha }}
+        run: python tools/release/rc_release.py verify-review --repo "$GITHUB_REPOSITORY" --pr "$DRM_REVIEW_PR" --reviewer "$DRM_REVIEW_REVIEWER" --source-sha "$DRM_SOURCE_SHA" --dispatch-sha "$DRM_DISPATCH_SHA" --output review-proof.json
       - name: Resolve candidate tree and recipe identities
         id: identity
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "$DRM_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$DRM_SOURCE_SHA"
           test "$(git rev-parse "${DRM_SOURCE_SHA}^{commit}")" = "$DRM_SOURCE_SHA"
           echo "tree=$(git rev-parse "${DRM_SOURCE_SHA}^{tree}")" >> "$GITHUB_OUTPUT"
           echo "recipe=$(git rev-parse "${DRM_SOURCE_SHA}:.github/workflows/studio-production.yml")" >> "$GITHUB_OUTPUT"
@@ -124,7 +140,8 @@ jobs:
             --environment-recipe .github/actions/dbm-cache/action.yml \
             --environment-recipe-sha "${{ steps.identity.outputs.environment }}" \
             --proof fast-proof.json \
-            --proof production-proof.json | tee rc-manifest-result.json
+            --proof production-proof.json \
+            --proof review-proof.json | tee rc-manifest-result.json
           cat rc-manifest-result.json >> "$GITHUB_STEP_SUMMARY"
       - name: Upload immutable RC artifact
         uses: actions/upload-artifact@v6

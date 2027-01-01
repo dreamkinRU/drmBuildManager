@@ -85,10 +85,11 @@ class RouteTests(unittest.TestCase):
         self.assertTrue(mixed["heavy_required"])
 
     def test_owner_command_and_stage_are_exact(self):
-        rc.authorize(OWNER, OWNER, "refs/heads/feature/dev-rc", rc.RELEASE_COMMAND, "rc")
+        rc.authorize(OWNER, OWNER, "refs/heads/develop", rc.RELEASE_COMMAND, "rc")
         rc.authorize(OWNER, OWNER, "refs/heads/develop", rc.RELEASE_COMMAND, "stable")
         for actor, ref, command, stage in (
             ("other", "refs/heads/develop", rc.RELEASE_COMMAND, "rc"),
+            (OWNER, "refs/heads/feature/dev-rc", rc.RELEASE_COMMAND, "rc"),
             (OWNER, "refs/heads/main", rc.RELEASE_COMMAND, "rc"),
             (OWNER, "refs/heads/main", rc.RELEASE_COMMAND, "stable"),
             (OWNER, "refs/heads/develop", "ready", "rc"),
@@ -189,9 +190,11 @@ class ManifestTests(unittest.TestCase):
         write_json(payload / "update.json", {"version": version, "sourceSha": SOURCE})
         fast = root / "fast.json"
         production = root / "production.json"
+        review = root / "review.json"
         write_json(fast, proof(SOURCE, ["fast", "native"]))
         write_json(production, proof(SOURCE, ["production", "profile"]))
-        result = rc.create_manifest(manifest_args(payload, [fast, production], version))
+        write_json(review, proof(SOURCE, ["review"]))
+        result = rc.create_manifest(manifest_args(payload, [fast, production, review], version))
         return result["manifest_sha256"]
 
     def test_manifest_roundtrip_and_tamper_detection(self):
@@ -302,6 +305,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("artifact-ids:", candidate)
         self.assertNotIn("artifact-id:", candidate)
         self.assertIn("Create immutable RC manifest", candidate)
+        self.assertIn("--proof review-proof.json", candidate)
+        self.assertIn("--dispatch-sha", candidate)
+        self.assertIn("pull-requests: read", candidate)
+        self.assertIn("ref: ${{ inputs.source_sha }}", candidate)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$DRM_SOURCE_SHA"', candidate)
+        self.assertNotIn("git fetch --no-tags origin", candidate)
         for gate in ("fast", "native", "production", "profile"):
             self.assertIn(f"--gate {gate}", candidate)
         for text in (candidate, stable):
@@ -310,6 +319,7 @@ class WorkflowTests(unittest.TestCase):
             for forbidden in ("cargo build", "cargo test", "npm ci", "gh release create", "gh release edit", "gh release upload", "contents: write"):
                 self.assertNotIn(forbidden, text)
         self.assertIn("--expected-artifact-digest", stable)
+        self.assertIn("--step 'Verify independent integrated develop review'", stable)
         self.assertIn("artifact-ids:", stable)
         self.assertNotIn("artifact-id:", stable)
         self.assertIn("rc_release.py plan", stable)
@@ -322,10 +332,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("group: stable-publication-global", actual)
         self.assertIn("group: stable-publication-global", previous)
         self.assertIn("DRM_PUBLICATION_LOCK: stable-publication-global", actual)
-        self.assertIn("physical_evidence_json:", actual)
+        self.assertIn("physical_comment_id:", actual)
         self.assertIn("physical_evidence_sha256:", actual)
+        self.assertIn("physical_acceptor:", actual)
+        self.assertNotIn("physical_evidence_json:", actual)
+        self.assertNotIn("rc_dispatch_sha:", actual)
+        self.assertIn("issues: read", actual)
+        self.assertIn("pull-requests: read", actual)
         self.assertIn("review_pr:", actual)
+        self.assertIn("review_reviewer:", actual)
         self.assertIn("verify-review", actual)
+        self.assertIn("--physical-comment-id", actual)
+        self.assertIn("--physical-proof-output physical-proof.json", actual)
+        self.assertIn("--review-proof-output review-proof.json", actual)
         self.assertIn("rc_release.py publish", actual)
         self.assertIn("--expected-artifact-digest", actual)
         self.assertIn("artifact-ids:", actual)
