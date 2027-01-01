@@ -125,6 +125,11 @@ fn check_release_recipe(root:&Path,sha:&str,tag:&str)->Result<(),String>{
 // Keep every other line (including step-level if, run, env, permissions,
 // runner image, dependencies and scripts) in the verified contract.
 const WORKFLOW_CONTRACT_SHA256:&str="a368fffdf3b038bc20a7ba60d892de461701e1aa6523a13b0d8bf086b8438162";
+// Studio #577: только точные ключи кэша, без миграции desktop_v2.
+const RC_WORKFLOW_CONTRACT_SHA256:&str="4d8e80ad7c3934aacb849bea41bfb07b0a556a21dd3e26e67eb1b3ae5f69df6e";
+fn accepted_workflow_contract(hash:&str)->bool{
+    hash==WORKFLOW_CONTRACT_SHA256 || hash==RC_WORKFLOW_CONTRACT_SHA256
+}
 fn workflow_contract(text:&str)->String{
     let mut jobs=false;
     let lines:Vec<_>=text.trim().lines().filter(|line|{
@@ -152,7 +157,7 @@ fn check_recipe_inputs(root:&Path,sha:&str,tag:&str)->Result<(),String>{
         if actual==blob{continue;}
         if path==".github/workflows/desktop-candidate.yml" && full_sha(actual){
             let contents=git(root,&["show","--end-of-options",&format!("{sha}:{path}")])?;
-            if workflow_contract(&contents)==WORKFLOW_CONTRACT_SHA256{continue;}
+            if accepted_workflow_contract(&workflow_contract(&contents)){continue;}
         }
         return Err(format!("Изменён контракт сборки Studio: {path}; требуется новый проверенный рецепт"))
     }
@@ -683,6 +688,13 @@ mod tests {
         assert!(release_metadata_matches(&modified,tag).is_err());
         let mut missing=expected.clone();missing["assets"].as_array_mut().unwrap().pop();
         assert!(release_metadata_matches(&missing,tag).is_err());
+    }
+    #[test]
+    fn accepts_only_reviewed_workflow_recipes(){
+        assert!(accepted_workflow_contract(WORKFLOW_CONTRACT_SHA256));
+        assert!(accepted_workflow_contract(RC_WORKFLOW_CONTRACT_SHA256));
+        assert!(!accepted_workflow_contract(&"0".repeat(64)));
+        assert!(!accepted_workflow_contract(&RC_WORKFLOW_CONTRACT_SHA256[..63]));
     }
     #[test]
     fn workflow_routing_is_not_local_build_recipe(){

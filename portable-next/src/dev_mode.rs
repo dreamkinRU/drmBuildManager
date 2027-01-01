@@ -1254,6 +1254,8 @@ fn return_stable_with_spawn<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevIn
 }
 
 fn studio_path_kind(path: &str) -> &'static str {
+    if path.starts_with("tools/llama-native/") || path.starts_with("crates/drm-llm/") { return "runtime"; }
+    if path == "TEAM_PROTOCOL.md" { return "metadata"; }
     if path.starts_with("docs/") || path.starts_with("tests/") || path.starts_with("tools/") || path.starts_with(".github/") || path.starts_with("release/") || matches!(path, "AGENTS.md" | "README.md" | "ROADMAP.md") { return "metadata"; }
     if path.starts_with("apps/desktop/src/") || path.starts_with("packages/visual/") || matches!(path, "apps/desktop/dev/main.tsx" | "apps/desktop/dev/fixture.ts" | "apps/desktop/dev/native-services.ts" | "apps/desktop/dev/tsconfig.json" | "apps/desktop/package.json" | "apps/desktop/package-lock.json" | "apps/desktop/tsconfig.json") { return "frontend"; }
     if path.starts_with("apps/desktop/dev/") { return "runtime"; }
@@ -1265,8 +1267,8 @@ fn studio_classification(paths: &[String], initial: bool) -> &'static str {
     if paths.is_empty() { return "none"; }
     if initial { return "frontend"; }
     let kinds: Vec<&str> = paths.iter().map(|path| studio_path_kind(path)).collect();
-    if kinds.contains(&"native") { return "studio-native-pending"; }
     if kinds.contains(&"runtime") { return "studio-runtime-pending"; }
+    if kinds.contains(&"native") { return "studio-native-pending"; }
     if kinds.contains(&"frontend") { return "frontend"; }
     if kinds.iter().all(|kind| *kind == "metadata") { return "metadata"; }
     "studio-native-pending"
@@ -1435,13 +1437,13 @@ fn sync_studio_running(session: &mut Session) -> Result<bool, String> {
     }
     let published = session.published_sha.clone().ok_or("Studio running status получен без published SHA")?;
     if status.state == "pending" {
-        let current = status.ready_sha == published;
-        session.studio_status = Some(status);
-        if current {
-            session.phase = "pending".into();
-            session.operation = "Studio A1 сообщил pending; последняя подтверждённая generation сохранена".into();
-            session.recovery = Some("Pending A1 не меняет running_sha/last_good_sha; повторная публикация выполнится после нового ready".into());
+        if status.ready_sha != published || status.source_sha != published {
+            return Err("Stale pending status отклонён".into());
         }
+        session.studio_status = Some(status);
+        session.phase = "pending".into();
+        session.operation = "Studio A1 сообщил pending; последняя подтверждённая generation сохранена".into();
+        session.recovery = Some("Pending A1 не меняет running_sha/last_good_sha; повторная публикация выполнится после нового ready".into());
         session.save()?;
         return Ok(true);
     }
@@ -1468,7 +1470,7 @@ fn sync_studio_running(session: &mut Session) -> Result<bool, String> {
         session.save()?;
         return Ok(true);
     }
-    if status.ready_sha != status.source_sha { return Err("Native running status не привязан к своей ready generation".into()); }
+    if status.source_sha != published || status.ready_sha != status.source_sha { return Err("Native running status не привязан к своей ready generation".into()); }
     verify_studio_artifact(session, &status)?;
     if !studio_inputs_equal(session, &status.source_sha, &published, &["native"])? {
         return Err("Stale native running status: native input digest изменился".into());
@@ -1708,10 +1710,11 @@ fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInn
         session.classification.as_str()
     } else if session.published_sha.is_none() {
         if session.studio_contract_v2 && native_changed { "studio-native-pending" } else { "frontend" }
+    } else if runtime_changed {
+        // Проверяем полный digest, даже когда список changedPaths обрезан.
+        "studio-runtime-pending"
     } else if native_changed {
         "studio-native-pending"
-    } else if runtime_changed {
-        "studio-runtime-pending"
     } else if frontend_changed {
         "frontend"
     } else {
@@ -2568,7 +2571,10 @@ mod tests {
         let native = studio_launch(&trusted.to_string_lossy(), Some(&executable.to_string_lossy())).unwrap();
         assert_eq!(native.executable_sha256.as_deref(), Some(file_sha256(&executable).unwrap().as_str()));
         assert_eq!(studio_classification(&strings(&["apps/desktop/src/StudioApp.tsx", "docs/DEV_LIVE.md"]), false), "frontend");
-        assert_eq!(studio_classification(&strings(&["docs/DEV_LIVE.md"]), false), "metadata");
+        assert_eq!(studio_classification(&strings(&["docs/DEV_LIVE.md", "TEAM_PROTOCOL.md"]), false), "metadata");
+        for protected in ["tools/llama-native/src/main.rs", "crates/drm-llm/src/lib.rs"] {
+            assert_eq!(studio_classification(&strings(&["crates/core/lib.rs", protected]), false), "studio-runtime-pending");
+        }
         assert_eq!(studio_classification(&strings(&["apps/desktop/dev/live.mjs"]), false), "studio-runtime-pending");
         assert_eq!(studio_classification(&strings(&["crates/core/lib.rs"]), false), "studio-native-pending");
         let endpoint = format!("http://127.0.0.1:43210/{}/", "a".repeat(32));
@@ -2759,6 +2765,16 @@ mod tests {
         assert_eq!(session.phase, "ready");
         assert_eq!(session.compile_count, 0);
 
+        for state in ["running", "pending"] {
+            let mut stale = native_status.clone();
+            stale["generation"] = serde_json::Value::from(5);
+            stale["state"] = serde_json::json!(state);
+            stale["sourceSha"] = serde_json::json!(second.sha);
+            stale["readySha"] = serde_json::json!(second.sha);
+            write_json(&session.root.join("running.json"), &stale).unwrap();
+            assert!(sync_studio_running(&mut session).is_err());
+            assert_eq!(session.studio_status.as_ref().unwrap().generation, 4);
+        }
         let mut tampered = native_status.clone();
         tampered["generation"] = serde_json::Value::from(5);
         tampered["artifactSha256"] = serde_json::Value::String("0".repeat(64));
