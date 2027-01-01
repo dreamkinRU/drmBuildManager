@@ -6,6 +6,7 @@ mod app_update;
 mod build_graph;
 mod dev_mode;
 mod dev_performance;
+mod dev_archive;
 mod studio;
 mod profile_recovery;
 mod window_probe;
@@ -55,6 +56,15 @@ mod process_tree {
     }
     #[link(name="psapi")]
     extern "system" { fn GetPerformanceInfo(info:*mut PerformanceInfo,size:u32)->i32; }
+    pub fn physical_mib()->Option<u64>{
+        // Та же структура PSAPI, что и у защитного лимита компилятора.
+        unsafe {
+            let mut info:PerformanceInfo=std::mem::zeroed();
+            info.cb=std::mem::size_of::<PerformanceInfo>() as u32;
+            if GetPerformanceInfo(&mut info,info.cb)==0{return None}
+            Some((info.physical_total as u64).saturating_mul(info.page_size as u64)>>20)
+        }
+    }
     pub fn commit_bytes()->Result<(u64,u64),String>{
         unsafe {
             let mut info:PerformanceInfo=std::mem::zeroed();
@@ -4046,7 +4056,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,check_staged_update,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,cleanup_service_projects,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready,dev_mode::dev_start,dev_mode::dev_status,dev_mode::dev_stop,dev_mode::dev_frontend_asset,dev_mode::dev_frontend_bundle,dev_mode::dev_frontend_javascript])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,check_staged_update,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,cleanup_service_projects,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready,dev_mode::dev_start,dev_mode::dev_restore,dev_mode::dev_checkpoint,dev_mode::dev_history,dev_mode::dev_ui_metric,dev_mode::dev_export,dev_mode::dev_status,dev_mode::dev_stop,dev_mode::dev_frontend_asset,dev_mode::dev_frontend_bundle,dev_mode::dev_frontend_javascript])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
