@@ -693,16 +693,7 @@ pub(crate) fn update_boot_ready()->Result<(),String>{
     if let Some(path)=std::env::var_os("DBM_DEV_HEALTH_FILE"){
         let path=PathBuf::from(path);
         let root=std::env::var_os("DBM_DEV_HEALTH_ROOT").map(PathBuf::from).ok_or("Invalid DEV health root")?;
-        let parent=path.parent().ok_or("Invalid DEV health marker")?;
-        let name=path.file_name().and_then(|value|value.to_str()).ok_or("Invalid DEV health marker")?;
-        if parent!=root || !name.starts_with("dev-health-") || !name.ends_with(".ready"){
-            return Err("Invalid DEV health marker".into())
-        }
-        let body=serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"mode":if std::env::var_os("DBM_DEV_SESSION").is_some(){"dev"}else{"stable"}})).map_err(|e|e.to_string())?;
-        let temporary=path.with_extension(format!("part-{}",std::process::id()));
-        let result=(||->std::io::Result<()>{std::fs::write(&temporary,body)?;std::fs::rename(&temporary,path)})();
-        if result.is_err(){let _=std::fs::remove_file(&temporary);}
-        result.map_err(|e|e.to_string())?;
+        crate::dev_mode::publish_dev_health(&path,&root,std::env::var_os("DBM_DEV_SESSION").is_some())?;
     }
     Ok(())
 }

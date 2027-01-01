@@ -21,9 +21,24 @@
 
 `update.lock` запрещает одновременное обновление одной сессии. Stale lock после завершившегося PID сохраняется в `logs`, а фаза восстанавливается от `lastGoodSha`. Это локальный координационный маркер, не защита от постороннего доступа к каталогу; сессии держите в личном каталоге с ограниченной записью.
 
+### Адресная проверка Rust и доверенная цепочка CA
+
+В Linux sandbox штатная переменная Cargo `CARGO_HTTP_CAINFO` указала на доверенный CA-bundle песочницы; проверка TLS не отключалась и кэши не очищались. Для Windows MSVC target дополнительно использованы официальные `rustup target add x86_64-pc-windows-msvc`, компоненты `llvm-tools`/`rustfmt` и Debian `llvm-19` для `llvm-rc`. Итоговая команда:
+
+```bash
+CARGO_HTTP_CAINFO=/tmp/sandbox-proxy/sandbox-proxy-ca-bundle.crt \
+RC_x86_64_pc_windows_msvc=/usr/bin/llvm-rc-19 \
+cargo check --target x86_64-pc-windows-msvc --locked \
+  --manifest-path portable-next/Cargo.toml
+```
+
+Результат — **PASS**, `Finished dev profile` за 2.05 s; остались два предупреждения build script `GNU compiler is not supported for this target`, ошибок кода нет. Команда `cargo test --target x86_64-pc-windows-msvc --locked --manifest-path portable-next/Cargo.toml dev_mode::tests --no-run` скомпилировала производственный и тестовый код, но линковка остановилась на `linker link.exe not found`. Это **BLOCKED**, не пройденный Windows-тест.
+
+Дополнительный нативный Linux harness подключал неизменённый `dev_mode.rs` и выполнял реальные временные Git-репозитории, worktree, файлы и дочерние процессы; заменялись только Tauri-оболочка и Windows-специфичная обёртка Git. Результат — **12/12 PASS за 4.84 s**. Fixtures проверяют изоляцию Stable/data, tracked/untracked/ignored dirty guard, разделение DEV/Stable environment, атомарный health marker и запрет пути вне root, health ack с PID другого процесса, restart/rollback с сохранением last-good и возврат к Stable с сохранением DEV. При первом прогоне fixture обнаружил пропуск dirty-проверки старого worktree при появлении нового SHA; теперь текущий worktree проверяется на каждом poll до no-op или переключения. Harness не заменяет реальный Windows Cargo check и не является физической Windows-приёмкой.
+
 ### Границы проверки текущего пакета
 
-Адресные UI-тесты и синтаксис проверяются локально. Физический Windows 10 restart, реальная Core-компиляция нового EXE, измерение ≤1 с на оборудовании владельца, тяжёлый CI и полная приёмка для этого пакета — **NOT_RUN**. Успешный макет или синтаксис не подтверждает их.
+Физический Windows 10 restart, реальная release Core-компиляция нового EXE и его запуск, живой GitHub watch, WebView CSS, измерение ≤1 с на оборудовании владельца, тяжёлый CI и полная приёмка для этого пакета — **NOT_RUN**. Успешный `cargo check`, макет или Linux harness не подтверждают их.
 
 ## Одна команда для просмотра
 
@@ -90,4 +105,4 @@ node --test tests/packaging/test_dev_mode_ui.cjs tests/packaging/test_source_gua
 cargo test --release --locked --manifest-path portable-next/Cargo.toml dev_mode::tests -- --nocapture
 ```
 
-Python-тесты работают на временных локальных Git-репозиториях без обращения к GitHub. Они проверяют выбор ветки, ограничение истории, повторное обновление, отказ при изменённой рабочей копии, ошибке переключения и подмене источника. Node-тесты проверяют одну команду DEV, переключение агента, CSS без сборки, блокировку Stable-действий и видимость ошибок. Rust-тесты `dev_mode::tests` — адресная проверка allowlist, классификации, кэша и восстановления; их запуск требуется на целевой Windows-среде с подготовленными зависимостями.
+Python-тесты работают на временных локальных Git-репозиториях без обращения к GitHub. Они проверяют выбор ветки, ограничение истории, повторное обновление, отказ при изменённой рабочей копии, ошибке переключения и подмене источника. Node-тесты проверяют одну команду DEV, переключение агента, CSS без сборки, блокировку Stable-действий и видимость ошибок. Rust-тесты `dev_mode::tests` проверяют allowlist, классификацию, кэш, восстановление, изоляцию данных, dirty guard, health marker, restart/rollback и возврат к Stable; их запуск на целевой Windows-среде требуется с MSVC linker и подготовленными зависимостями.

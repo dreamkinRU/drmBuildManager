@@ -460,7 +460,17 @@ fn publish(inner: &Arc<Mutex<DevInner>>, session: &Session, generation: u64) {
     }
 }
 
-fn record(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, kind: &str, message: String, duration_ms: Option<u64>) {
+trait DevApp {
+    fn emit_dev(&self, event: DevEvent);
+    fn exit_app(&self, code: i32);
+}
+
+impl DevApp for tauri::AppHandle {
+    fn emit_dev(&self, event: DevEvent) { let _ = self.emit("dev-event", event); }
+    fn exit_app(&self, code: i32) { self.exit(code); }
+}
+
+fn record<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, kind: &str, message: String, duration_ms: Option<u64>) {
     let event = DevEvent { timestamp: now(), kind: kind.into(), message: message.clone(), sha: session.current_sha.clone().or_else(|| session.tracked_sha.clone()).unwrap_or_default(), duration_ms };
     session.events.push(event.clone());
     if session.events.len() > 80 { session.events.drain(..session.events.len() - 80); }
@@ -477,7 +487,7 @@ fn record(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Se
         session.recovery = Some(session.operation.clone());
     }
     publish(inner, session, generation);
-    let _ = app.emit("dev-event", event);
+    app.emit_dev(event);
 }
 
 fn clean_worktree(session: &Session, path: &Path, sha: &str) -> Result<(), String> {
@@ -503,6 +513,9 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
     network_git(&repo, &refs, || cancel.load(Ordering::Relaxed), |_| {})?;
     let target = git(&repo, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
     if target.len() != 40 || !target.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("GitHub вернул некорректный SHA".into()); }
+    if let Some(current) = session.current_sha.clone() {
+        clean_worktree(session, &session.workspace(&current), &current)?;
+    }
     if previous.as_deref() == Some(target.as_str()) && !initial { return Ok(None); }
     if let Some(old) = &previous {
         if old != &target { git(&repo, &["merge-base", "--is-ancestor", old, &target]).map_err(|_| "Ветка DEV переписана; требуется новая сессия без force".to_string())?; }
@@ -562,7 +575,7 @@ fn tool_output(executable: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().into())
 }
 
-fn core_key(session: &Session, revision: &Revision) -> Result<(String, String, String), String> {
+fn core_key(_session: &Session, revision: &Revision) -> Result<(String, String, String), String> {
     let tree = git(&revision.workspace, &["rev-parse", "HEAD^{tree}"])?;
     let rustc = tool_output("rustc", &["-vV"])?;
     let cargo = tool_output("cargo", &["--version"])?;
@@ -686,6 +699,26 @@ fn health_file(session: &Session) -> Result<PathBuf, String> {
     Ok(session.logs().join(format!("dev-health-{}-{}.ready", std::process::id(), nonce())))
 }
 
+fn write_health_marker(path: &Path, root: &Path, pid: u32, dev: bool) -> Result<(), String> {
+    let parent = path.parent().ok_or("Invalid DEV health marker")?;
+    let name = path.file_name().and_then(|value| value.to_str()).ok_or("Invalid DEV health marker")?;
+    if parent != root || !name.starts_with("dev-health-") || !name.ends_with(".ready") {
+        return Err("Invalid DEV health marker".into());
+    }
+    let body = serde_json::to_vec(&serde_json::json!({"pid":pid,"mode":if dev{"dev"}else{"stable"}})).map_err(|e| e.to_string())?;
+    let temporary = path.with_extension(format!("part-{}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        std::fs::write(&temporary, body)?;
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temporary); }
+    result.map_err(|e| e.to_string())
+}
+
+pub(crate) fn publish_dev_health(path: &Path, root: &Path, dev: bool) -> Result<(), String> {
+    write_health_marker(path, root, std::process::id(), dev)
+}
+
 fn wait_for_health(child: &mut std::process::Child, path: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let started = std::time::Instant::now();
     loop {
@@ -701,14 +734,13 @@ fn wait_for_health(child: &mut std::process::Child, path: &Path, cancel: &Atomic
     }
 }
 
-fn spawn_with_health(session: &Session, executable: &Path, dev: bool, cancel: &AtomicBool) -> Result<(std::process::Child, PathBuf), String> {
+fn health_command(session: &Session, executable: &Path, dev: bool, health: &Path) -> Result<Command, String> {
     if !executable.is_file() { return Err("EXE для перезапуска не найден".into()); }
-    let health = health_file(session)?;
     let mut command = Command::new(executable);
     command.current_dir(executable.parent().ok_or("Нет каталога EXE")?)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .env("DBM_DEV_HEALTH_ROOT", session.logs())
-        .env("DBM_DEV_HEALTH_FILE", &health)
+        .env("DBM_DEV_HEALTH_FILE", health)
         .env_remove("DBM_UPDATE_HEALTH_FILE")
         .env_remove("DBM_UPDATE_MODE");
     if dev {
@@ -724,11 +756,27 @@ fn spawn_with_health(session: &Session, executable: &Path, dev: bool, cancel: &A
             .env_remove("DBM_DEV_STABLE_EXE")
             .env_remove("DBM_DEV_STABLE_CONFIG");
     }
+    Ok(command)
+}
+
+fn spawn_with_health(session: &Session, executable: &Path, dev: bool) -> Result<(std::process::Child, PathBuf), String> {
+    let health = health_file(session)?;
+    let mut command = health_command(session, executable, dev, &health)?;
     let child = command.spawn().map_err(|e| format!("Запуск перезапуска: {e}"))?;
     Ok((child, health))
 }
 
+fn rollback_child(child: &mut std::process::Child, health: &Path) {
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(health);
+}
+
 fn restart_dev(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, executable: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    restart_dev_with_spawn(app, inner, session, generation, cancel, |session| spawn_with_health(session, executable, true))
+}
+
+fn restart_dev_with_spawn<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, cancel: &AtomicBool, spawn: impl FnOnce(&Session) -> Result<(std::process::Child, PathBuf), String>) -> Result<(), String> {
     let sha = session.running_sha.clone().ok_or("Нет подтверждённого running SHA")?;
     let workspace = session.workspace(&sha);
     clean_worktree(session, &workspace, &sha)?;
@@ -736,25 +784,21 @@ fn restart_dev(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &m
     session.operation = "Безопасный restart: ожидание health ack".into();
     session.save()?;
     publish(inner, session, generation);
-    let (mut child, health) = spawn_with_health(session, executable, true, cancel)?;
+    let (mut child, health) = spawn(session)?;
     match wait_for_health(&mut child, &health, cancel) {
         Ok(()) => {
             session.phase = "ready".into();
             session.operation = "DEV health ack получен; отслеживание GitHub продолжено".into();
             if let Err(error) = session.save() {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(&health);
+                rollback_child(&mut child, &health);
                 return Err(format!("Сохранение состояния после health ack: {error}"));
             }
             record(app, inner, session, generation, "restart", format!("DEV health ack получен · PID {}", child.id()), None);
-            app.exit(0);
+            app.exit_app(0);
             Ok(())
         }
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&health);
+            rollback_child(&mut child, &health);
             session.phase = if session.last_good_sha.is_some() { "ready".into() } else { "failed".into() };
             session.operation = "Предыдущий DEV сохранён; restart не выполнен".into();
             session.recovery = Some(error.clone());
@@ -766,25 +810,26 @@ fn restart_dev(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &m
 }
 
 fn return_stable(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, cancel: &AtomicBool) -> Result<(), String> {
-    let (mut child, health) = spawn_with_health(session, &session.stable_exe.clone(), false, cancel)?;
+    let executable = session.stable_exe.clone();
+    return_stable_with_spawn(app, inner, session, generation, cancel, move |session| spawn_with_health(session, &executable, false))
+}
+
+fn return_stable_with_spawn<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, cancel: &AtomicBool, spawn: impl FnOnce(&Session) -> Result<(std::process::Child, PathBuf), String>) -> Result<(), String> {
+    let (mut child, health) = spawn(session)?;
     match wait_for_health(&mut child, &health, cancel) {
         Ok(()) => {
             session.phase = "stopped".into();
             session.operation = "DEV остановлен; Stable запущен".into();
             if let Err(error) = session.save() {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(&health);
+                rollback_child(&mut child, &health);
                 return Err(format!("Сохранение состояния Stable: {error}"));
             }
             record(app, inner, session, generation, "stable", format!("Stable health ack получен · PID {}", child.id()), None);
-            app.exit(0);
+            app.exit_app(0);
             Ok(())
         }
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&health);
+            rollback_child(&mut child, &health);
             session.phase = "ready".into();
             session.operation = "DEV остановлен; возврат к Stable не выполнен".into();
             session.recovery = Some(error.clone());
@@ -1072,6 +1117,108 @@ mod tests {
 
     fn strings(paths: &[&str]) -> Vec<String> { paths.iter().map(|path| path.to_string()).collect() }
 
+    fn init_repository(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        git(path, &["init", "-b", "develop"]).unwrap();
+        git(path, &["config", "user.name", "DEV Fixture"]).unwrap();
+        git(path, &["config", "user.email", "dev-fixture@example.invalid"]).unwrap();
+    }
+
+    fn write_frontend(root: &Path, css: &str) {
+        let ui = root.join("portable-next/ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("index.html"), "<main>fixture</main>").unwrap();
+        std::fs::write(ui.join("style.css"), css).unwrap();
+        std::fs::write(ui.join("app.js"), "void 0;").unwrap();
+        std::fs::write(root.join("portable-next/tauri.conf.json"), "{\"version\":\"1.0.0\"}").unwrap();
+        std::fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+    }
+
+    fn commit_fixture(root: &Path, message: &str) -> String {
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-m", message]).unwrap();
+        git(root, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    fn fixture_session(root: &Path, origin: &Path, stable_exe: &Path, stable_config: &Path) -> Session {
+        for path in [root.to_path_buf(), root.join("repo"), root.join("data"), root.join("logs"), root.join("cache"), root.join("worktrees"), root.join("empty-hooks")] {
+            std::fs::create_dir_all(&path).unwrap();
+        }
+        std::fs::create_dir_all(stable_config).unwrap();
+        std::fs::create_dir_all(stable_exe.parent().unwrap()).unwrap();
+        std::fs::write(stable_exe, b"stable-fixture").unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = root.join("repo");
+        git(&root, &["init", "--bare", "--template=", repo.to_str().unwrap()]).unwrap();
+        git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        git(&repo, &["config", "core.hooksPath", root.join("empty-hooks").to_str().unwrap()]).unwrap();
+        git(&repo, &["config", "core.fsmonitor", "false"]).unwrap();
+        git(&repo, &["config", "submodule.recurse", "false"]).unwrap();
+        Session {
+            schema_version: 1,
+            id: "0123456789abcdef".into(),
+            project: "drmBuildManager".into(),
+            origin: origin.to_string_lossy().into_owned(),
+            branch: "develop".into(),
+            root,
+            stable_exe: stable_exe.canonicalize().unwrap(),
+            stable_config: stable_config.canonicalize().unwrap(),
+            tracked_sha: None,
+            current_sha: None,
+            last_good_sha: None,
+            running_sha: None,
+            last_good_key: None,
+            phase: "starting".into(),
+            commit_date: String::new(),
+            version: None,
+            classification: "none".into(),
+            actions: vec![],
+            changed_paths: vec![],
+            cache_hit: false,
+            last_duration_ms: None,
+            operation: String::new(),
+            recovery: None,
+            native_dev: false,
+            events: vec![],
+        }
+    }
+
+    #[derive(Default)]
+    struct FixtureApp {
+        exits: Mutex<Vec<i32>>,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl DevApp for FixtureApp {
+        fn emit_dev(&self, event: DevEvent) {
+            self.events.lock().unwrap().push(event.kind);
+        }
+
+        fn exit_app(&self, code: i32) {
+            self.exits.lock().unwrap().push(code);
+        }
+    }
+
+    fn restart_fixture(base: &Path) -> (Session, Revision) {
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_frontend(&remote, "fixture");
+        commit_fixture(&remote, "fixture");
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("settings.json"), b"stable-owner").unwrap();
+        let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        let cancel = AtomicBool::new(false);
+        let revision = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        session.running_sha = Some(revision.sha.clone());
+        session.last_good_sha = Some(revision.sha.clone());
+        session.last_good_key = Some("a".repeat(64));
+        session.phase = "ready".into();
+        session.save().unwrap();
+        (session, revision)
+    }
+
     #[test]
     fn branches_and_origin_are_allowlisted() {
         for branch in ["develop", "feature/voice", "feature/agent-2/live_dev"] { assert!(valid_branch(branch), "{branch}"); }
@@ -1093,6 +1240,261 @@ mod tests {
         assert_eq!(classify(&strings(&["unknown/binary.bin"]), false), "full");
         assert_eq!(classify(&strings(&["portable-next/ui/style.css"]), true), "full");
         assert!(!actions_for("frontend-css", false).iter().any(|action| action.contains("cargo")));
+    }
+
+    #[test]
+    fn data_isolation_and_dirty_worktree_fail_closed() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-fixture-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_frontend(&remote, "first");
+        let first_sha = commit_fixture(&remote, "first");
+        let original = base.join("original");
+        git(&base, &["clone", "--", remote.to_str().unwrap(), original.to_str().unwrap()]).unwrap();
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("settings.json"), b"stable-owner").unwrap();
+        let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        let cancel = AtomicBool::new(false);
+        let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        assert_eq!(first.sha, first_sha);
+        assert_ne!(session.data(), session.stable_config);
+        assert_eq!(std::fs::read(stable.join("settings.json")).unwrap(), b"stable-owner");
+
+        std::fs::write(original.join("tracked.txt"), "original-owner").unwrap();
+        std::fs::write(original.join("local.txt"), "keep-local").unwrap();
+        std::fs::write(remote.join("remote.txt"), "second").unwrap();
+        let second_sha = commit_fixture(&remote, "second");
+        let second = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        assert_eq!(second.sha, second_sha);
+        assert_eq!(std::fs::read_to_string(original.join("tracked.txt")).unwrap(), "original-owner");
+        assert_eq!(std::fs::read_to_string(original.join("local.txt")).unwrap(), "keep-local");
+
+        std::fs::write(second.workspace.join("portable-next/ui/style.css"), "dirty-owner").unwrap();
+        std::fs::write(second.workspace.join("owner.tmp"), "keep-ignored").unwrap();
+        std::fs::write(remote.join("third.txt"), "third").unwrap();
+        commit_fixture(&remote, "third");
+        let error = match fetch_revision(&mut session, false, &cancel) {
+            Err(error) => error,
+            Ok(_) => panic!("dirty worktree was accepted"),
+        };
+        assert!(error.contains("Dirty worktree"), "{error}");
+        assert_eq!(session.current_sha.as_deref(), Some(second_sha.as_str()));
+        assert_eq!(std::fs::read_to_string(second.workspace.join("portable-next/ui/style.css")).unwrap(), "dirty-owner");
+        assert_eq!(std::fs::read_to_string(second.workspace.join("owner.tmp")).unwrap(), "keep-ignored");
+        assert_eq!(std::fs::read(stable.join("settings.json")).unwrap(), b"stable-owner");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn health_command_separates_dev_and_stable_environment() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-env-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_frontend(&remote, "fixture");
+        commit_fixture(&remote, "fixture");
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("settings.json"), b"stable-owner").unwrap();
+        let session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        let health = session.logs().join("dev-health-fixture.ready");
+        let environment = |command: &Command, key: &str| {
+            command.get_envs().find(|(name, _)| *name == std::ffi::OsStr::new(key)).and_then(|(_, value)| value).map(|value| value.to_string_lossy().into_owned())
+        };
+        let dev = health_command(&session, &session.stable_exe, true, &health).unwrap();
+        assert_eq!(environment(&dev, "DBM_CONFIG_DIR").as_deref(), Some(session.data().to_string_lossy().as_ref()));
+        assert_eq!(environment(&dev, "DBM_DEV_SESSION").as_deref(), Some(session.root.to_string_lossy().as_ref()));
+        assert_eq!(environment(&dev, "DBM_DEV_STABLE_EXE").as_deref(), Some(session.stable_exe.to_string_lossy().as_ref()));
+        assert_eq!(environment(&dev, "DBM_UPDATE_HEALTH_FILE"), None);
+        let stable_command = health_command(&session, &session.stable_exe, false, &health).unwrap();
+        assert_eq!(environment(&stable_command, "DBM_CONFIG_DIR").as_deref(), Some(session.stable_config.to_string_lossy().as_ref()));
+        assert_eq!(environment(&stable_command, "DBM_DEV_SESSION"), None);
+        assert_eq!(environment(&stable_command, "DBM_DEV_ROOT"), None);
+        assert_eq!(std::fs::read(stable.join("settings.json")).unwrap(), b"stable-owner");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn health_marker_is_atomic_and_confined() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-marker-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("logs");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("dev-health-marker.ready");
+        write_health_marker(&path, &root, 42, true).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value.get("pid").and_then(|value| value.as_u64()), Some(42));
+        assert_eq!(value.get("mode").and_then(|value| value.as_str()), Some("dev"));
+        assert!(!std::fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".part-")));
+
+        let outside = base.join("dev-health-outside.ready");
+        assert!(write_health_marker(&outside, &root, 42, true).is_err());
+        assert!(!outside.exists());
+        assert!(write_health_marker(&root.join("other.ready"), &root, 42, true).is_err());
+
+        let directory = root.join("dev-health-directory.ready");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(write_health_marker(&directory, &root, 42, false).is_err());
+        assert!(!std::fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".part-")));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn health_helper_process() {
+        let Ok(mode) = std::env::var("DBM_DEV_TEST_HEALTH_MODE") else { return };
+        let path = PathBuf::from(std::env::var_os("DBM_DEV_TEST_HEALTH_FILE").unwrap());
+        let root = path.parent().unwrap();
+        match mode.as_str() {
+            "valid" => publish_dev_health(&path, root, true).unwrap(),
+            "wrong" => write_health_marker(&path, root, 1, false).unwrap(),
+            "exit" => std::process::exit(7),
+            "wait" => std::thread::sleep(Duration::from_secs(30)),
+            _ => panic!("unknown health helper mode"),
+        }
+    }
+
+    fn health_child(mode: &str, path: &Path) -> std::process::Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["health_helper_process", "--nocapture"])
+            .env("DBM_DEV_TEST_HEALTH_MODE", mode)
+            .env("DBM_DEV_TEST_HEALTH_FILE", path)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn health_ack_and_rollback_reject_invalid_children() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-health-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cancel = AtomicBool::new(false);
+        let last_good = base.join("last-good.exe");
+        std::fs::write(&last_good, b"previous-good").unwrap();
+
+        let valid_path = base.join("dev-health-valid.ready");
+        let mut valid = health_child("valid", &valid_path);
+        wait_for_health(&mut valid, &valid_path, &cancel).unwrap();
+        rollback_child(&mut valid, &valid_path);
+        assert!(!valid_path.exists());
+
+        let wrong_path = base.join("dev-health-wrong.ready");
+        let mut wrong = health_child("wrong", &wrong_path);
+        let error = wait_for_health(&mut wrong, &wrong_path, &cancel).unwrap_err();
+        assert!(error.contains("принадлежит другому"), "{error}");
+        rollback_child(&mut wrong, &wrong_path);
+        assert!(!wrong_path.exists());
+
+        let exit_path = base.join("dev-health-exit.ready");
+        let mut exited = health_child("exit", &exit_path);
+        assert!(wait_for_health(&mut exited, &exit_path, &cancel).is_err());
+        rollback_child(&mut exited, &exit_path);
+
+        let wait_path = base.join("dev-health-wait.ready");
+        let mut waiting = health_child("wait", &wait_path);
+        let stopped = AtomicBool::new(true);
+        assert!(wait_for_health(&mut waiting, &wait_path, &stopped).is_err());
+        rollback_child(&mut waiting, &wait_path);
+        assert!(waiting.try_wait().unwrap().is_some());
+        assert_eq!(std::fs::read(&last_good).unwrap(), b"previous-good");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn restart_health_ack_and_rollback_preserve_last_good() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-restart-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (mut session, revision) = restart_fixture(&base);
+        let app = FixtureApp::default();
+        let inner = Arc::new(Mutex::new(DevInner::default()));
+        let cancel = AtomicBool::new(false);
+        let candidate = base.join("candidate.exe");
+        let previous = base.join("last-good.exe");
+        std::fs::write(&candidate, b"candidate").unwrap();
+        std::fs::write(&previous, b"previous-good").unwrap();
+
+        let valid_path = session.logs().join("dev-health-restart-valid.ready");
+        let spawn_path = valid_path.clone();
+        let spawn_candidate = candidate.clone();
+        restart_dev_with_spawn(&app, &inner, &mut session, 0, &cancel, move |_| {
+            assert!(spawn_candidate.is_file());
+            Ok((health_child("valid", &spawn_path), spawn_path.clone()))
+        }).unwrap();
+        assert_eq!(session.phase, "ready");
+        assert_eq!(session.running_sha.as_deref(), Some(revision.sha.as_str()));
+        assert_eq!(*app.exits.lock().unwrap(), vec![0]);
+        assert!(valid_path.is_file());
+        assert_eq!(std::fs::read(&previous).unwrap(), b"previous-good");
+        std::fs::remove_file(&valid_path).unwrap();
+
+        let wrong_path = session.logs().join("dev-health-restart-wrong.ready");
+        let spawn_path = wrong_path.clone();
+        let error = restart_dev_with_spawn(&app, &inner, &mut session, 0, &cancel, move |_| {
+            Ok((health_child("wrong", &spawn_path), spawn_path.clone()))
+        }).unwrap_err();
+        assert!(error.contains("принадлежит другому"), "{error}");
+        assert_eq!(session.phase, "ready");
+        assert_eq!(session.running_sha.as_deref(), Some(revision.sha.as_str()));
+        assert!(session.recovery.as_deref().is_some_and(|value| value.contains("принадлежит другому")));
+        assert_eq!(*app.exits.lock().unwrap(), vec![0]);
+        assert!(app.events.lock().unwrap().iter().any(|kind| kind == "recovery"));
+        assert!(!wrong_path.exists());
+        assert_eq!(std::fs::read(&candidate).unwrap(), b"candidate");
+        assert_eq!(std::fs::read(&previous).unwrap(), b"previous-good");
+        assert_eq!(std::fs::read(session.stable_config.join("settings.json")).unwrap(), b"stable-owner");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn stable_return_health_ack_and_rollback_preserve_dev() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-stable-return-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("settings.json"), b"stable-owner").unwrap();
+        let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        session.native_dev = true;
+        session.phase = "ready".into();
+        let expected_sha = "a".repeat(40);
+        session.current_sha = Some(expected_sha.clone());
+        session.running_sha = session.current_sha.clone();
+        session.last_good_sha = session.current_sha.clone();
+        session.save().unwrap();
+        let app = FixtureApp::default();
+        let inner = Arc::new(Mutex::new(DevInner::default()));
+        let cancel = AtomicBool::new(false);
+
+        let valid_path = session.logs().join("dev-health-stable-valid.ready");
+        let spawn_path = valid_path.clone();
+        return_stable_with_spawn(&app, &inner, &mut session, 0, &cancel, move |_| {
+            Ok((health_child("valid", &spawn_path), spawn_path.clone()))
+        }).unwrap();
+        assert_eq!(session.phase, "stopped");
+        assert_eq!(*app.exits.lock().unwrap(), vec![0]);
+        assert!(session.data().is_dir());
+        assert_eq!(std::fs::read(stable.join("settings.json")).unwrap(), b"stable-owner");
+        std::fs::remove_file(&valid_path).unwrap();
+
+        session.phase = "ready".into();
+        session.recovery = None;
+        let wrong_path = session.logs().join("dev-health-stable-wrong.ready");
+        let spawn_path = wrong_path.clone();
+        let error = return_stable_with_spawn(&app, &inner, &mut session, 0, &cancel, move |_| {
+            Ok((health_child("wrong", &spawn_path), spawn_path.clone()))
+        }).unwrap_err();
+        assert!(error.contains("принадлежит другому"), "{error}");
+        assert_eq!(session.phase, "ready");
+        assert_eq!(session.current_sha.as_deref(), Some(expected_sha.as_str()));
+        assert!(session.recovery.is_some());
+        assert_eq!(*app.exits.lock().unwrap(), vec![0]);
+        assert!(!wrong_path.exists());
+        assert!(session.data().is_dir());
+        assert_eq!(std::fs::read(stable.join("settings.json")).unwrap(), b"stable-owner");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
