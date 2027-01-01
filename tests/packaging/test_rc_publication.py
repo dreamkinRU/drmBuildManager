@@ -30,6 +30,10 @@ BLOB = "1" * 40
 REVIEWER = "lead"
 ACCEPTOR = "acceptor"
 AUTHOR = "author"
+EARLIER_AUTHOR = "earlier"
+BASELINE_TREE = "3" * 40
+REVIEW_ISSUE = 109
+REVIEW_COMMENT = 501
 
 
 def write_json(path: Path, value: object) -> None:
@@ -172,6 +176,12 @@ class MockGitHubTransport:
             raise value
         return copy.deepcopy(value)
 
+    def get_bytes(self, repo: str, path: str) -> bytes:
+        self.requests.append((repo, path))
+        if repo != REPO or path not in self.responses or not isinstance(self.responses[path], bytes):
+            raise rc.ReleaseError(f"HTTP 404 {repo}/{path}")
+        return self.responses[path]
+
 
 class PublicationFixture:
     def __init__(self, root: Path, mode: str):
@@ -243,10 +253,35 @@ class PublicationFixture:
         }
         comparison = {
             "status": "ahead",
-            "merge_base_commit": {"sha": PARENT},
+            "merge_base_commit": {"sha": OLD_SOURCE},
             "files": [{"filename": "README.md", "previous_filename": None, "status": "modified", "sha": BLOB}],
+            "commits": [
+                {"sha": PARENT, "author": {"login": EARLIER_AUTHOR}},
+                {"sha": HEAD, "author": {"login": AUTHOR}},
+                {"sha": SOURCE, "author": {"login": AUTHOR}},
+            ],
+        }
+        self.comparison = comparison
+        reviewed_files = rc.comparison_files(comparison)
+        encoded_diff = json.dumps(reviewed_files, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.review_evidence = {
+            "schema": "drm.rc-review.v1",
+            "repo": REPO,
+            "cycle_id": "cycle-1",
+            "baseline_sha": OLD_SOURCE,
+            "baseline_release_id": 99,
+            "baseline_manifest_sha256": rc.digest(self.baseline / "update.json"),
+            "baseline_tree_sha": BASELINE_TREE,
+            "source_sha": SOURCE,
+            "source_tree_sha": TREE,
+            "diff_sha256": hashlib.sha256(encoded_diff).hexdigest(),
+            "commit_shas": sorted([PARENT, HEAD, SOURCE]),
+            "result": "APPROVED",
+            "reviewer": REVIEWER,
+            "reviewed_at": "2027-01-01T11:30:00Z",
         }
         issue_url = f"https://github.com/{REPO}/issues/{self.issue}"
+        review_url = f"https://github.com/{REPO}/issues/{REVIEW_ISSUE}"
         self.responses = {
             f"pulls/{self.pr}": {
                 "number": self.pr,
@@ -266,13 +301,32 @@ class PublicationFixture:
                 "html_url": f"https://github.com/{REPO}/pull/{self.pr}#pullrequestreview-1",
             }],
             f"pulls/{self.pr}/commits?per_page=100": [{"sha": HEAD, "author": {"login": AUTHOR}}],
-            f"commits/{SOURCE}": {"sha": SOURCE, "parents": [{"sha": PARENT}, {"sha": HEAD}]},
-            f"compare/{PARENT}...{HEAD}?per_page=100": copy.deepcopy(comparison),
-            f"compare/{PARENT}...{SOURCE}?per_page=100": copy.deepcopy(comparison),
+            f"commits/{SOURCE}": {"sha": SOURCE, "parents": [{"sha": PARENT}, {"sha": HEAD}], "commit": {"tree": {"sha": TREE}}},
+            f"commits/{OLD_SOURCE}": {"sha": OLD_SOURCE, "parents": [], "commit": {"tree": {"sha": BASELINE_TREE}}},
+            f"releases/tags/{self.baseline_tag}": copy.deepcopy(self.metadata),
+            f"compare/{OLD_SOURCE}...{SOURCE}?per_page=100": copy.deepcopy(comparison),
             "git/refs/heads/develop": {"ref": "refs/heads/develop", "object": {"type": "commit", "sha": SOURCE}},
             f"compare/{SOURCE}...{SOURCE}?per_page=100": {"status": "identical", "merge_base_commit": {"sha": SOURCE}, "files": []},
+            f"issues/{REVIEW_ISSUE}": {
+                "number": REVIEW_ISSUE,
+                "locked": True,
+                "repository_url": f"https://api.github.com/repos/{REPO}",
+                "html_url": review_url,
+            },
+            f"issues/comments/{REVIEW_COMMENT}": {
+                "id": REVIEW_COMMENT,
+                "issue_url": f"https://api.github.com/repos/{REPO}/issues/{REVIEW_ISSUE}",
+                "html_url": f"{review_url}#issuecomment-{REVIEW_COMMENT}",
+                "user": {"login": REVIEWER},
+                "author_association": "MEMBER",
+                "minimized": False,
+                "created_at": "2027-01-01T11:30:00Z",
+                "updated_at": "2027-01-01T11:30:00Z",
+                "body": "",
+            },
             f"issues/{self.issue}": {
                 "number": self.issue,
+                "locked": True,
                 "repository_url": f"https://api.github.com/repos/{REPO}",
                 "html_url": issue_url,
             },
@@ -283,10 +337,12 @@ class PublicationFixture:
                 "user": {"login": ACCEPTOR},
                 "author_association": "COLLABORATOR",
                 "minimized": False,
+                "created_at": "2027-01-01T12:01:00Z",
                 "updated_at": "2027-01-01T12:01:00Z",
                 "body": "",
             },
         }
+        self.responses["releases/assets/102"] = (self.baseline / "update.json").read_bytes()
         self.github = MockGitHubTransport(self.responses)
         self.transport = MockTransport(root)
         self.transport.add_release(self.baseline_tag, self.metadata, self.baseline)
@@ -303,6 +359,11 @@ class PublicationFixture:
             primary_asset="drmbuildmanager.exe",
             pr=self.pr,
             reviewer=REVIEWER,
+            actor=OWNER,
+            baseline_sha=OLD_SOURCE,
+            review_issue=REVIEW_ISSUE,
+            review_comment_id=REVIEW_COMMENT,
+            review_evidence_sha256="",
             physical_issue=self.issue,
             physical_comment_id=self.comment_id,
             physical_evidence_sha256="",
@@ -319,7 +380,13 @@ class PublicationFixture:
             baseline_manifest_sha256=rc.digest(self.baseline / "update.json"),
             output=root / "publication-report.json",
         )
+        self.refresh_review()
         self.refresh_physical()
+
+    def refresh_review(self) -> None:
+        body = json.dumps(self.review_evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        self.responses[f"issues/comments/{REVIEW_COMMENT}"]["body"] = body
+        self.args.review_evidence_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
 
     def refresh_physical(self) -> None:
         body = json.dumps(self.physical_evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -334,8 +401,12 @@ class PublicationFixture:
 
     def refresh_update_baseline(self) -> None:
         published = self.transport.get_release("latest")
+        self.responses[f"releases/tags/{self.baseline_tag}"] = copy.deepcopy(published)
         self.baseline = self.root / "published-baseline"
         shutil.copytree(self.transport.directories["latest"], self.baseline)
+        for asset in published.get("assets") or []:
+            if asset.get("name") == "update.json":
+                self.responses[f"releases/assets/{asset['id']}"] = (self.baseline / "update.json").read_bytes()
         self.args.baseline_root = self.baseline
         self.args.baseline_version = "0.2.0"
         self.args.baseline_manifest_sha256 = rc.digest(self.baseline / "update.json")
@@ -358,6 +429,10 @@ class PublicationFixture:
         shutil.copyfile(manifest, remote / manifest.name)
         self.args.baseline_manifest = manifest.name
         self.args.baseline_manifest_sha256 = rc.digest(manifest)
+        self.responses[f"releases/tags/{self.baseline_tag}"] = copy.deepcopy(self.metadata)
+        self.responses["releases/assets/103"] = manifest.read_bytes()
+        self.review_evidence["baseline_manifest_sha256"] = self.args.baseline_manifest_sha256
+        self.refresh_review()
         write_json(self.before, self.metadata)
         write_json(self.after, self.metadata)
         return manifest
@@ -390,6 +465,8 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(result["merge_method"], "merge")
             self.assertEqual(result["head"], HEAD)
             self.assertEqual(result["source_sha"], SOURCE)
+            self.assertEqual(result["baseline_sha"], OLD_SOURCE)
+            self.assertEqual(result["commits"], sorted([PARENT, HEAD, SOURCE]))
             fixture.responses[f"commits/{SOURCE}"]["parents"] = [{"sha": PARENT}]
             self.assertEqual(fixture.verify_review()["merge_method"], "squash")
             fixture.args.dispatch_sha = SOURCE
@@ -405,31 +482,74 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(result["source_sha"], SOURCE)
             self.assertEqual(result["develop_sha"], later)
 
-    def test_review_rejects_stale_foreign_and_substituted_changes(self):
+    def test_review_rejects_unreviewed_earlier_parent_authors_and_substitution(self):
+        def omit_earlier(fixture):
+            fixture.review_evidence["commit_shas"] = sorted([HEAD, SOURCE])
+            fixture.refresh_review()
+
+        def earlier_reviewer(fixture):
+            fixture.responses[f"compare/{OLD_SOURCE}...{SOURCE}?per_page=100"]["commits"][0]["author"]["login"] = REVIEWER
+
+        def earlier_acceptor(fixture):
+            fixture.responses[f"compare/{OLD_SOURCE}...{SOURCE}?per_page=100"]["commits"][0]["author"]["login"] = ACCEPTOR
+
+        def foreign_reviewer(fixture):
+            fixture.responses[f"issues/comments/{REVIEW_COMMENT}"]["user"]["login"] = "mallory"
+
+        def edited_comment(fixture):
+            fixture.responses[f"issues/comments/{REVIEW_COMMENT}"]["updated_at"] = "2027-01-01T13:00:00Z"
+
+        def unlocked_issue(fixture):
+            fixture.responses[f"issues/{REVIEW_ISSUE}"]["locked"] = False
+
+        def wrong_baseline(fixture):
+            content = json.dumps({"version": "0.1.0", "sourceSha": PARENT}, sort_keys=True).encode("utf-8")
+            fixture.responses["releases/assets/102"] = content
+            digest = hashlib.sha256(content).hexdigest()
+            fixture.responses[f"releases/tags/{fixture.baseline_tag}"]["assets"][1].update({"digest": f"sha256:{digest}", "size": len(content)})
+            fixture.args.baseline_manifest_sha256 = digest
+            fixture.review_evidence["baseline_manifest_sha256"] = digest
+            fixture.refresh_review()
+
+        def substituted_file(fixture):
+            fixture.responses[f"compare/{OLD_SOURCE}...{SOURCE}?per_page=100"]["files"][0]["sha"] = "2" * 40
+
+        def dispatch_reviewer(fixture):
+            fixture.args.actor = REVIEWER
+
+        for mutate in (omit_earlier, earlier_reviewer, earlier_acceptor, foreign_reviewer, edited_comment, unlocked_issue, wrong_baseline, substituted_file, dispatch_reviewer):
+            with self.subTest(mutate=mutate.__name__), tempfile.TemporaryDirectory() as temporary:
+                fixture = PublicationFixture(Path(temporary), "create")
+                mutate(fixture)
+                with self.assertRaises(rc.ReleaseError):
+                    fixture.verify_review()
+
+    def test_review_paginates_the_complete_frozen_delta(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = PublicationFixture(Path(temporary), "create")
-            reviews = fixture.responses[f"pulls/{fixture.pr}/reviews?per_page=100"]
-            reviews[0]["commit_id"] = SOURCE
-            with self.assertRaises(rc.ReleaseError):
-                fixture.verify_review()
-            reviews[0]["commit_id"] = HEAD
-            reviews[0]["author_association"] = "NONE"
-            with self.assertRaises(rc.ReleaseError):
-                fixture.verify_review()
-            reviews[0]["author_association"] = "MEMBER"
-            fixture.args.reviewer = AUTHOR
-            with self.assertRaises(rc.ReleaseError):
-                fixture.verify_review()
-            fixture.args.reviewer = REVIEWER
-            fixture.responses[f"pulls/{fixture.pr}/commits?per_page=100"][0]["author"]["login"] = REVIEWER
-            with self.assertRaises(rc.ReleaseError):
-                fixture.verify_review()
-            fixture.responses[f"pulls/{fixture.pr}/commits?per_page=100"][0]["author"]["login"] = AUTHOR
-            fixture.responses[f"compare/{PARENT}...{SOURCE}?per_page=100"]["files"][0]["sha"] = "2" * 40
-            with self.assertRaises(rc.ReleaseError):
-                fixture.verify_review()
-            fixture.responses[f"compare/{PARENT}...{SOURCE}?per_page=100"]["files"][0]["sha"] = BLOB
-            fixture.responses[f"compare/{SOURCE}...{SOURCE}?per_page=100"]["status"] = "diverged"
+            first_path = f"compare/{OLD_SOURCE}...{SOURCE}?per_page=100"
+            second_path = first_path + "&page=2"
+            first = copy.deepcopy(fixture.comparison)
+            first["files"] = [
+                {"filename": f"src/file-{index:03}.rs", "previous_filename": None, "status": "modified", "sha": BLOB}
+                for index in range(100)
+            ]
+            second = {
+                "status": "ahead",
+                "merge_base_commit": {"sha": OLD_SOURCE},
+                "files": [{"filename": "src/last.rs", "previous_filename": None, "status": "added", "sha": BLOB}],
+                "commits": [],
+            }
+            fixture.responses[first_path] = first
+            fixture.responses[second_path] = second
+            files = rc.comparison_files({"files": first["files"] + second["files"]})
+            encoded = json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            fixture.review_evidence["diff_sha256"] = hashlib.sha256(encoded).hexdigest()
+            fixture.refresh_review()
+            result = fixture.verify_review()
+            self.assertEqual(len(result["files"]), 101)
+            self.assertIn((REPO, second_path), fixture.github.requests)
+            del fixture.responses[second_path]
             with self.assertRaises(rc.ReleaseError):
                 fixture.verify_review()
 

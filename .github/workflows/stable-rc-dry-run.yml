@@ -106,7 +106,7 @@ jobs:
             --owner "$GITHUB_REPOSITORY_OWNER" \
             --job rc \
             --step 'Verify owner command and RC route' \
-            --step 'Verify independent integrated develop review' \
+            --step 'Verify independent complete frozen aggregate review' \
             --step 'Create immutable RC manifest' \
             --gate rc \
             --artifact "$DRM_RC_ARTIFACT_ID:$DRM_RC_ARTIFACT_NAME" \

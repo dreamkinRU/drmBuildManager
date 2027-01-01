@@ -18,8 +18,32 @@ on:
         description: 'Merged PR в develop с merge_commit_sha равным source_sha'
         required: true
         type: string
-      review_reviewer:
-        description: 'Независимый reviewer с APPROVED на exact PR head'
+      review_issue:
+        description: 'Locked issue с независимым review полного frozen baseline...source delta'
+        required: true
+        type: string
+      review_comment_id:
+        description: 'Immutable ID comment drm.rc-review.v1'
+        required: true
+        type: string
+      review_evidence_sha256:
+        description: 'SHA-256 точных UTF-8 байтов frozen review comment'
+        required: true
+        type: string
+      baseline_sha:
+        description: 'Commit SHA текущего accepted Stable'
+        required: true
+        type: string
+      baseline_tag:
+        description: 'Тег текущего accepted Stable'
+        required: true
+        type: string
+      baseline_id:
+        description: 'ID текущего accepted Stable release'
+        required: true
+        type: string
+      baseline_manifest_sha256:
+        description: 'SHA-256 update.json текущего accepted Stable'
         required: true
         type: string
       version:
@@ -42,6 +66,7 @@ on:
 permissions:
   contents: read
   actions: read
+  issues: read
   pull-requests: read
 
 concurrency:
@@ -56,7 +81,17 @@ jobs:
     env:
       DRM_SOURCE_SHA: ${{ inputs.source_sha }}
       DRM_REVIEW_PR: ${{ inputs.review_pr }}
-      DRM_REVIEW_REVIEWER: ${{ inputs.review_reviewer }}
+      DRM_REVIEW_REVIEWER: ${{ vars.DRM_REVIEW_REVIEWER }}
+      DRM_PHYSICAL_ACCEPTOR: ${{ vars.DRM_PHYSICAL_ACCEPTOR }}
+      DRM_REVIEW_ISSUE: ${{ inputs.review_issue }}
+      DRM_REVIEW_COMMENT_ID: ${{ inputs.review_comment_id }}
+      DRM_REVIEW_EVIDENCE_SHA256: ${{ inputs.review_evidence_sha256 }}
+      DRM_BASELINE_SHA: ${{ inputs.baseline_sha }}
+      DRM_BASELINE_TAG: ${{ inputs.baseline_tag }}
+      DRM_BASELINE_ID: ${{ inputs.baseline_id }}
+      DRM_BASELINE_MANIFEST: update.json
+      DRM_BASELINE_MANIFEST_SHA256: ${{ inputs.baseline_manifest_sha256 }}
+      DRM_ACTOR: ${{ github.actor }}
       DRM_CYCLE_ID: ${{ inputs.cycle_id }}
       DRM_VERSION: ${{ inputs.version }}
       DRM_FAST_RUN_ID: ${{ inputs.fast_run_id }}
@@ -75,10 +110,28 @@ jobs:
           DRM_REF: ${{ github.ref }}
           DRM_RELEASE_COMMAND: ${{ inputs.release_command }}
         run: python tools/release/rc_release.py authorize --actor "$DRM_ACTOR" --owner "$DRM_OWNER" --ref "$DRM_REF" --release-command "$DRM_RELEASE_COMMAND" --stage rc
-      - name: Verify independent integrated develop review
+      - name: Verify independent complete frozen aggregate review
         env:
           DRM_DISPATCH_SHA: ${{ github.sha }}
-        run: python tools/release/rc_release.py verify-review --repo "$GITHUB_REPOSITORY" --pr "$DRM_REVIEW_PR" --reviewer "$DRM_REVIEW_REVIEWER" --source-sha "$DRM_SOURCE_SHA" --dispatch-sha "$DRM_DISPATCH_SHA" --output review-proof.json
+        run: |
+          python tools/release/rc_release.py verify-review \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$DRM_REVIEW_PR" \
+            --reviewer "$DRM_REVIEW_REVIEWER" \
+            --physical-acceptor "$DRM_PHYSICAL_ACCEPTOR" \
+            --actor "$DRM_ACTOR" \
+            --source-sha "$DRM_SOURCE_SHA" \
+            --baseline-sha "$DRM_BASELINE_SHA" \
+            --baseline-tag "$DRM_BASELINE_TAG" \
+            --baseline-id "$DRM_BASELINE_ID" \
+            --baseline-manifest "$DRM_BASELINE_MANIFEST" \
+            --baseline-manifest-sha256 "$DRM_BASELINE_MANIFEST_SHA256" \
+            --cycle-id "$DRM_CYCLE_ID" \
+            --review-issue "$DRM_REVIEW_ISSUE" \
+            --review-comment-id "$DRM_REVIEW_COMMENT_ID" \
+            --review-evidence-sha256 "$DRM_REVIEW_EVIDENCE_SHA256" \
+            --dispatch-sha "$DRM_DISPATCH_SHA" \
+            --output review-proof.json
       - name: Resolve candidate tree and recipe identities
         id: identity
         run: |
