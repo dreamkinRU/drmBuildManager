@@ -796,7 +796,10 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
     let target = git(&repo, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
     if target.len() != 40 || !target.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("GitHub вернул некорректный SHA".into()); }
     if let Some(current) = session.current_sha.clone() {
-        clean_worktree(session, &session.workspace(&current), &current)?;
+        // A failed candidate is preserved, but must not block a newer revision.
+        if session.phase != "failed" || session.running_sha.as_deref() == Some(current.as_str()) || current == target {
+            clean_worktree(session, &session.workspace(&current), &current)?;
+        }
     }
     if session.project == "drmLLMstudio" {
         if let Some(published) = session.published_sha.clone() {
@@ -2388,6 +2391,20 @@ pub(crate) fn dev_frontend_javascript(window: tauri::WebviewWindow, state: tauri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generated_schema_allowlist_rejects_tracked_and_unknown_files() {
+        let root = std::env::temp_dir().join(format!("dbm-schema-test-{}-{}", std::process::id(), nonce()));
+        std::fs::create_dir_all(root.join("portable-next/gen/schemas")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let relative = "portable-next/gen/schemas/windows-schema.json";
+        std::fs::write(root.join(relative), "{}").unwrap();
+        assert!(generated_tauri_schema(&root, &format!("?? {relative}")));
+        assert!(!generated_tauri_schema(&root, &format!(" M {relative}")));
+        assert!(!generated_tauri_schema(&root, "?? portable-next/gen/schemas/unknown.json"));
+        assert!(!generated_tauri_schema(&root, "?? portable-next/gen/schemas/desktop-schema.json"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn git_path_argument_preserves_dos_unc_and_spaces() {
         for (input, expected) in [
