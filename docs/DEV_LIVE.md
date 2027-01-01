@@ -32,6 +32,8 @@ Receipt Core cache имеет `schema_version = 2`. Репозиторный SHA
 - полный `key` — все входы, включая `index.html`, `app.js`, `style.css`;
 - `native_key` — те же входы, кроме только этих трёх hot-reloadable файлов. `dev-runtime.js` остаётся native input.
 
+Новые verified entries адресуются по `native_key`, а полный `key` и `source_sha` сохраняют provenance точной сборки. Prepared candidate хранит отдельные `source_sha` и `target_sha`, переживает frontend revisions и `Session::recover`, но перед activation заново проверяет source/target identity и SHA-256. Legacy full-key entries читаются только при точном совпадении полных входов. Подробности и доказательства: [Core reuse](live-dev/core-reuse.md).
+
 Cache hit повторно проверяет receipt, текущие входы, target/toolchain и SHA-256 EXE. Receipt schema 1 сохраняется на диске, но по новому алгоритму не принимается. Подмена EXE или receipt отклоняется.
 
 Классификация использует фактическое изменение native inputs, а не только путь:
