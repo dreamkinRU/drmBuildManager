@@ -1,0 +1,433 @@
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("rc_release", ROOT / "tools" / "release" / "rc_release.py")
+assert SPEC and SPEC.loader
+rc = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(rc)
+
+REPO = "dreamkinRU/drmBuildManager"
+OWNER = "dreamkinRU"
+SOURCE = "a" * 40
+OLD_SOURCE = "0" * 40
+TREE = "c" * 40
+RECIPE = "d" * 40
+ENVIRONMENT = "e" * 40
+
+
+def write_json(path: Path, value: object) -> None:
+    path.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
+
+
+def file_record(path: Path, name: str, asset_id: int) -> dict[str, object]:
+    data = path.read_bytes()
+    return {
+        "id": asset_id,
+        "name": name,
+        "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+        "size": len(data),
+    }
+
+
+def proof(source: str, gates: list[str]) -> dict[str, object]:
+    return {"status": "PASS", "source_sha": source, "gates": gates, "run": {}, "jobs": [], "artifacts": []}
+
+
+class MockTransport:
+    def __init__(self, root: Path):
+        self.root = root
+        self.releases: dict[str, dict[str, object]] = {}
+        self.directories: dict[str, Path] = {}
+        self.mutations: list[str] = []
+        self.fail_create = False
+        self.fail_upload_at = 0
+        self.fail_edit_at = 0
+        self.fail_cas_upload_at = 0
+        self.upload_attempts = 0
+        self.upload_count = 0
+        self.edit_count = 0
+        self.next_asset_id = 1000
+
+    def add_release(self, tag: str, metadata: dict[str, object], source: Path) -> None:
+        self.releases[tag] = copy.deepcopy(metadata)
+        target = self.root / "remote" / tag
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, target)
+        self.directories[tag] = target
+
+    def get_release(self, tag: str) -> dict[str, object]:
+        if tag not in self.releases:
+            raise rc.ReleaseError("HTTP 404")
+        return copy.deepcopy(self.releases[tag])
+
+    def get_release_optional(self, tag: str) -> dict[str, object] | None:
+        return self.get_release(tag) if tag in self.releases else None
+
+    def download_release(self, tag: str, directory: Path) -> None:
+        require = self.releases.get(tag)
+        if require is None:
+            raise rc.ReleaseError("HTTP 404")
+        shutil.copytree(self.directories[tag], directory, dirs_exist_ok=True)
+
+    def create_release(self, tag: str, source_sha: str, title: str, notes: str) -> dict[str, object]:
+        if self.fail_create:
+            raise rc.ReleaseError("Injected pre-mutation create failure")
+        self.mutations.append("create:" + tag)
+        if tag in self.releases:
+            raise rc.ReleaseError("Target already exists")
+        metadata = {
+            "id": 200,
+            "tag_name": tag,
+            "target_commitish": source_sha,
+            "name": title,
+            "body": notes,
+            "draft": True,
+            "prerelease": False,
+            "latest": False,
+            "assets": [],
+        }
+        self.releases[tag] = metadata
+        self.directories[tag] = self.root / "remote" / tag
+        self.directories[tag].mkdir(parents=True)
+        return self.get_release(tag)
+
+    def upload_asset(self, tag: str, release_id: int, path: Path, expected: dict[str, object] | None) -> dict[str, object]:
+        self.upload_attempts += 1
+        current = self.get_release(tag)
+        if self.fail_cas_upload_at == self.upload_attempts:
+            raise rc.ReleaseError("Injected pre-mutation asset CAS failure")
+        rc.require_asset_cas(current, release_id, path.name, expected)
+        self.upload_count += 1
+        data = path.read_bytes()
+        asset = {
+            "id": self.next_asset_id,
+            "name": path.name,
+            "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+        }
+        self.next_asset_id += 1
+        assets = [item for item in current["assets"] if item["name"] != path.name]
+        assets.append(asset)
+        current["assets"] = assets
+        self.releases[tag] = current
+        shutil.copyfile(path, self.directories[tag] / path.name)
+        self.mutations.append("upload:" + path.name)
+        if self.fail_upload_at == self.upload_count:
+            raise rc.PublicationError("Injected upload failure")
+        return self.get_release(tag)
+
+    def edit_release(self, tag: str, release_id: int, expected: dict[str, object], title: str, notes: str, draft: bool, prerelease: bool, latest: bool | None) -> dict[str, object]:
+        current = self.get_release(tag)
+        if current.get("id") != release_id or current != expected:
+            raise rc.ReleaseError("Release CAS mismatch")
+        self.edit_count += 1
+        self.mutations.append("edit:" + tag)
+        if self.fail_edit_at == self.edit_count:
+            raise rc.PublicationError("Injected edit failure")
+        current["name"] = title
+        current["body"] = notes
+        current["draft"] = draft
+        current["prerelease"] = prerelease
+        if latest is not None:
+            current["latest"] = latest
+        self.releases[tag] = current
+        return self.get_release(tag)
+
+    def delete_release(self, tag: str, release_id: int, expected: dict[str, object]) -> None:
+        current = self.get_release(tag)
+        if current.get("id") != release_id or current != expected:
+            raise rc.ReleaseError("Release CAS mismatch")
+        self.mutations.append("delete:" + tag)
+        del self.releases[tag]
+
+
+class PublicationFixture:
+    def __init__(self, root: Path, mode: str):
+        self.root = root
+        self.mode = mode
+        self.candidate = root / "candidate"
+        self.candidate.mkdir()
+        (self.candidate / "drmbuildmanager.exe").write_bytes(b"candidate-exe")
+        write_json(self.candidate / "update.json", {"version": "0.2.0", "sourceSha": SOURCE})
+        fast = root / "fast.json"
+        production = root / "production.json"
+        write_json(fast, proof(SOURCE, ["fast", "native"]))
+        write_json(production, proof(SOURCE, ["production", "profile"]))
+        manifest_args = argparse.Namespace(
+            root=self.candidate,
+            project="drmBuildManager",
+            cycle_id="cycle-1",
+            source_sha=SOURCE,
+            tree_sha=TREE,
+            version="0.2.0",
+            recipe=".github/workflows/studio-production.yml",
+            recipe_sha=RECIPE,
+            environment_recipe=".github/actions/dbm-cache/action.yml",
+            environment_recipe_sha=ENVIRONMENT,
+            proof=[str(fast), str(production)],
+        )
+        self.manifest_sha = rc.create_manifest(manifest_args)["manifest_sha256"]
+        self.baseline = root / "baseline"
+        self.baseline.mkdir()
+        (self.baseline / "drmbuildmanager.exe").write_bytes(b"baseline-exe")
+        write_json(self.baseline / "update.json", {"version": "0.1.0", "sourceSha": OLD_SOURCE})
+        self.baseline_tag = "latest" if mode == "update" else "v0.1.0"
+        self.metadata = {
+            "id": 99,
+            "tag_name": self.baseline_tag,
+            "target_commitish": OLD_SOURCE,
+            "name": "Stable old",
+            "body": "old notes",
+            "draft": False,
+            "prerelease": False,
+            "latest": True,
+            "assets": [
+                file_record(self.baseline / "drmbuildmanager.exe", "drmbuildmanager.exe", 101),
+                file_record(self.baseline / "update.json", "update.json", 102),
+            ],
+        }
+        self.before = root / "before.json"
+        self.after = root / "after.json"
+        write_json(self.before, self.metadata)
+        write_json(self.after, self.metadata)
+        self.physical = root / "physical.json"
+        write_json(self.physical, {
+            "schema": "drm.physical-evidence.v1",
+            "project": "drmBuildManager",
+            "source_sha": SOURCE,
+            "result": "PASS",
+            "windows10": True,
+            "owner": OWNER,
+            "evidence_url": "https://github.com/dreamkinRU/drmBuildManager/issues/108#physical",
+            "tested_at": "2027-01-01T12:00:00Z",
+            "artifact_sha256": hashlib.sha256((self.candidate / "drmbuildmanager.exe").read_bytes()).hexdigest(),
+        })
+        self.review = root / "review.json"
+        write_json(self.review, {"status": "PASS", "gate": "review", "source_sha": SOURCE, "reviewer": "lead"})
+        self.transport = MockTransport(root)
+        self.transport.add_release(self.baseline_tag, self.metadata, self.baseline)
+        self.args = argparse.Namespace(
+            repo=REPO,
+            owner=OWNER,
+            mode=mode,
+            candidate_root=self.candidate,
+            project="drmBuildManager",
+            cycle_id="cycle-1",
+            source_sha=SOURCE,
+            version="0.2.0",
+            manifest_sha256=self.manifest_sha,
+            primary_asset="drmbuildmanager.exe",
+            physical_evidence=self.physical,
+            physical_evidence_sha256=rc.digest(self.physical),
+            review_proof=self.review,
+            baseline_root=self.baseline,
+            baseline_before=self.before,
+            baseline_after=self.after,
+            baseline_id=99,
+            baseline_tag=self.baseline_tag,
+            baseline_version="0.1.0",
+            baseline_manifest="update.json",
+            baseline_manifest_sha256=rc.digest(self.baseline / "update.json"),
+            output=root / "publication-report.json",
+        )
+
+    def refresh_update_baseline(self) -> None:
+        published = self.transport.get_release("latest")
+        self.baseline = self.root / "published-baseline"
+        shutil.copytree(self.transport.directories["latest"], self.baseline)
+        self.args.baseline_root = self.baseline
+        self.args.baseline_version = "0.2.0"
+        self.args.baseline_manifest_sha256 = rc.digest(self.baseline / "update.json")
+        write_json(self.before, published)
+        write_json(self.after, published)
+
+
+class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.old_lock = os.environ.get("DRM_PUBLICATION_LOCK")
+        os.environ["DRM_PUBLICATION_LOCK"] = rc.PUBLICATION_LOCK
+
+    def tearDown(self):
+        if self.old_lock is None:
+            os.environ.pop("DRM_PUBLICATION_LOCK", None)
+        else:
+            os.environ["DRM_PUBLICATION_LOCK"] = self.old_lock
+
+    def test_review_requires_merged_develop_and_independent_exact_head(self):
+        pull = {
+            "number": 111,
+            "head": {"sha": SOURCE},
+            "base": {"ref": "develop"},
+            "user": {"login": "author"},
+            "merged": True,
+            "html_url": "https://example.invalid/pr/111",
+        }
+        reviews = [{
+            "state": "APPROVED",
+            "commit_id": SOURCE,
+            "user": {"login": "lead"},
+            "html_url": "https://example.invalid/review/1",
+        }]
+        result = rc.evaluate_review(pull, reviews, SOURCE)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["reviewer"], "lead")
+        reviews.append({"state": "CHANGES_REQUESTED", "commit_id": SOURCE, "user": {"login": "lead"}})
+        with self.assertRaises(rc.ReleaseError):
+            rc.evaluate_review(pull, reviews, SOURCE)
+        reviews.pop()
+        reviews[0]["user"]["login"] = "author"
+        with self.assertRaises(rc.ReleaseError):
+            rc.evaluate_review(pull, reviews, SOURCE)
+        reviews[0]["user"]["login"] = "lead"
+        reviews[0]["commit_id"] = "b" * 40
+        with self.assertRaises(rc.ReleaseError):
+            rc.evaluate_review(pull, reviews, SOURCE)
+        pull["merged"] = False
+        with self.assertRaises(rc.ReleaseError):
+            rc.evaluate_review(pull, reviews, SOURCE)
+
+    def test_create_publication_and_repeat_are_exact_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            report = rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(report["status"], "PUBLISHED")
+            self.assertEqual(report["lock"], rc.PUBLICATION_LOCK)
+            self.assertEqual(set(report["gates"]), rc.PUBLICATION_GATES)
+            target = fixture.transport.get_release("v0.2.0")
+            rc.require_release_payload(target, json.loads((fixture.candidate / "rc-manifest.json").read_text(encoding="utf-8"))["payload"])
+            mutations = len(fixture.transport.mutations)
+            repeated = rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(repeated["status"], "ALREADY_PUBLISHED")
+            self.assertEqual(len(fixture.transport.mutations), mutations)
+            target["body"] = "foreign transaction"
+            fixture.transport.releases["v0.2.0"] = target
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(len(fixture.transport.mutations), mutations)
+
+    def test_update_publication_and_repeat_are_idempotent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "update")
+            report = rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(report["status"], "PUBLISHED")
+            fixture.refresh_update_baseline()
+            mutations = len(fixture.transport.mutations)
+            repeated = rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(repeated["status"], "ALREADY_PUBLISHED")
+            self.assertEqual(len(fixture.transport.mutations), mutations)
+
+    def test_create_error_deletes_only_own_target_and_restores_baseline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            fixture.transport.fail_upload_at = 2
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertIsNone(fixture.transport.get_release_optional("v0.2.0"))
+            report = json.loads(fixture.args.output.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "ROLLED_BACK")
+            self.assertEqual(report["rollback"], "PASS")
+            self.assertEqual(rc.inventory(fixture.transport.directories[fixture.baseline_tag]), rc.inventory(fixture.baseline))
+
+    def test_update_error_restores_baseline_bytes_and_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "update")
+            fixture.transport.fail_edit_at = 1
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            report = json.loads(fixture.args.output.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "ROLLED_BACK")
+            current = fixture.transport.get_release("latest")
+            self.assertEqual(current["name"], "Stable old")
+            self.assertEqual(current["body"], "old notes")
+            self.assertEqual(rc.inventory(fixture.transport.directories["latest"]), rc.inventory(fixture.baseline))
+
+    def test_rollback_refuses_a_foreign_release_transaction(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            original_create = fixture.transport.create_release
+
+            def foreign_create(tag: str, source_sha: str, title: str, notes: str):
+                result = original_create(tag, source_sha, title, notes)
+                fixture.transport.releases[tag]["body"] = "foreign transaction"
+                return fixture.transport.get_release(tag)
+
+            fixture.transport.create_release = foreign_create
+            fixture.transport.fail_upload_at = 1
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(fixture.transport.get_release("v0.2.0")["body"], "foreign transaction")
+            report = json.loads(fixture.args.output.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "ROLLBACK_FAILED")
+
+    def test_preflight_and_cas_failures_never_start_mutation_or_rollback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            fixture.args.physical_evidence_sha256 = "0" * 64
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(fixture.transport.mutations, [])
+            self.assertFalse(fixture.args.output.exists())
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            changed = fixture.transport.get_release(fixture.baseline_tag)
+            changed["name"] = "Concurrent change"
+            fixture.transport.releases[fixture.baseline_tag] = changed
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(fixture.transport.mutations, [])
+
+    def test_create_and_asset_cas_failures_before_mutation_do_not_roll_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            fixture.transport.fail_create = True
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(fixture.transport.mutations, [])
+            self.assertFalse(fixture.args.output.exists())
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "update")
+            fixture.transport.fail_cas_upload_at = 1
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(fixture.transport.mutations, [])
+            self.assertFalse(fixture.args.output.exists())
+
+    def test_update_rollback_refuses_foreign_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "update")
+
+            def foreign_edit(tag: str, release_id: int, expected: dict[str, object], title: str, notes: str, draft: bool, prerelease: bool, latest: bool | None):
+                current = fixture.transport.get_release(tag)
+                current["name"] = "foreign metadata"
+                fixture.transport.releases[tag] = current
+                raise rc.PublicationError("Injected foreign metadata failure")
+
+            fixture.transport.edit_release = foreign_edit
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(fixture.transport.get_release("latest")["name"], "foreign metadata")
+            report = json.loads(fixture.args.output.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "ROLLBACK_FAILED")
+
+    def test_global_lock_is_mandatory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            os.environ["DRM_PUBLICATION_LOCK"] = "wrong-lock"
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(fixture.transport.mutations, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

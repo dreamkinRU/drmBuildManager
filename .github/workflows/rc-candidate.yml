@@ -107,7 +107,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.production_run_id }}
-          artifact-id: ${{ inputs.production_artifact_id }}
+          artifact-ids: ${{ inputs.production_artifact_id }}
           path: rc-input
       - name: Create immutable RC manifest
         run: |

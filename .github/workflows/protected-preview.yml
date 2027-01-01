@@ -87,7 +87,7 @@ jobs:
   publish:
     name: Publish verified Preview
     needs: prepare
-    if: false && inputs.operation == 'publish'
+    if: inputs.operation == 'publish'
     runs-on: windows-latest
     timeout-minutes: 25
     permissions:
@@ -121,7 +121,7 @@ jobs:
           if-no-files-found: warn
   recover:
     name: Recover failed protected Preview delivery
-    if: false && inputs.operation == 'recover'
+    if: inputs.operation == 'recover'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:

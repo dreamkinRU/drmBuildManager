@@ -19,11 +19,14 @@ MANIFEST_NAME = "rc-manifest.json"
 CHECKSUM_NAME = "RC-SHA256SUMS.txt"
 RELEASE_COMMAND = "Готовим релиз"
 REQUIRED_GATES = {"fast", "production", "native", "profile"}
+PUBLICATION_GATES = REQUIRED_GATES | {"physical", "review"}
+PUBLICATION_LOCK = "stable-publication-global"
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 ARTIFACT_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 CYCLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 CI_PREFIXES = (
     ".github/workflows/",
     ".github/ci/",
@@ -37,6 +40,10 @@ CI_FILES = {"scripts/release_diff.py"}
 
 class ReleaseError(ValueError):
     pass
+
+
+class PublicationError(ReleaseError):
+    mutation_started = True
 
 
 def require(condition: bool, message: str) -> None:
@@ -480,6 +487,325 @@ def create_plan(args: argparse.Namespace) -> dict[str, object]:
     return plan
 
 
+def release_tag(value: str) -> str:
+    require(RELEASE_TAG.fullmatch(value) is not None, f"Invalid release tag: {value!r}")
+    return value
+
+
+def release_asset(release: dict[str, object], name: str) -> dict[str, object] | None:
+    assets = release.get("assets") or []
+    require(isinstance(assets, list), "Invalid release assets")
+    matches = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == name]
+    require(len(matches) <= 1, f"Ambiguous release asset: {name}")
+    if not matches:
+        return None
+    asset = matches[0]
+    digest_value = str(asset.get("digest", ""))
+    require(ARTIFACT_DIGEST.fullmatch(digest_value) is not None, f"Release asset digest missing: {name}")
+    require(isinstance(asset.get("id"), int) and isinstance(asset.get("size"), int), f"Release asset identity missing: {name}")
+    return {"id": asset["id"], "name": name, "digest": digest_value, "bytes": asset["size"]}
+
+
+def require_asset_cas(release: dict[str, object], release_id: int, name: str, expected: dict[str, object] | None) -> None:
+    require(release.get("id") == release_id, f"Release ID changed before asset mutation: {name}")
+    require(release_asset(release, name) == expected, f"Asset CAS mismatch: {name}")
+
+
+def require_release_payload(release: dict[str, object], payload: list[dict[str, object]]) -> None:
+    assets = release.get("assets") or []
+    require(isinstance(assets, list) and len(assets) == len(payload), "Published asset inventory mismatch")
+    for record in payload:
+        name = str(record["path"])
+        asset = release_asset(release, name)
+        require(asset is not None, f"Published asset missing: {name}")
+        require(asset["digest"] == f"sha256:{record['sha256']}" and asset["bytes"] == record["bytes"], f"Published asset digest mismatch: {name}")
+
+
+def evaluate_review(pull: dict[str, object], reviews: list[dict[str, object]], source_sha: str) -> dict[str, object]:
+    head = pull.get("head") or {}
+    base = pull.get("base") or {}
+    author = pull.get("user") or {}
+    require(isinstance(head, dict) and head.get("sha") == source_sha, "Review PR head mismatch")
+    require(isinstance(base, dict) and base.get("ref") == "develop", "Review PR base must be develop")
+    require(pull.get("merged") is True, "Review PR is not merged")
+    require(isinstance(author, dict) and bool(author.get("login")), "Review PR author missing")
+    approved = []
+    for index, review in enumerate(reviews):
+        reviewer = review.get("user") or {}
+        if not isinstance(reviewer, dict) or not reviewer.get("login") or reviewer.get("login") == author.get("login"):
+            continue
+        if review.get("state") != "APPROVED" or review.get("commit_id") != source_sha:
+            continue
+        blocked = any(
+            isinstance(later.get("user"), dict)
+            and later["user"].get("login") == reviewer.get("login")
+            and later.get("state") in {"CHANGES_REQUESTED", "DISMISSED"}
+            for later in reviews[index + 1:]
+        )
+        if not blocked:
+            approved.append(review)
+    require(approved, "Independent exact-head approval missing")
+    selected = approved[-1]
+    reviewer = selected.get("user") or {}
+    return {
+        "status": "PASS",
+        "gate": "review",
+        "source_sha": source_sha,
+        "pr": pull.get("number"),
+        "base": base.get("ref"),
+        "head": head.get("sha"),
+        "author": author.get("login"),
+        "reviewer": reviewer.get("login"),
+        "url": pull.get("html_url"),
+        "review_url": selected.get("html_url"),
+    }
+
+
+def evaluate_physical(evidence: dict[str, object], project: str, source_sha: str, primary_asset: str, payload: list[dict[str, object]], owner: str) -> dict[str, object]:
+    require(evidence.get("schema") == "drm.physical-evidence.v1", "Physical evidence schema mismatch")
+    require(evidence.get("project") == project and evidence.get("source_sha") == source_sha, "Physical evidence candidate mismatch")
+    require(evidence.get("result") == "PASS" and evidence.get("windows10") is True, "Physical Windows 10 PASS required")
+    require(evidence.get("owner") == owner, "Physical evidence owner mismatch")
+    require(str(evidence.get("evidence_url", "")).startswith("https://github.com/"), "Physical evidence URL must be a GitHub link")
+    require(isinstance(evidence.get("tested_at"), str) and bool(evidence["tested_at"]), "Physical evidence timestamp missing")
+    records = [record for record in payload if record.get("path") == primary_asset]
+    require(len(records) == 1, f"Primary asset missing from RC payload: {primary_asset}")
+    require(evidence.get("artifact_sha256") == records[0].get("sha256"), "Physical evidence artifact SHA-256 mismatch")
+    return {
+        "status": "PASS",
+        "gate": "physical",
+        "source_sha": source_sha,
+        "artifact_sha256": evidence["artifact_sha256"],
+        "evidence_url": evidence["evidence_url"],
+        "tested_at": evidence["tested_at"],
+        "owner": evidence["owner"],
+    }
+
+
+def run_mutation(command: list[str], mutation: bool = False) -> None:
+    result = subprocess.run(command, text=True, capture_output=True)
+    if result.returncode == 0:
+        return
+    message = f"Publication command failed: {' '.join(command)}: {result.stderr.strip()}"
+    if mutation:
+        raise PublicationError(message)
+    raise ReleaseError(message)
+
+
+class GhReleaseTransport:
+    def __init__(self, repo: str):
+        self.repo = repo
+
+    def get_release(self, tag: str) -> dict[str, object]:
+        value = api(self.repo, f"releases/tags/{release_tag(tag)}")
+        require(isinstance(value, dict), "Invalid release response")
+        return value
+
+    def get_release_optional(self, tag: str) -> dict[str, object] | None:
+        try:
+            return self.get_release(tag)
+        except ReleaseError as error:
+            if "HTTP 404" in str(error):
+                return None
+            raise
+
+    def download_release(self, tag: str, directory: Path) -> None:
+        run_mutation(["gh", "release", "download", release_tag(tag), "--repo", self.repo, "--dir", str(directory), "--pattern", "*"])
+
+    def create_release(self, tag: str, source_sha: str, title: str, notes: str) -> dict[str, object]:
+        run_mutation(["gh", "release", "create", release_tag(tag), "--repo", self.repo, "--draft", "--prerelease=false", "--latest=false", "--target", source_sha, "--title", title, "--notes", notes], mutation=True)
+        return self.get_release(tag)
+
+    def upload_asset(self, tag: str, release_id: int, path: Path, expected: dict[str, object] | None) -> dict[str, object]:
+        current = self.get_release(tag)
+        require_asset_cas(current, release_id, path.name, expected)
+        command = ["gh", "release", "upload", release_tag(tag), str(path), "--repo", self.repo]
+        if expected is not None:
+            command.append("--clobber")
+        run_mutation(command, mutation=True)
+        return self.get_release(tag)
+
+    def edit_release(self, tag: str, release_id: int, expected: dict[str, object], title: str, notes: str, draft: bool, prerelease: bool, latest: bool | None) -> dict[str, object]:
+        current = self.get_release(tag)
+        require(current.get("id") == release_id and current == expected, "Release CAS mismatch before edit")
+        command = ["gh", "release", "edit", release_tag(tag), "--repo", self.repo, "--title", title, "--notes", notes, f"--draft={str(draft).lower()}", f"--prerelease={str(prerelease).lower()}"]
+        if latest is not None:
+            command.append("--latest" if latest else "--latest=false")
+        run_mutation(command, mutation=True)
+        return self.get_release(tag)
+
+    def delete_release(self, tag: str, release_id: int, expected: dict[str, object]) -> None:
+        current = self.get_release(tag)
+        require(current.get("id") == release_id and current == expected, "Release CAS mismatch before delete")
+        run_mutation(["gh", "release", "delete", release_tag(tag), "--repo", self.repo, "--yes"], mutation=True)
+
+
+def download_payload(transport: GhReleaseTransport, tag: str, root: Path) -> list[dict[str, object]]:
+    transport.download_release(tag, root)
+    return inventory(root)
+
+
+def publication_report(args: argparse.Namespace, status: str, target: dict[str, object] | None, rollback: str) -> dict[str, object]:
+    return {
+        "schema": "drm.protected-publication.v1",
+        "status": status,
+        "mode": args.mode,
+        "project": args.project,
+        "cycle_id": args.cycle_id,
+        "source_sha": args.source_sha.lower(),
+        "version": args.version,
+        "target_tag": f"v{args.version}" if args.mode == "create" else args.baseline_tag,
+        "target_id": target.get("id") if target else None,
+        "candidate_manifest_sha256": args.manifest_sha256.lower(),
+        "lock": PUBLICATION_LOCK,
+        "gates": sorted(PUBLICATION_GATES),
+        "zero_rebuild": True,
+        "rollback": rollback,
+    }
+
+
+def release_metadata(release: dict[str, object]) -> dict[str, object]:
+    return {key: release.get(key) for key in ("name", "body", "draft", "prerelease", "target_commitish")}
+
+
+def publish_release(args: argparse.Namespace, transport: GhReleaseTransport) -> dict[str, object]:
+    require(os.environ.get("DRM_PUBLICATION_LOCK") == PUBLICATION_LOCK, "Global publication lock required")
+    source_sha = args.source_sha.lower()
+    require(args.candidate_root.is_dir() and not args.candidate_root.is_symlink(), "Candidate root must be a regular directory")
+    require(args.baseline_root.is_dir() and not args.baseline_root.is_symlink(), "Baseline root must be a regular directory")
+    candidate_root = args.candidate_root.resolve()
+    manifest = verify_manifest(candidate_root, args.manifest_sha256.lower(), args.project, args.cycle_id, source_sha, args.version)
+    payload = manifest["payload"]
+    require(isinstance(payload, list) and payload, "RC payload missing")
+    physical_path = args.physical_evidence
+    require(digest(physical_path) == args.physical_evidence_sha256.lower(), "Physical evidence SHA-256 mismatch")
+    physical_value = read_json(physical_path)
+    require(isinstance(physical_value, dict), "Invalid physical evidence")
+    physical = evaluate_physical(physical_value, args.project, source_sha, args.primary_asset, payload, args.owner)
+    review = read_json(args.review_proof)
+    require(isinstance(review, dict) and review.get("status") == "PASS" and review.get("gate") == "review" and review.get("source_sha") == source_sha, "Independent review proof mismatch")
+    before = read_json(args.baseline_before)
+    after = read_json(args.baseline_after)
+    require(isinstance(before, dict) and before == after, "Stable baseline changed during preflight")
+    require(before.get("id") == args.baseline_id and before.get("draft") is False and before.get("prerelease") is False, "Stable baseline identity mismatch")
+    require(before.get("tag_name") == args.baseline_tag, "Stable baseline tag mismatch")
+    baseline = args.baseline_root.resolve()
+    baseline_manifest = inside(baseline, args.baseline_manifest)
+    require(digest(baseline_manifest) == args.baseline_manifest_sha256.lower(), "Stable baseline manifest SHA-256 mismatch")
+    baseline_manifest_value = read_json(baseline_manifest)
+    require(isinstance(baseline_manifest_value, dict) and baseline_manifest_value.get("version") == args.baseline_version, "Stable baseline version mismatch")
+    if args.baseline_tag != "latest":
+        require(args.baseline_tag == f"v{args.baseline_version}", "Stable tag and version mismatch")
+    require(version_tuple(args.version) >= version_tuple(args.baseline_version), "Stable downgrade forbidden")
+    baseline_records = inventory(baseline)
+    current_baseline = transport.get_release(args.baseline_tag)
+    require(current_baseline == before, "Stable baseline CAS mismatch")
+    title = f"{args.project} Stable v{args.version}"
+    notes = f"Accepted source: {source_sha}. Zero rebuild. RC: {args.cycle_id}."
+    target_tag = f"v{args.version}" if args.mode == "create" else args.baseline_tag
+    target = transport.get_release_optional(target_tag)
+    if args.mode == "create" and target is not None:
+        require(target.get("target_commitish") == source_sha and target.get("name") == title and target.get("body") == notes, "Target release already exists with different identity")
+        require(target.get("draft") is False and target.get("prerelease") is False, "Target release is not published")
+        with tempfile.TemporaryDirectory(prefix="drm-published-readback-") as temporary:
+            require(download_payload(transport, target_tag, Path(temporary)) == payload, "Existing target payload mismatch")
+        require_release_payload(target, payload)
+        report = publication_report(args, "ALREADY_PUBLISHED", target, "NOT_TRIGGERED")
+        write_json(args.output, report)
+        return report
+    if args.mode == "update":
+        require(target is not None and target.get("id") == args.baseline_id, "Stable update target mismatch")
+        if args.baseline_version == args.version:
+            require(target.get("name") == title and target.get("body") == notes, "Target version already exists with different metadata")
+            require(baseline_manifest_value.get("sourceSha") == source_sha and baseline_records == payload, "Target version already exists with different content")
+            require_release_payload(target, payload)
+            report = publication_report(args, "ALREADY_PUBLISHED", target, "NOT_TRIGGERED")
+            write_json(args.output, report)
+            return report
+        baseline_assets = before.get("assets") or []
+        require(isinstance(baseline_assets, list) and {asset.get("name") for asset in baseline_assets if isinstance(asset, dict)} == {record["path"] for record in payload}, "Stable asset replacement set mismatch")
+    else:
+        require(target is None, "Target Stable tag already exists")
+        require(version_tuple(args.version) > version_tuple(args.baseline_version), "New Stable version must advance baseline")
+    mutation_started = False
+    try:
+        if args.mode == "create":
+            require(transport.get_release_optional(target_tag) is None, "Target tag appeared before publication")
+            target = transport.create_release(target_tag, source_sha, title, notes)
+            mutation_started = True
+            for record in payload:
+                name = str(record["path"])
+                target = transport.upload_asset(target_tag, int(target["id"]), inside(candidate_root, name), None)
+                mutation_started = True
+            require_release_payload(target, payload)
+            target = transport.edit_release(target_tag, int(target["id"]), target, title, notes, False, False, True)
+            mutation_started = True
+        else:
+            target = transport.get_release(target_tag)
+            require(target == before, "Stable CAS changed before first asset mutation")
+            for record in payload:
+                name = str(record["path"])
+                expected = release_asset(target, name)
+                target = transport.upload_asset(target_tag, int(target["id"]), inside(candidate_root, name), expected)
+                mutation_started = True
+            require_release_payload(target, payload)
+            target = transport.edit_release(target_tag, int(target["id"]), target, title, notes, False, False, True)
+            mutation_started = True
+        require(target.get("draft") is False and target.get("prerelease") is False, "Published release state mismatch")
+        require_release_payload(target, payload)
+        with tempfile.TemporaryDirectory(prefix="drm-published-readback-") as temporary:
+            require(download_payload(transport, target_tag, Path(temporary)) == payload, "Published payload readback mismatch")
+    except Exception as error:
+        mutation_started = mutation_started or getattr(error, "mutation_started", False)
+        if not mutation_started:
+            raise
+        try:
+            if args.mode == "create":
+                existing = transport.get_release_optional(target_tag)
+                if existing is not None:
+                    require(existing.get("target_commitish") == source_sha and existing.get("name") == title and existing.get("body") == notes, "Refusing to delete another release transaction")
+                    require(isinstance(existing.get("draft"), bool) and existing.get("prerelease") is False, "Refusing to delete an unexpected release state")
+                    candidate_records = {str(record["path"]): record for record in payload}
+                    assets = existing.get("assets") or []
+                    require(isinstance(assets, list) and len(assets) <= len(candidate_records), "Refusing to delete a foreign asset inventory")
+                    for asset in assets:
+                        require(isinstance(asset, dict) and asset.get("name") in candidate_records, "Refusing to delete a foreign release asset")
+                        name = str(asset["name"])
+                        record = candidate_records[name]
+                        current_asset = release_asset(existing, name)
+                        require(current_asset is not None and current_asset["digest"] == f"sha256:{record['sha256']}" and current_asset["bytes"] == record["bytes"], "Refusing to delete a concurrently changed asset")
+                    transport.delete_release(target_tag, int(existing["id"]), existing)
+                    baseline_now = transport.get_release(args.baseline_tag)
+                    require(baseline_now == before, "Refusing to roll back a concurrent baseline change")
+                    transport.edit_release(args.baseline_tag, int(baseline_now["id"]), baseline_now, str(before.get("name") or ""), str(before.get("body") or ""), bool(before.get("draft")), bool(before.get("prerelease")), True)
+                require(transport.get_release_optional(target_tag) is None, "Target rollback delete failed")
+            else:
+                target = transport.get_release(target_tag)
+                baseline_metadata = release_metadata(before)
+                own_metadata = {"name": title, "body": notes, "draft": False, "prerelease": False, "target_commitish": before.get("target_commitish")}
+                require(release_metadata(target) in (baseline_metadata, own_metadata), "Refusing to roll back concurrent release metadata")
+                for record in baseline_records:
+                    name = str(record["path"])
+                    candidate_record = next(item for item in payload if item["path"] == name)
+                    expected = release_asset(target, name)
+                    allowed_digests = {f"sha256:{record['sha256']}", f"sha256:{candidate_record['sha256']}"}
+                    require(expected is not None and expected["digest"] in allowed_digests, "Refusing to roll back a concurrent asset change")
+                    target = transport.upload_asset(target_tag, int(target["id"]), inside(baseline, name), expected)
+                target = transport.edit_release(target_tag, int(target["id"]), target, str(before.get("name") or ""), str(before.get("body") or ""), bool(before.get("draft")), bool(before.get("prerelease")), True)
+            with tempfile.TemporaryDirectory(prefix="drm-rollback-readback-") as temporary:
+                require(download_payload(transport, args.baseline_tag, Path(temporary)) == baseline_records, "Rollback baseline readback mismatch")
+        except Exception as rollback_error:
+            report = publication_report(args, "ROLLBACK_FAILED", target, "FAIL")
+            write_json(args.output, report)
+            raise ReleaseError(f"Publication failed and rollback failed: {error}; {rollback_error}") from rollback_error
+        report = publication_report(args, "ROLLED_BACK", target, "PASS")
+        write_json(args.output, report)
+        raise ReleaseError(f"Publication failed; rollback PASS: {error}") from error
+    report = publication_report(args, "PUBLISHED", target, "NOT_TRIGGERED")
+    write_json(args.output, report)
+    return report
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -506,6 +832,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--artifact", action="append", default=[])
     run.add_argument("--expected-artifact-digest", action="append", default=[])
     run.add_argument("--output", type=Path, required=True)
+    review = sub.add_parser("verify-review")
+    review.add_argument("--repo", required=True)
+    review.add_argument("--pr", type=int, required=True)
+    review.add_argument("--source-sha", required=True)
+    review.add_argument("--output", type=Path, required=True)
     manifest = sub.add_parser("manifest")
     manifest.add_argument("--root", type=Path, required=True)
     manifest.add_argument("--project", required=True)
@@ -534,6 +865,29 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--baseline-manifest", required=True)
     plan.add_argument("--baseline-manifest-sha256", required=True)
     plan.add_argument("--output", type=Path, required=True)
+    publish = sub.add_parser("publish")
+    publish.add_argument("--repo", required=True)
+    publish.add_argument("--owner", required=True)
+    publish.add_argument("--mode", choices=["create", "update"], required=True)
+    publish.add_argument("--candidate-root", type=Path, required=True)
+    publish.add_argument("--project", required=True)
+    publish.add_argument("--cycle-id", required=True)
+    publish.add_argument("--source-sha", required=True)
+    publish.add_argument("--version", required=True)
+    publish.add_argument("--manifest-sha256", required=True)
+    publish.add_argument("--primary-asset", required=True)
+    publish.add_argument("--physical-evidence", type=Path, required=True)
+    publish.add_argument("--physical-evidence-sha256", required=True)
+    publish.add_argument("--review-proof", type=Path, required=True)
+    publish.add_argument("--baseline-root", type=Path, required=True)
+    publish.add_argument("--baseline-before", type=Path, required=True)
+    publish.add_argument("--baseline-after", type=Path, required=True)
+    publish.add_argument("--baseline-id", type=int, required=True)
+    publish.add_argument("--baseline-tag", required=True)
+    publish.add_argument("--baseline-version", required=True)
+    publish.add_argument("--baseline-manifest", required=True)
+    publish.add_argument("--baseline-manifest-sha256", required=True)
+    publish.add_argument("--output", type=Path, required=True)
     return parser
 
 
@@ -552,6 +906,16 @@ def main(argv: list[str] | None = None) -> int:
             proof = verify_run(args)
             write_json(args.output, proof)
             print(json.dumps({"status": "PASS", "run": proof["run"], "gates": proof["gates"]}, ensure_ascii=False, sort_keys=True))
+        elif args.command == "verify-review":
+            pull = api(args.repo, f"pulls/{args.pr}")
+            reviews = api(args.repo, f"pulls/{args.pr}/reviews?per_page=100")
+            require(isinstance(pull, dict) and isinstance(reviews, list), "Invalid review API response")
+            proof = evaluate_review(pull, reviews, args.source_sha.lower())
+            write_json(args.output, proof)
+            print(json.dumps(proof, ensure_ascii=False, sort_keys=True))
+        elif args.command == "publish":
+            report = publish_release(args, GhReleaseTransport(args.repo))
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True))
         elif args.command == "manifest":
             print(json.dumps(create_manifest(args), ensure_ascii=False, sort_keys=True))
         elif args.command == "plan":

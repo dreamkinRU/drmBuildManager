@@ -295,28 +295,51 @@ class WorkflowTests(unittest.TestCase):
         for forbidden in ("cargo build", "cargo test", "cargo nextest", "npm ci", "gh release create"):
             self.assertNotIn(forbidden, text)
 
-    def test_rc_reuses_one_production_artifact_and_stable_never_publishes(self):
+    def test_rc_reuses_one_production_artifact_and_dry_run_is_read_only(self):
         candidate = (ROOT / ".github" / "workflows" / "rc-candidate.yml").read_text(encoding="utf-8")
-        stable = (ROOT / ".github" / "workflows" / "stable-promotion.yml").read_text(encoding="utf-8")
+        stable = (ROOT / ".github" / "workflows" / "stable-rc-dry-run.yml").read_text(encoding="utf-8")
         self.assertEqual(candidate.count("actions/download-artifact@"), 1)
+        self.assertIn("artifact-ids:", candidate)
+        self.assertNotIn("artifact-id:", candidate)
         self.assertIn("Create immutable RC manifest", candidate)
-        self.assertIn("--gate fast", candidate)
-        self.assertIn("--gate native", candidate)
-        self.assertIn("--gate production", candidate)
-        self.assertIn("--gate profile", candidate)
+        for gate in ("fast", "native", "production", "profile"):
+            self.assertIn(f"--gate {gate}", candidate)
         for text in (candidate, stable):
             self.assertIn("workflow_dispatch:", text)
             self.assertIn("release_command:", text)
             for forbidden in ("cargo build", "cargo test", "npm ci", "gh release create", "gh release edit", "gh release upload", "contents: write"):
                 self.assertNotIn(forbidden, text)
         self.assertIn("--expected-artifact-digest", stable)
+        self.assertIn("artifact-ids:", stable)
+        self.assertNotIn("artifact-id:", stable)
         self.assertIn("rc_release.py plan", stable)
         self.assertIn("baseline-after.json", stable)
 
-    def test_legacy_mutation_routes_and_broad_compiled_fallbacks_are_disabled(self):
+    def test_protected_publication_has_global_lock_cas_physical_review_and_rollback(self):
+        actual = (ROOT / ".github" / "workflows" / "stable-rc-publish.yml").read_text(encoding="utf-8")
+        previous = (ROOT / ".github" / "workflows" / "stable-promotion.yml").read_text(encoding="utf-8")
         protected = (ROOT / ".github" / "workflows" / "protected-preview.yml").read_text(encoding="utf-8")
-        self.assertIn("if: false && inputs.operation == 'publish'", protected)
-        self.assertIn("if: false && inputs.operation == 'recover'", protected)
+        self.assertIn("group: stable-publication-global", actual)
+        self.assertIn("group: stable-publication-global", previous)
+        self.assertIn("DRM_PUBLICATION_LOCK: stable-publication-global", actual)
+        self.assertIn("physical_evidence_json:", actual)
+        self.assertIn("physical_evidence_sha256:", actual)
+        self.assertIn("review_pr:", actual)
+        self.assertIn("verify-review", actual)
+        self.assertIn("rc_release.py publish", actual)
+        self.assertIn("--expected-artifact-digest", actual)
+        self.assertIn("artifact-ids:", actual)
+        self.assertNotIn("artifact-id:", actual)
+        self.assertIn("--mode update", actual)
+        self.assertIn("--primary-asset drmbuildmanager.exe", actual)
+        self.assertIn("promote-stable.ps1 -Publish", previous)
+        self.assertIn("if: inputs.operation == 'publish'", protected)
+        self.assertIn("if: inputs.operation == 'recover'", protected)
+        self.assertNotIn("if: false && inputs.operation", protected)
+        for forbidden in ("cargo build", "cargo test", "npm ci"):
+            self.assertNotIn(forbidden, actual)
+
+    def test_broad_compiled_fallbacks_are_disabled_without_retiring_legacy_routes(self):
         production = (ROOT / ".github" / "workflows" / "studio-production.yml").read_text(encoding="utf-8")
         self.assertNotIn("studio-compiled-compact-vulkan-v6-", production)
         self.assertIn("cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}", production)
