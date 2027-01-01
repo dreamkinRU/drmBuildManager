@@ -252,6 +252,26 @@ class PublicationFixture:
         write_json(self.before, published)
         write_json(self.after, published)
 
+    def use_checksum_baseline(self) -> Path:
+        primary = self.args.primary_asset
+        manifest = self.baseline / "SHA256SUMS.txt"
+        primary_sha = hashlib.sha256((self.baseline / primary).read_bytes()).hexdigest()
+        manifest.write_text(f"{primary_sha}  {primary}\n", encoding="ascii")
+        (self.baseline / "update.json").unlink()
+        self.metadata["assets"] = [
+            file_record(self.baseline / primary, primary, 101),
+            file_record(manifest, manifest.name, 103),
+        ]
+        self.transport.releases[self.baseline_tag] = copy.deepcopy(self.metadata)
+        remote = self.transport.directories[self.baseline_tag]
+        (remote / "update.json").unlink()
+        shutil.copyfile(manifest, remote / manifest.name)
+        self.args.baseline_manifest = manifest.name
+        self.args.baseline_manifest_sha256 = rc.digest(manifest)
+        write_json(self.before, self.metadata)
+        write_json(self.after, self.metadata)
+        return manifest
+
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
@@ -419,6 +439,26 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(fixture.transport.get_release("latest")["name"], "foreign metadata")
             report = json.loads(fixture.args.output.read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "ROLLBACK_FAILED")
+
+    def test_checksum_baseline_create_repeat_and_tamper_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            fixture.use_checksum_baseline()
+            report = rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(report["status"], "PUBLISHED")
+            mutations = len(fixture.transport.mutations)
+            repeated = rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(repeated["status"], "ALREADY_PUBLISHED")
+            self.assertEqual(len(fixture.transport.mutations), mutations)
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = PublicationFixture(Path(temporary), "create")
+            manifest = fixture.use_checksum_baseline()
+            manifest.write_text(f"{'0' * 64}  {fixture.args.primary_asset}\n", encoding="ascii")
+            fixture.args.baseline_manifest_sha256 = rc.digest(manifest)
+            with self.assertRaises(rc.ReleaseError):
+                rc.publish_release(fixture.args, fixture.transport)
+            self.assertEqual(fixture.transport.mutations, [])
+            self.assertFalse(fixture.args.output.exists())
 
     def test_global_lock_is_mandatory(self):
         with tempfile.TemporaryDirectory() as temporary:

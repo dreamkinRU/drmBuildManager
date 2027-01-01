@@ -438,6 +438,34 @@ def rollback_dry_run(baseline: Path, payload: list[dict[str, object]], candidate
     return {"status": "PASS", "network_writes": 0, "user_data_preserved": True, "baseline_files": len(baseline_records)}
 
 
+def verify_baseline_manifest(path: Path, tag: str, version: str, records: list[dict[str, object]], primary_asset: str | None = None) -> dict[str, object] | None:
+    if tag == "latest" or path.suffix.lower() == ".json":
+        value = read_json(path)
+        require(isinstance(value, dict) and value.get("version") == version, "Stable baseline version mismatch")
+        if tag != "latest":
+            require(tag == f"v{version}", "Stable tag and version mismatch")
+        return value
+    require(tag == f"v{version}", "Stable tag and version mismatch")
+    require(path.name.casefold() == "sha256sums.txt", "Unsupported Stable baseline manifest")
+    try:
+        lines = path.read_text(encoding="ascii").splitlines()
+    except UnicodeError as error:
+        raise ReleaseError(f"Stable checksum manifest is not ASCII: {error}") from error
+    require(lines, "Stable checksum manifest is empty")
+    by_name = {str(record["path"]): record for record in records}
+    seen: set[str] = set()
+    for line in lines:
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
+        require(match is not None, "Invalid Stable checksum line")
+        name = match.group(2)
+        require(safe_path(name).as_posix() == name and name.casefold() not in {item.casefold() for item in seen}, "Unsafe or duplicate Stable checksum path")
+        record = by_name.get(name)
+        require(record is not None and record["sha256"] == match.group(1), f"Stable checksum mismatch: {name}")
+        seen.add(name)
+    require(primary_asset is None or primary_asset in seen, "Primary asset missing from Stable checksum manifest")
+    return None
+
+
 def create_plan(args: argparse.Namespace) -> dict[str, object]:
     require(args.candidate_root.is_dir() and not args.candidate_root.is_symlink(), "Candidate root must be a regular directory")
     require(args.baseline_root.is_dir() and not args.baseline_root.is_symlink(), "Baseline root must be a regular directory")
@@ -452,13 +480,9 @@ def create_plan(args: argparse.Namespace) -> dict[str, object]:
     require(before.get("tag_name") == args.baseline_tag, "Stable baseline tag mismatch")
     baseline_manifest = inside(baseline, args.baseline_manifest)
     require(digest(baseline_manifest) == args.baseline_manifest_sha256.lower(), "Stable baseline manifest SHA-256 mismatch")
-    if args.baseline_tag == "latest":
-        baseline_manifest_value = read_json(baseline_manifest)
-        require(isinstance(baseline_manifest_value, dict) and baseline_manifest_value.get("version") == args.baseline_version, "Stable baseline version mismatch")
-    else:
-        require(args.baseline_tag == f"v{args.baseline_version}", "Stable tag and version mismatch")
-    require(version_tuple(args.version) > version_tuple(args.baseline_version), "Stable downgrade forbidden")
     baseline_records = inventory(baseline)
+    verify_baseline_manifest(baseline_manifest, args.baseline_tag, args.baseline_version, baseline_records)
+    require(version_tuple(args.version) > version_tuple(args.baseline_version), "Stable downgrade forbidden")
     rollback = rollback_dry_run(baseline, manifest["payload"], candidate_root)
     payload = manifest["payload"]
     plan = {
@@ -692,12 +716,9 @@ def publish_release(args: argparse.Namespace, transport: GhReleaseTransport) -> 
     baseline = args.baseline_root.resolve()
     baseline_manifest = inside(baseline, args.baseline_manifest)
     require(digest(baseline_manifest) == args.baseline_manifest_sha256.lower(), "Stable baseline manifest SHA-256 mismatch")
-    baseline_manifest_value = read_json(baseline_manifest)
-    require(isinstance(baseline_manifest_value, dict) and baseline_manifest_value.get("version") == args.baseline_version, "Stable baseline version mismatch")
-    if args.baseline_tag != "latest":
-        require(args.baseline_tag == f"v{args.baseline_version}", "Stable tag and version mismatch")
-    require(version_tuple(args.version) >= version_tuple(args.baseline_version), "Stable downgrade forbidden")
     baseline_records = inventory(baseline)
+    baseline_manifest_value = verify_baseline_manifest(baseline_manifest, args.baseline_tag, args.baseline_version, baseline_records, args.primary_asset)
+    require(version_tuple(args.version) >= version_tuple(args.baseline_version), "Stable downgrade forbidden")
     current_baseline = transport.get_release(args.baseline_tag)
     require(current_baseline == before, "Stable baseline CAS mismatch")
     title = f"{args.project} Stable v{args.version}"
@@ -717,7 +738,7 @@ def publish_release(args: argparse.Namespace, transport: GhReleaseTransport) -> 
         require(target is not None and target.get("id") == args.baseline_id, "Stable update target mismatch")
         if args.baseline_version == args.version:
             require(target.get("name") == title and target.get("body") == notes, "Target version already exists with different metadata")
-            require(baseline_manifest_value.get("sourceSha") == source_sha and baseline_records == payload, "Target version already exists with different content")
+            require(isinstance(baseline_manifest_value, dict) and baseline_manifest_value.get("sourceSha") == source_sha and baseline_records == payload, "Same-version repeat requires matching JSON source identity and content")
             require_release_payload(target, payload)
             report = publication_report(args, "ALREADY_PUBLISHED", target, "NOT_TRIGGERED")
             write_json(args.output, report)
