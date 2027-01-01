@@ -116,6 +116,8 @@ class ProvenanceTests(unittest.TestCase):
             "path": ".github/workflows/portable-next.yml@main",
             "head_repository": {"full_name": REPO},
             "actor": {"login": OWNER},
+            "triggering_actor": {"login": OWNER},
+            "head_branch": "develop",
         }
         self.jobs = [{
             "id": 21,
@@ -156,6 +158,12 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(result["artifacts"][0]["digest"], DIGEST)
 
     def test_wrong_sha_event_actor_step_and_digest_fail_closed(self):
+        for field, invalid in [("triggering_actor", {"login": "other"}), ("head_branch", "feature/stale")]:
+            saved = self.run[field]
+            self.run[field] = invalid
+            with self.assertRaises(rc.ReleaseError):
+                self.evaluate()
+            self.run[field] = saved
         self.run["head_sha"] = DISPATCH
         with self.assertRaises(rc.ReleaseError):
             self.evaluate()
@@ -289,6 +297,31 @@ class ManifestTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_baseline_cas_ignores_only_asset_download_counters(self):
+        before = {"id": 12, "assets": [{"id": 10, "digest": "a", "download_count": 1}]}
+        after = {"id": 12, "assets": [{"id": 10, "digest": "a", "download_count": 2}]}
+        self.assertTrue(rc.same_release(before, after))
+        for key, value in [("id", 11), ("digest", "b"), ("name", "replacement")]:
+            self.assertFalse(rc.same_release(before, {"id": 12, "assets": [{**after["assets"][0], key: value}]}))
+        self.assertFalse(rc.same_release(before, {**after, "id": 13}))
+
+    def test_dispatch_and_verified_job_names(self):
+        workflows = ROOT / ".github" / "workflows"
+        candidate = (workflows / "rc-candidate.yml").read_text(encoding="utf-8")
+        for name in ("rc-candidate", "stable-rc-dry-run", "stable-rc-publish"):
+            text = (workflows / (name + ".yml")).read_text(encoding="utf-8")
+            for guard in ("github.actor == github.repository_owner", "github.triggering_actor == github.repository_owner",
+                          "github.ref == 'refs/heads/develop'", "inputs.release_command == 'Готовим релиз'", "inputs.source_sha == github.sha"):
+                self.assertLess(text.index(guard), text.index("uses: actions/checkout"))
+            self.assertIn("GH_TOKEN: ${{ github.token }}", text)
+            self.assertIn("ref: ${{ github.sha }}", text)
+            self.assertNotIn("ref: ${{ inputs.source_sha }}", text)
+            if name != "rc-candidate":
+                job = candidate.split("  rc:\n    name: ", 1)[1].splitlines()[0]
+                self.assertIn(f"--job '{job}'", text)
+        if "core-candidate.yml" in candidate:
+            self.assertIn("--job 'Core / Windows'", candidate)
+
     def test_dev_is_cheap_and_cancels_superseded_pr_checks(self):
         text = (ROOT / ".github" / "workflows" / "dev-candidate.yml").read_text(encoding="utf-8")
         self.assertIn("- develop", text)
@@ -313,7 +346,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("review_issue:", candidate)
         self.assertIn("baseline_manifest_sha256:", candidate)
         self.assertIn("pull-requests: read", candidate)
-        self.assertIn("ref: ${{ inputs.source_sha }}", candidate)
+        self.assertIn("ref: ${{ github.sha }}", candidate)
         self.assertIn('test "$(git rev-parse HEAD)" = "$DRM_SOURCE_SHA"', candidate)
         self.assertNotIn("git fetch --no-tags origin", candidate)
         for gate in ("fast", "native", "production", "profile"):

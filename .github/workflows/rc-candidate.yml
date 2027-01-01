@@ -76,9 +76,17 @@ concurrency:
 jobs:
   rc:
     name: RC / verify once and package immutable artifact
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/develop' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      inputs.release_command == 'Готовим релиз' &&
+      inputs.source_sha == github.sha
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
+      GH_TOKEN: ${{ github.token }}
       DRM_SOURCE_SHA: ${{ inputs.source_sha }}
       DRM_REVIEW_PR: ${{ inputs.review_pr }}
       DRM_REVIEW_REVIEWER: ${{ vars.DRM_REVIEW_REVIEWER }}
@@ -100,7 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify owner command and RC route
