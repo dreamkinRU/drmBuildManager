@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 use serde::{Serialize,Deserialize};
 use std::{path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex},io::{BufRead,BufReader,Read,Write},time::Duration,collections::HashMap};
 use tauri::{Emitter,Manager};
