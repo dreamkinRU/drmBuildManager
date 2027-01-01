@@ -17,7 +17,7 @@
 | Повторные проверки toolchain и hash inputs | `core_key` повторно вызывался для target, running, cache lookup и build; каждый вызов заново запускал `rustc`/`cargo` и читал graph | Identity вычисляется один раз на ревизию и передаётся по этапам; `last_good_native_key` переиспользуется, fallback для старой session сохранён |
 | Повторное хеширование frontend и receipts по SHA | Те же четыре UI файла читались повторно, одинаковые inputs получали новый receipt на каждый SHA | Готовые digests из `CoreIdentity` переиспользуются; receipt адресуется hash содержимого, legacy SHA receipt читается, но не удаляется |
 | Restart без повторной проверки безопасного момента | Занятость проверялась только при `dev_start`; кандидат мог переключить процесс во время пользовательской операции | Gate проверяется до spawn и после health ack; финальный activation guard блокирует новые Stable build/launch до выхода старого процесса |
-| Кандидат копировался прямо в рабочий cache | Ошибка копирования/receipt могла оставить частичный accepted path | EXE и receipt готовятся в изолированном `cache/staging/<key>-<nonce>`, затем каталог атомарно переименуется в `cache/verified/<key>` |
+| Кандидат копировался прямо в рабочий cache | Ошибка копирования/receipt могла оставить частичный accepted path | EXE и receipt готовятся в изолированном `cache/staging/<nativeKey>-<nonce>`, затем каталог атомарно переименуется в `cache/verified/<nativeKey>` |
 | Повтор ошибочной ревизии после восстановления | Подавление опиралось главным образом на `tracked_sha` и текущую phase | Persistent `FailureGuard` блокирует сборку failed SHA до появления другого SHA; polling для обнаружения нового коммита продолжается |
 | Гонка передачи `update.lock` | Новый процесс мог немедленно получить `failed`, пока старый owner ещё выходит | Ограниченное ожидание до 10 s; concurrent owner по-прежнему не допускаются, stale lock сохраняется для диагностики |
 | Нет структурированной телеметрии | Только общая строка operation и отдельные `duration_ms` | Additive `queue`, `cache`, `activeOperation`, `candidate*`, `restartDeferredReason`, `stageMetrics` и `lastGoodSha` |
@@ -30,8 +30,8 @@ Node/npm не добавлялись в Builder Core path. Studio frontend по-
 1. Published source для запуска и contract v2 остаётся в `worktrees/<40-sha>` и проверяется на dirty state.
 2. Компиляция использует отдельный стабильный `build/source`. Перед сменой SHA проверяются detached HEAD, clean status и `merge-base --is-ancestor`; `reset`, `clean`, `stash` и force не применяются.
 3. `CARGO_TARGET_DIR=<session>/t` сохраняется между ревизиями. Cargo владеет fingerprints и incremental artifacts; Ready EXE никогда не считается годным только потому, что файл найден в `target`.
-4. Verified binary cache остаётся content-addressed. `key` включает все compile inputs, `nativeKey` исключает только hot-reloadable `index.html`, `app.js`, `style.css`; toolchain, target, flags и profile входят в identity. SHA и tree SHA сохранены в receipt как provenance, а не как обязательный cache key.
-5. Несовместемые бинарные кэши не объединяются: повторный launch требует schema 2, matching key/nativeKey/toolchain/target, contained path и повторный SHA-256 EXE/receipt.
+4. Verified binary cache остаётся content-addressed. Новые entries публикуются в `verified/<nativeKey>`; `nativeKey` исключает только hot-reloadable `index.html`, `app.js`, `style.css`, а полный `key` сохраняется в receipt как provenance точных compile inputs. Toolchain, target, flags и profile входят в identity. SHA и tree SHA сохранены в receipt, а prepared candidate отдельно хранит `sourceSha` и `targetSha`.
+5. Несовместимые бинарные кэши не объединяются: повторный launch требует schema 2, matching nativeKey/toolchain/target, проверенный full source key, contained path и повторный SHA-256 EXE/receipt. Legacy `verified/<fullKey>` доступен только для exact full-key hit и не перезаписывается.
 6. Неполный каталог без receipt при публикации не удаляется: он переносится в `cache/quarantine/<key>-<nonce>`. Существующий accepted receipt параллельно не перезаписывается.
 
 Первая сборка после изменения `Cargo.toml` может обоснованно инвалидировать fingerprint, потому что изменился профиль. Последующие ревизии с теми же inputs используют тот же stable path и target. Инвалидация только из-за одного SHA не выполняется.
@@ -41,8 +41,8 @@ Node/npm не добавлялись в Builder Core path. Studio frontend по-
 - Одна сессия имеет один worker и один `update.lock`; одинаковая ревизия не компилируется параллельно.
 - Во время сборки `A` пришедший `B` становится `pendingSha=B`. Пришедший потомок `C` заменяет `B` и увеличивает `coalescedCount`; промежуточный worktree `B` не создаётся.
 - Повторный poll того же `C` не меняет очередь и не увеличивает счётчик.
-- После сборки `A` кандидат `A` сохраняется в verified cache, но не запускается, если очередь уже содержит более новую ревизию. Сразу читается последний remote SHA.
-- Если inputs `C` совпадают с уже verified inputs, применяется cache hit без повторной компиляции. Если native inputs изменились, собирается только `C`.
+- После сборки `A` кандидат `A` сохраняется в verified cache и `preparedCore`, но не запускается, если очередь уже содержит более новую ревизию. Сразу читается последний remote SHA.
+- Если native inputs `C` совпадают с prepared/verified inputs, применяется candidate или cache reuse без повторной компиляции, а `targetSha` обновляется до `C`. Если native inputs изменились, prepared candidate отклоняется и собирается только `C`.
 - Новая queue generation обязана быть потомком предыдущей pending revision. Rewritten history останавливает переключение и требует новую сессию без force.
 - Failed SHA не retries в цикле. Новый SHA снова разрешён; счётчик и причина видны frontend.
 
@@ -51,7 +51,7 @@ Node/npm не добавлялись в Builder Core path. Studio frontend по-
 1. Cargo собирает новую версию, пока текущий DEV процесс и его UI продолжают работать в отдельном потоке.
 2. После build повторно проверяются clean source, tree/input identity, toolchain и target.
 3. EXE копируется в staging, проверяется SHA-256; receipt записывается до атомарной публикации каталога.
-4. Перед каждой попыткой activation повторно проверяются containment, receipt schema/key/nativeKey и SHA-256 candidate EXE.
+4. Перед каждой попыткой activation повторно проверяются containment, receipt schema, full source key, target nativeKey, source/target SHA, toolchain и SHA-256 candidate EXE.
 5. Gate до spawn и после health ack проверяет `job.running`, `job.updating`, запущенное пользовательское приложение и наличие более новой queue revision.
 6. При занятости кандидат остаётся готовым, `running_sha` и `last_good_sha` не меняются, а frontend получает `restartDeferredReason`. Повторная попытка использует тот же verified EXE без компиляции.
 7. На финальном gate activation guard не даёт начать новый Stable build/launch между проверкой и `exit`. При `Deferred`, `Superseded` или ошибке guard снимается.
@@ -108,7 +108,7 @@ Node/npm не добавлялись в Builder Core path. Studio frontend по-
 - `queue.pendingSha` хранит только последнюю ожидающую ревизию, не массив. `coalescedCount` — накопленное число замен pending внутри сессии, не длина очереди.
 - `queue.buildingSha` показывает ревизию на cache lookup/Cargo preparation и очищается после подготовки или ошибки.
 - `cache.hit` дублирует прежний `cacheHit` для структурированного consumer. `targetReused=true` означает, что общий target уже существовал и был намеренно переиспользован; это **не доказательство** incremental cache hit. `null` — сборка ещё не выполнялась или reuse не измерялся.
-- `candidateReady` относится только к проверенному артефакту. Для подтверждения запуска использовать `runningSha`, `lastGoodSha` и phase.
+- `candidateReady` относится только к проверенному артефакту и вычисляется из persisted `preparedCore`; `candidateSha` равен его `targetSha`. Для подтверждения запуска использовать `runningSha`, `lastGoodSha` и phase.
 - `restartDeferredReason` заполняется только при отложенном переключении; устаревший кандидат вместо этого получает `Superseded` и новое значение `operation`.
 - `stageMetrics` хранит последние 80 записей текущего процесса и не записывается в `session.json`. `cacheHit` опционально и может отсутствовать. Все `durationMs` получены на монотонных `Instant`; UNIX time используется только для журнальных timestamps.
 
@@ -123,6 +123,10 @@ Payload прежний: `{ timestamp, kind, message, sha, durationMs }`; обя�
 | `queue` | Новая latest-wins revision, coalescing, superseded candidate или ошибка опроса без остановки Cargo |
 | `build` | Start/progress/result Cargo; `compile_count` меняется только при реальном старте Cargo |
 | `cache` | Cache hit или атомарно опубликованный verified candidate |
+| `core-reuse` | Повторное использование running/native/exact cache Core |
+| `candidate-reuse` | Prepared candidate принят для нового target frontend |
+| `compilation-avoided` | Cargo не запущен; в message указана причина |
+| `candidate-rejected` | Candidate отклонён с причиной incompatibility/provenance/SHA-256 |
 | `restart` | Health ack либо причина deferred restart |
 | `recovery` | Ошибка candidate и сохранение предыдущей working version |
 | `error` | Ошибка ревизии; failed SHA подавляется до нового SHA |
