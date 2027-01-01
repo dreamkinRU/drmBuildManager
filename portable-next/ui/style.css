@@ -248,3 +248,9 @@ main{overflow-x:hidden}
 #devRuns details div{padding:2px 12px;color:var(--muted)}
 #devChart{display:flex;align-items:end;gap:3px;overflow:hidden}
 #devChart progress{writing-mode:vertical-lr;direction:rtl;width:10px;height:60px;accent-color:var(--green)}
+#devPerformance{border-inline-start:3px solid var(--green)}
+#devPerformance>summary{color:var(--green);padding-block:3px}
+#devPerformance>summary:focus-visible,#devRuns summary:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+#devPerformance[open] #devStats{line-height:1.55;font-variant-numeric:tabular-nums}
+#devRuns details[open]{background:var(--panel2);padding-inline:8px}
+#devExport{margin-top:4px}
