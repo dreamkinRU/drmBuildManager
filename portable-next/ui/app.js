@@ -73,7 +73,26 @@ function cleanCompilerOutput(message){
   return text;
  }).filter(Boolean).join('\n');
 }
-function log(message){message=cleanCompilerOutput(message);if(!message)return;const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
+function readableLogPaths(message){return message.replace(/\\\\\?\\UNC\\/gi,'\\\\').replace(/\\\\\?\\(?=[a-z]:\\)/gi,'');}
+function isBuilderOrigin(origin){return /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)dreamkinru\/drmbuildmanager(?:\.git)?\/?$/i.test(String(origin||'').trim());}
+async function selectBuilder(){
+ if(busy||building||updating||appUpdating||appRunning||devActive())return;
+ closeRepoPicker();
+ if(isBuilderOrigin(active?.origin))return;
+ lock(true);
+ try{
+  const candidates=profiles.filter(p=>isBuilderOrigin(p.origin)&&sameWorkspace(sourceFolder(p),p.workspace));
+  let workspace=candidates.length===1?candidates[0].workspace:null;
+  if(!workspace||!await invoke('folder_exists',{workspace}))workspace=await invoke('choose_workspace');
+  if(!workspace)return;
+  const project=await invoke('inspect_project',{workspace});
+  requireWorkspace(project,workspace);
+  if(!isBuilderOrigin(project.origin))throw Error('Выберите исходный Git-репозиторий dreamkinRU/drmBuildManager, а не папку установленного EXE. Если исходников нет: git clone --branch develop https://github.com/dreamkinRU/drmBuildManager.git drmBuildManager-dev (в отдельную папку).');
+  profiles=await invoke('save_project',{workspace});
+  await show(project);await refreshFolders();navigate('projects');
+ }catch(e){hint(String(e));log(String(e));}finally{lock(false);}
+}
+function log(message){message=readableLogPaths(cleanCompilerOutput(message));if(!message)return;const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
 function refreshBuildClock(){if(building&&buildStartedAt){const seconds=Math.floor((Date.now()-buildStartedAt)/1000);$('buildElapsed').textContent=Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else if(buildStartedAt){const seconds=Math.floor(((buildFinishedAt||Date.now())-buildStartedAt)/1000);$('buildElapsed').textContent=Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else $('buildElapsed').textContent='—';}
 setInterval(refreshBuildClock,1000);
 function hint(message){$('hint').textContent=message;}
@@ -629,7 +648,8 @@ async function cleanupServiceProjects(){
  lock(true);try{profiles=await invoke('cleanup_service_projects',{confirmed:true});log('Служебные записи очищены; каталоги и кэши сохранены.');closeRepoPicker();}catch(e){hint(String(e));}finally{lock(false);}
 }
 function closeRepoPicker(){$('repoOptions').hidden=true;$('repoTrigger').setAttribute?.('aria-expanded','false');}
-function renderRepoPicker(){const list=$('repoOptions'),trigger=$('repoTrigger');trigger.textContent=(active?projectName(active):'Выберите проект')+' ▾';trigger.disabled=busy||building||updating||appUpdating||appRunning||devActive();if(trigger.disabled)closeRepoPicker();list.replaceChildren();for(const p of profiles){const row=document.createElement('div');row.className='repo-row';const choose=document.createElement('button');choose.className='secondary repo-select';choose.textContent=pickerName(p);choose.dataset.tooltip=p.workspace;choose.onclick=()=>{closeRepoPicker();loadProject(p.workspace);};const remove=document.createElement('button');remove.className='repo-delete';remove.textContent='';remove.className+=' trash-icon';remove.dataset.tooltip='Удалить из списка (файлы останутся)';remove.setAttribute?.('aria-label','Удалить '+pickerName(p)+' из списка');remove.onclick=()=>removeListedProject(p.workspace);row.append(choose,remove);list.append(row);}const add=document.createElement('button');add.className='secondary';add.textContent='＋ Новый проект';add.onclick=()=>{closeRepoPicker();browse();};list.append(add);const cleanup=document.createElement('button');cleanup.className='secondary';cleanup.textContent='Очистить служебные записи';cleanup.onclick=cleanupServiceProjects;list.append(cleanup);}
+function renderRepoPicker(){const list=$('repoOptions'),trigger=$('repoTrigger');trigger.textContent=(active?projectName(active):'Выберите проект')+' ▾';trigger.disabled=busy||building||updating||appUpdating||appRunning||devActive();if(trigger.disabled)closeRepoPicker();const self=$('builderProject');self.disabled=trigger.disabled;self.setAttribute('aria-pressed',String(isBuilderOrigin(active?.origin)));list.replaceChildren();for(const p of profiles){const row=document.createElement('div');row.className='repo-row';const choose=document.createElement('button');choose.className='secondary repo-select';choose.textContent=pickerName(p);choose.dataset.tooltip=p.workspace;choose.onclick=()=>{closeRepoPicker();loadProject(p.workspace);};const remove=document.createElement('button');remove.className='repo-delete';remove.textContent='';remove.className+=' trash-icon';remove.dataset.tooltip='Удалить из списка (файлы останутся)';remove.setAttribute?.('aria-label','Удалить '+pickerName(p)+' из списка');remove.onclick=()=>removeListedProject(p.workspace);row.append(choose,remove);list.append(row);}const add=document.createElement('button');add.className='secondary';add.textContent='＋ Новый проект';add.onclick=()=>{closeRepoPicker();browse();};list.append(add);const cleanup=document.createElement('button');cleanup.className='secondary';cleanup.textContent='Очистить служебные записи';cleanup.onclick=cleanupServiceProjects;list.append(cleanup);}
+$('builderProject').onclick=selectBuilder;
 $('repoTrigger').onclick=()=>{const panel=$('repoOptions');panel.hidden=!panel.hidden;$('repoTrigger').setAttribute?.('aria-expanded',String(!panel.hidden));if(!panel.hidden){const box=$('repoTrigger').getBoundingClientRect();panel.style.left=box.left+'px';panel.style.top=box.bottom+4+'px';}};
 
 $('runBuild').onclick=()=>buildWithUpdate(true);$('showLogs').onclick=()=>navigate('journal');

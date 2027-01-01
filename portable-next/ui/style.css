@@ -207,3 +207,10 @@ main{overflow-x:hidden}
 .dev-events{height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;background:#080f16;color:#bfd0d9;border:1px solid var(--border);border-radius:8px;font:11px/1.5 Consolas,monospace}
 #devChangeRows{max-height:140px;overflow:auto;font:11px/1.5 Consolas,monospace;overflow-wrap:anywhere}
 @media(max-width:650px){.dev-facts{grid-template-columns:1fr}.dev-controls{grid-template-columns:1fr}.dev-toggle{min-width:42px;padding-inline:6px}}
+
+/* #117: compact self-project selector and action semantics */
+#builderProject{height:24px;padding:1px 5px;background:transparent;border-color:transparent;white-space:nowrap}#builderProject[aria-pressed=true]{background:var(--panel2);border-color:var(--blue)}#builderProject:hover:not(:disabled){background:var(--panel2)}
+:is(#topLaunch,#localLaunch,#launchOnly){background:color-mix(in srgb,var(--panel2) 85%,#36a66b);border-color:#438568;color:var(--text)}
+:is(#topBuild,#localBuild,#localOnly,#projectBuild,#buildOnly){background:color-mix(in srgb,var(--panel2) 80%,#e79542);border-color:#b17b42;color:var(--text)}
+:is(#topLaunch,#localLaunch,#launchOnly):hover:not(:disabled){background:color-mix(in srgb,var(--panel2) 70%,#36a66b)}
+:is(#topBuild,#localBuild,#localOnly,#projectBuild,#buildOnly):hover:not(:disabled){background:color-mix(in srgb,var(--panel2) 65%,#e79542)}
