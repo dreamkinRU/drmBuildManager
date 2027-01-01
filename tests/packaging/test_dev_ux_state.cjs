@@ -212,3 +212,27 @@ test('DEV snapshot restores build display fields from persisted state',()=>{
   assert.equal(h.run('buildCacheEvidence.cached'),5);
   assert.equal(h.run('buildCacheEvidence.skipped'),2);
 });
+
+test('Отложенный кандидат и очередь видны даже при ready',()=>{
+ const h=harness(async()=>{throw Error('unexpected');});
+ const snap=snapshot({restartDeferredReason:'Приложение запущено',queue:{pendingSha:nextSha,coalescedCount:2}});
+ h.run('devSnapshot='+JSON.stringify(snap)+';renderDev()');
+ assert.equal(h.get('devCompactState').textContent,'Ожидание безопасного перезапуска');
+ assert.match(h.get('devOperation').textContent,/В очереди b{12} · Объединено ревизий 2 · Приложение запущено/);
+ h.run("devSnapshot.restartDeferredReason=null;renderDev()");
+ assert.equal(h.get('devCompactState').textContent,'Ожидание');
+ h.run("devSnapshot.phase='building';devSnapshot.activeOperation={elapsedMs:153};renderDev()");
+ assert.match(h.get('devDuration').textContent,/Текущий этап 153 мс/);
+});
+
+test('Сборка во время загрузки JS откладывает переход и разрешает повтор',async()=>{
+ const h=harness(async()=>({schemaVersion:1,project:'drmBuildManager',sha:nextSha,html,css:'body{color:red}',javascript:source}));
+ h.run('devSnapshot='+JSON.stringify(snapshot({sha:nextSha,classification:'frontend-js'})));
+ const pending=h.run('requestDevBundle(devSnapshot)');
+ h.run('building=true');
+ await pending;
+ assert.equal(h.calls.some(c=>c.name==='location.assign'),false);
+ assert.equal(h.storage.has(devRuntime.pendingKey),false);
+ await h.run('building=false;requestDevBundle(devSnapshot)');
+ assert.equal(h.calls.filter(c=>c.name==='location.assign').length,1);
+});
