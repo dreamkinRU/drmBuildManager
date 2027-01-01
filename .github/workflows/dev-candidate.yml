@@ -1,0 +1,34 @@
+name: DEV minimal checks
+on:
+  pull_request:
+    branches:
+      - develop
+      - 'feature/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-builder-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  dev:
+    name: DEV / changed scope and cheap checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+      - id: check
+        env:
+          DRM_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DRM_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python tools/release/rc_release.py dev-check --base "$DRM_BASE_SHA" --head "$DRM_HEAD_SHA" --output dev-report.json | tee dev-report.stdout.json
+          cat dev-report.json >> "$GITHUB_STEP_SUMMARY"

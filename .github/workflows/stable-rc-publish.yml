@@ -1,0 +1,248 @@
+name: Stable RC protected publication
+on:
+  workflow_dispatch:
+    inputs:
+      release_command:
+        description: 'Точная команда владельца: Готовим релиз'
+        required: true
+        type: string
+      cycle_id:
+        description: 'Идентификатор цикла из RC-манифеста'
+        required: true
+        type: string
+      source_sha:
+        description: 'Точный integrated merge/squash SHA из develop и RC-манифеста'
+        required: true
+        type: string
+      version:
+        description: 'Версия RC x.y.z'
+        required: true
+        type: string
+      rc_run_id:
+        description: 'Успешный manual run rc-candidate.yml на source_sha'
+        required: true
+        type: string
+      rc_artifact_id:
+        description: 'Точный ID неизменяемого RC-артефакта'
+        required: true
+        type: string
+      rc_artifact_name:
+        description: 'Точное имя RC-артефакта'
+        required: true
+        type: string
+      rc_artifact_digest:
+        description: 'Digest RC ZIP в формате sha256:<64 hex>'
+        required: true
+        type: string
+      manifest_sha256:
+        description: 'SHA-256 rc-manifest.json'
+        required: true
+        type: string
+      physical_issue:
+        description: 'Номер issue или PR с физическим доказательством в этом репозитории'
+        required: true
+        type: string
+      physical_comment_id:
+        description: 'Неизменяемый ID GitHub issue comment с JSON drm.physical-evidence.v2'
+        required: true
+        type: string
+      physical_evidence_sha256:
+        description: 'SHA-256 точных UTF-8 байтов body GitHub comment'
+        required: true
+        type: string
+      review_pr:
+        description: 'Merged PR в develop; source_sha обязан совпасть с merge_commit_sha'
+        required: true
+        type: string
+      review_issue:
+        description: 'Locked issue с независимым review всего frozen baseline...source delta'
+        required: true
+        type: string
+      review_comment_id:
+        description: 'Immutable ID comment drm.rc-review.v1'
+        required: true
+        type: string
+      review_evidence_sha256:
+        description: 'SHA-256 точных UTF-8 байтов frozen review comment'
+        required: true
+        type: string
+      baseline_sha:
+        description: 'Commit SHA текущего accepted Stable; сверяется с release target_commitish'
+        required: true
+        type: string
+      baseline_id:
+        description: 'Ожидаемый ID текущего Stable release'
+        required: true
+        type: string
+      baseline_tag:
+        description: 'Тег текущего Stable'
+        required: true
+        default: latest
+        type: string
+      baseline_version:
+        description: 'Версия текущего Stable x.y.z'
+        required: true
+        type: string
+      baseline_manifest_sha256:
+        description: 'SHA-256 update.json текущего Stable'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: stable-publication-global
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Stable / protected RC publication with CAS and rollback
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/develop' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      inputs.release_command == 'Готовим релиз' &&
+      inputs.source_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DRM_SOURCE_SHA: ${{ inputs.source_sha }}
+      DRM_CYCLE_ID: ${{ inputs.cycle_id }}
+      DRM_VERSION: ${{ inputs.version }}
+      DRM_RC_RUN_ID: ${{ inputs.rc_run_id }}
+      DRM_RC_ARTIFACT_ID: ${{ inputs.rc_artifact_id }}
+      DRM_RC_ARTIFACT_NAME: ${{ inputs.rc_artifact_name }}
+      DRM_RC_ARTIFACT_DIGEST: ${{ inputs.rc_artifact_digest }}
+      DRM_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+      DRM_PHYSICAL_ISSUE: ${{ inputs.physical_issue }}
+      DRM_PHYSICAL_COMMENT_ID: ${{ inputs.physical_comment_id }}
+      DRM_PHYSICAL_EVIDENCE_SHA256: ${{ inputs.physical_evidence_sha256 }}
+      DRM_PHYSICAL_ACCEPTOR: ${{ vars.DRM_PHYSICAL_ACCEPTOR }}
+      DRM_REVIEW_PR: ${{ inputs.review_pr }}
+      DRM_REVIEW_REVIEWER: ${{ vars.DRM_REVIEW_REVIEWER }}
+      DRM_REVIEW_ISSUE: ${{ inputs.review_issue }}
+      DRM_REVIEW_COMMENT_ID: ${{ inputs.review_comment_id }}
+      DRM_REVIEW_EVIDENCE_SHA256: ${{ inputs.review_evidence_sha256 }}
+      DRM_ACTOR: ${{ github.actor }}
+      DRM_BASELINE_SHA: ${{ inputs.baseline_sha }}
+      DRM_BASELINE_ID: ${{ inputs.baseline_id }}
+      DRM_BASELINE_TAG: ${{ inputs.baseline_tag }}
+      DRM_BASELINE_VERSION: ${{ inputs.baseline_version }}
+      DRM_BASELINE_MANIFEST: update.json
+      DRM_BASELINE_MANIFEST_SHA256: ${{ inputs.baseline_manifest_sha256 }}
+      DRM_PUBLICATION_LOCK: stable-publication-global
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify owner command and Stable route
+        env:
+          DRM_ACTOR: ${{ github.actor }}
+          DRM_OWNER: ${{ github.repository_owner }}
+          DRM_REF: ${{ github.ref }}
+          DRM_RELEASE_COMMAND: ${{ inputs.release_command }}
+        run: python tools/release/rc_release.py authorize --actor "$DRM_ACTOR" --owner "$DRM_OWNER" --ref "$DRM_REF" --release-command "$DRM_RELEASE_COMMAND" --stage stable
+      - name: Verify immutable RC run and artifact
+        run: |
+          python tools/release/rc_release.py verify-run \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$DRM_RC_RUN_ID" \
+            --workflow .github/workflows/rc-candidate.yml \
+            --source-sha "$DRM_SOURCE_SHA" \
+            --owner "$GITHUB_REPOSITORY_OWNER" \
+            --job 'RC / verify once and package immutable artifact' \
+            --step 'Verify owner command and RC route' \
+            --step 'Verify independent complete frozen aggregate review' \
+            --step 'Create immutable RC manifest' \
+            --gate rc \
+            --artifact "$DRM_RC_ARTIFACT_ID:$DRM_RC_ARTIFACT_NAME" \
+            --expected-artifact-digest "$DRM_RC_ARTIFACT_DIGEST" \
+            --output rc-proof.json
+      - name: Download exact RC artifact without compilation
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.rc_run_id }}
+          artifact-ids: ${{ inputs.rc_artifact_id }}
+          path: candidate
+      - name: Snapshot unchanged Stable baseline
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$DRM_BASELINE_TAG" > baseline-before.json
+          gh release download "$DRM_BASELINE_TAG" --repo "$GITHUB_REPOSITORY" --dir baseline --pattern '*'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$DRM_BASELINE_TAG" > baseline-after.json
+      - name: Verify independent complete frozen aggregate review
+        run: |
+          python tools/release/rc_release.py verify-review \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$DRM_REVIEW_PR" \
+            --reviewer "$DRM_REVIEW_REVIEWER" \
+            --physical-acceptor "$DRM_PHYSICAL_ACCEPTOR" \
+            --actor "$DRM_ACTOR" \
+            --source-sha "$DRM_SOURCE_SHA" \
+            --baseline-sha "$DRM_BASELINE_SHA" \
+            --baseline-tag "$DRM_BASELINE_TAG" \
+            --baseline-id "$DRM_BASELINE_ID" \
+            --baseline-manifest "$DRM_BASELINE_MANIFEST" \
+            --baseline-manifest-sha256 "$DRM_BASELINE_MANIFEST_SHA256" \
+            --cycle-id "$DRM_CYCLE_ID" \
+            --review-issue "$DRM_REVIEW_ISSUE" \
+            --review-comment-id "$DRM_REVIEW_COMMENT_ID" \
+            --review-evidence-sha256 "$DRM_REVIEW_EVIDENCE_SHA256" \
+            --output review-proof.json
+      - name: Publish exact RC with fresh GitHub proofs CAS and publication-error rollback
+        run: |
+          set -euo pipefail
+          python tools/release/rc_release.py publish \
+            --repo "$GITHUB_REPOSITORY" \
+            --owner "$GITHUB_REPOSITORY_OWNER" \
+            --mode update \
+            --candidate-root candidate \
+            --project drmBuildManager \
+            --cycle-id "$DRM_CYCLE_ID" \
+            --source-sha "$DRM_SOURCE_SHA" \
+            --version "$DRM_VERSION" \
+            --manifest-sha256 "$DRM_MANIFEST_SHA256" \
+            --primary-asset drmbuildmanager.exe \
+            --pr "$DRM_REVIEW_PR" \
+            --reviewer "$DRM_REVIEW_REVIEWER" \
+            --actor "$DRM_ACTOR" \
+            --baseline-sha "$DRM_BASELINE_SHA" \
+            --review-issue "$DRM_REVIEW_ISSUE" \
+            --review-comment-id "$DRM_REVIEW_COMMENT_ID" \
+            --review-evidence-sha256 "$DRM_REVIEW_EVIDENCE_SHA256" \
+            --physical-issue "$DRM_PHYSICAL_ISSUE" \
+            --physical-comment-id "$DRM_PHYSICAL_COMMENT_ID" \
+            --physical-evidence-sha256 "$DRM_PHYSICAL_EVIDENCE_SHA256" \
+            --physical-acceptor "$DRM_PHYSICAL_ACCEPTOR" \
+            --physical-proof-output physical-proof.json \
+            --review-proof-output review-proof.json \
+            --baseline-root baseline \
+            --baseline-before baseline-before.json \
+            --baseline-after baseline-after.json \
+            --baseline-id "$DRM_BASELINE_ID" \
+            --baseline-tag "$DRM_BASELINE_TAG" \
+            --baseline-version "$DRM_BASELINE_VERSION" \
+            --baseline-manifest update.json \
+            --baseline-manifest-sha256 "$DRM_BASELINE_MANIFEST_SHA256" \
+            --output publication-report.json
+      - name: Upload publication evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: stable-publication-${{ inputs.cycle_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            publication-report.json
+            review-proof.json
+            physical-proof.json
+            rc-proof.json
+          if-no-files-found: warn
+          retention-days: 90
