@@ -758,6 +758,7 @@ fn git_path_argument(path: &Path) -> Result<String, String> {
 fn generated_tauri_schema(root: &Path, entry: &str) -> bool {
     let Some(relative) = entry.strip_prefix("?? ") else { return false; };
     if !matches!(relative, "portable-next/gen/schemas/acl-manifests.json" |
+        "portable-next/gen/schemas/capabilities.json" |
         "portable-next/gen/schemas/desktop-schema.json" | "portable-next/gen/schemas/windows-schema.json") {
         return false;
     }
@@ -2401,6 +2402,10 @@ mod tests {
         std::fs::write(root.join(relative), "{}").unwrap();
         assert!(generated_tauri_schema(&root, &format!("?? {relative}")));
         assert!(!generated_tauri_schema(&root, &format!(" M {relative}")));
+        let capabilities = "portable-next/gen/schemas/capabilities.json";
+        std::fs::write(root.join(capabilities), "{}").unwrap();
+        assert!(generated_tauri_schema(&root, &format!("?? {capabilities}")));
+        assert!(!generated_tauri_schema(&root, &format!(" M {capabilities}")));
         assert!(!generated_tauri_schema(&root, "?? portable-next/gen/schemas/unknown.json"));
         assert!(!generated_tauri_schema(&root, "?? portable-next/gen/schemas/desktop-schema.json"));
         std::fs::remove_dir_all(root).unwrap();
