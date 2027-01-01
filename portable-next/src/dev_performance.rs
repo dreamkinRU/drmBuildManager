@@ -89,7 +89,7 @@ impl FailureGuard {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StageMetric {
     pub(crate) stage: String,

@@ -236,3 +236,54 @@ test('Сборка во время загрузки JS откладывает п
  await h.run('building=false;requestDevBundle(devSnapshot)');
  assert.equal(h.calls.filter(c=>c.name==='location.assign').length,1);
 });
+
+test('Дисковый снимок восстанавливает черновик, не переносит команду сборки и внешнюю цель',async()=>{
+ const h=harness(async()=>{});
+ h.run('devArchiveEnabled=true;devSnapshot='+JSON.stringify(snapshot())+';building=true;remoteTarget={sha:"untrusted"}');
+ h.get('projectSearch').value='мой проект';
+ await h.run("saveDevCheckpoint('123')");
+ const call=h.calls.at(-1);
+ assert.equal(call.name,'dev_checkpoint');
+ assert.equal(call.args.request,'123');
+ assert.equal(call.args.ui.building,undefined);
+ assert.equal(call.args.ui.remoteTarget,undefined);
+ const next=harness(async()=>{});
+ next.run('restoreDevUiState('+JSON.stringify(call.args.ui)+')');
+ assert.equal(next.get('projectSearch').value,'мой проект');
+ assert.equal(next.run('building'),false);
+ assert.equal(next.run('remoteTarget'),null);
+});
+
+test('Stable не пишет снимок. Повторный запуск после ошибки записи сохраняет состояние',async()=>{
+ let fail=true;
+ const h=harness(async()=>{if(fail)throw Error('disk');});
+ await h.run('saveDevCheckpoint()');
+ assert.equal(h.calls.length,0);
+ h.run('devArchiveEnabled=true');
+ await assert.rejects(h.run('saveDevCheckpoint()'),/disk/);
+ fail=false;
+ await h.run('saveDevCheckpoint()');
+ await h.run('saveDevCheckpoint()');
+ assert.equal(h.calls.length,2);
+ await h.run("saveDevCheckpoint('force')");
+ assert.equal(h.calls.length,3);
+});
+
+test('Медиана Cargo исключает холодный запуск, ошибки и отсутствие компиляции',()=>{
+ const h=harness(async()=>{});
+ const row=(stage,durationMs,compiled=1,status='ok')=>({sha,timestamp:1000,cargo:{compiled},stages:[{stage,durationMs,status}]});
+ const rows=[row('cargo.cold',100),row('cargo.warm',200),row('cargo.warm',400),row('cargo.warm',1,0),row('cargo.warm',999,1,'error'),row('cache.lookup',2)];
+ h.run('renderDevHistory('+JSON.stringify(rows)+')');
+ assert.match(h.get('devStats').textContent,/2 замеров · медиана 300 мс · среднее 300 мс/);
+ assert.equal(h.get('devChart').children.length,2);
+ assert.equal(h.get('devRuns').children.length,6);
+});
+
+test('Экспорт не передаёт поля интерфейса и показывает путь, полученный от Rust',async()=>{
+ const h=harness(async name=>{assert.equal(name,'dev_export');return 'report.json';});
+ h.get('workspace').value='private';
+ await h.run('exportDevReport()');
+ assert.equal(h.calls[0].args,undefined);
+ assert.match(h.get('devReport').textContent,/report.json/);
+ assert.equal(h.get('devExport').disabled,false);
+});

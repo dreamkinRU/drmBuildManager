@@ -857,11 +857,24 @@ fn publish(inner: &Arc<Mutex<DevInner>>, session: &Session, generation: u64) {
     }
 }
 
+fn archive_metric(session:&Session, metric:StageMetric, counts:Option<dev_archive::CargoCounts>) {
+    if session.project!="drmBuildManager" || metric.sha.is_empty() {return;}
+    if let Err(error)=dev_archive::directory(&session.root).and_then(|dir|dev_archive::append_sample(&dir,now(),metric,counts)) {
+        eprintln!("Не удалось сохранить метрику DEV: {error}");
+    }
+}
+
 fn record_stage(inner: &Arc<Mutex<DevInner>>, generation: u64, stage: &str, sha: &str, status: &str, started: std::time::Instant, cache_hit: Option<bool>) {
     if let Ok(mut state) = inner.lock() {
         if state.generation != generation { return; }
         state.stages.record(stage, sha, status, started, cache_hit);
         state.snapshot.stage_metrics = state.stages.metrics();
+        let metric=state.snapshot.stage_metrics.last().cloned();
+        let session=state.session.clone();
+        drop(state);
+        if let (Some(session),Some(metric))=(session,metric) {
+            archive_metric(&session,metric,None);
+        }
     }
 }
 
@@ -1360,6 +1373,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     session.save()?;
     publish(inner, session, generation);
     record(app, inner, session, generation, "build", format!("Core build started · {}", revision.sha), None);
+    let cargo_start = std::time::Instant::now();
     #[cfg(windows)]
     let (mut child, _owned_job) = process_tree::Job::spawn(&mut command).map_err(|e| format!("Запуск Core build: {e}"))?;
     #[cfg(not(windows))]
@@ -1370,7 +1384,26 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     let err_log = log.try_clone().map_err(|e| e.to_string())?;
     let out = std::thread::spawn(move || -> std::io::Result<()> { let mut reader = BufReader::new(stdout); let mut log = out_log; let mut bytes = Vec::new(); loop { bytes.clear(); let read = reader.read_until(b'\n', &mut bytes)?; if read == 0 { break; } log.write_all(&bytes)?; } log.flush() });
     let (progress_tx, progress_rx) = std::sync::mpsc::sync_channel::<String>(128);
-    let err = std::thread::spawn(move || -> std::io::Result<()> { let mut reader = BufReader::new(stderr); let mut log = err_log; let mut bytes = Vec::new(); loop { bytes.clear(); let read = reader.read_until(b'\n', &mut bytes)?; if read == 0 { break; } log.write_all(&bytes)?; let line = String::from_utf8_lossy(&bytes); let line = line.trim(); if line.starts_with("Compiling ") || line.starts_with("Finished ") || line.starts_with("error:") || line.contains("DEV ACL ") { let _ = progress_tx.try_send(line.chars().take(500).collect()); } } log.flush() });
+    let err = std::thread::spawn(move || -> std::io::Result<_> {
+        let mut reader=BufReader::new(stderr);
+        let mut log=err_log;
+        let mut bytes=Vec::new();
+        let mut counts=dev_archive::CargoCounts::default();
+        loop {
+            bytes.clear();
+            if reader.read_until(b'\n', &mut bytes)?==0 {break;}
+            log.write_all(&bytes)?;
+            let line=String::from_utf8_lossy(&bytes);
+            let line=line.trim();
+            counts.observe(line);
+            if line.starts_with("Compiling ") || line.starts_with("Finished ") || line.starts_with("error:") || line.contains("DEV ACL ") {
+                let _=progress_tx.try_send(line.chars().take(500).collect());
+            }
+        }
+        let finished=std::time::Instant::now();
+        log.flush()?;
+        Ok((finished,counts))
+    });
     let mut next_probe = started + POLL_INTERVAL;
     let status = loop {
         for line in progress_rx.try_iter().take(128) { record(app, inner, session, generation, "build", line, None); }
@@ -1397,6 +1430,13 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     let out_result = out.join().map_err(|_| "Core stdout reader panicked".to_string())?;
     let err_result = err.join().map_err(|_| "Core stderr reader panicked".to_string())?;
     for line in progress_rx.try_iter() { record(app, inner, session, generation, "build", line, None); }
+    // stderr closes with Cargo even while the worker is waiting on a Git poll.
+    let cargo_ms=err_result.as_ref().map(|(end,_)|end.duration_since(cargo_start)).unwrap_or_else(|_|cargo_start.elapsed()).as_millis() as u64;
+    let cargo_ok=status.as_ref().is_ok_and(|s|s.success()) && err_result.is_ok();
+    archive_metric(session, StageMetric {
+        sha:revision.sha.clone(), stage:if target_reused {"cargo.warm"}else{"cargo.cold"}.into(),
+        duration_ms:cargo_ms,status:if cargo_ok {"ok"}else{"error"}.into(),cache_hit:None
+    },err_result.as_ref().ok().map(|(_,counts)|counts.clone()));
     let status = status?;
     out_result.map_err(|e| format!("Журнал Core stdout: {e}"))?;
     err_result.map_err(|e| format!("Журнал Core stderr: {e}"))?;
@@ -1548,9 +1588,147 @@ fn verify_core_candidate(session: &Session, candidate: &CoreRestart) -> Result<(
     Ok(())
 }
 
+type FlushRequest = (String, std::sync::mpsc::Sender<Result<(), String>>);
+static FLUSH: Mutex<Option<FlushRequest>> = Mutex::new(None);
+
+fn flush_before_spawn(app: &tauri::AppHandle, session: &Session) -> Result<(), String> {
+    if !session.native_dev { return Ok(()); }
+    let id = nonce().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut slot = FLUSH.lock().map_err(|e|e.to_string())?;
+        if slot.is_some() { return Err("Сохранение DEV уже выполняется".into()); }
+        *slot = Some((id.clone(),tx));
+    }
+    let result = app.emit("dev-checkpoint", &id).map_err(|e|e.to_string()).and_then(|_| {
+        rx.recv_timeout(Duration::from_secs(8)).map_err(|_|"Интерфейс не подтвердил сохранение DEV".to_string())?
+    });
+    let mut slot = FLUSH.lock().map_err(|e|e.to_string())?;
+    if slot.as_ref().is_some_and(|(key,_)|key==&id) { *slot=None; }
+    result
+}
+
+fn native_archive() -> Result<(PathBuf,String),String> {
+    let root = std::env::var_os("DBM_DEV_SESSION").map(PathBuf::from).ok_or("Нет процесса DEV")?;
+    // Не загружаем весь журнал сборки при каждом автосохранении.
+    let marker=std::fs::read(root.join("session.json")).map_err(|e|e.to_string())?;
+    let session:Session=serde_json::from_slice(&marker).map_err(|e|e.to_string())?;
+    let canonical=root.canonicalize().map_err(|e|e.to_string())?;
+    if session.schema_version!=1 || session.project!="drmBuildManager" ||
+        session.root!=root || !valid_branch(&session.branch) ||
+        canonical.parent()!=Some(dev_root()?.as_path()) ||
+        canonical.file_name().and_then(|v|v.to_str())!=Some(session.id.as_str()) ||
+        session.id!=build_graph::digest(format!("{}\0{}",session.origin,session.branch).as_bytes())[..16] ||
+        std::env::var_os("DBM_CONFIG_DIR").map(PathBuf::from).as_ref()!=Some(&session.data()) {
+        return Err("Состояние доступно только внутри Builder DEV".into());
+    }
+    Ok((dev_archive::directory(&root)?,session.id))
+}
+
+#[tauri::command]
+pub(crate) fn dev_checkpoint(window: tauri::Window, ui: serde_json::Value, request: Option<String>) -> Result<(),String> {
+    let result = (|| -> Result<(),String> {
+        let (dir,owner)=native_archive()?;
+        let pos=window.outer_position().map_err(|e|e.to_string())?;
+        let size=window.inner_size().map_err(|e|e.to_string())?;
+        let maximized=window.is_maximized().map_err(|e|e.to_string())?;
+        dev_archive::checkpoint(&dir,&owner,&serde_json::json!({"ui":ui,"geometry":{
+            "x":pos.x,"y":pos.y,"width":size.width,"height":size.height,"maximized":maximized
+        }}))
+    })();
+    if let Some(id)=request {
+        let mut slot=FLUSH.lock().map_err(|e|e.to_string())?;
+        if slot.as_ref().is_some_and(|(key,_)|key==&id) {
+            if let Some((_,tx))=slot.take(){let _=tx.send(result.clone());}
+        }
+    }
+    result
+}
+
+#[derive(Deserialize)]
+struct DevGeometry { x:i32,y:i32,width:u32,height:u32,maximized:bool }
+
+#[tauri::command]
+pub(crate) fn dev_restore(window:tauri::Window, hot:bool) -> Result<serde_json::Value,String> {
+    if std::env::var_os("DBM_DEV_SESSION").is_none(){return Ok(serde_json::Value::Null);}
+    let (dir,owner)=native_archive()?;
+    if hot {return Ok(serde_json::json!({"status":"hot"}));}
+    let item=dev_archive::restore(&dir,&owner)?;
+    if let Ok(g)=serde_json::from_value::<DevGeometry>(item["geometry"].clone()){
+        if let Ok(monitors)=window.available_monitors(){
+            for monitor in monitors {
+                let origin=monitor.position();
+                let size=monitor.size();
+                if (0..i64::from(size.width)).contains(&(i64::from(g.x)-i64::from(origin.x)))
+                    && (0..i64::from(size.height)).contains(&(i64::from(g.y)-i64::from(origin.y))) {
+                    let w=g.width.max(640).min(size.width);
+                    let h=g.height.max(400).min(size.height);
+                    let x=g.x.min(origin.x.saturating_add((size.width-w) as i32));
+                    let y=g.y.min(origin.y.saturating_add((size.height-h) as i32));
+                    let _=window.unmaximize();
+                    let _=window.set_size(tauri::PhysicalSize::new(w,h));
+                    let _=window.set_position(tauri::PhysicalPosition::new(x,y));
+                    break;
+                }
+            }
+        }
+        if g.maximized {let _=window.maximize();}
+    }
+    Ok(item)
+}
+
+fn metrics_dir(state:&DevState)->Result<PathBuf,String>{
+    let inner=state.inner.lock().map_err(|e|e.to_string())?;
+    let session=inner.session.as_ref().filter(|s|s.project=="drmBuildManager" && inner.snapshot.active).ok_or("Запустите Builder DEV")?;
+    dev_archive::directory(&session.root)
+}
+
+#[tauri::command]
+pub(crate) fn dev_history(state:tauri::State<'_,DevState>)->Result<Vec<dev_archive::Update>,String>{
+    dev_archive::read(&metrics_dir(&state)?)
+}
+
+#[tauri::command]
+pub(crate) fn dev_ui_metric(state:tauri::State<'_,DevState>,sha:String,stage:String,duration_ms:u64)->Result<(),String>{
+    if !matches!(stage.as_str(),"ui.restore"|"ui.backup"|"ui.empty"|"ui.invalid"|"ui.css"|"ui.bundle") || duration_ms>3_600_000 {
+        return Err("Некорректный этап интерфейса".into());
+    }
+    let dir=metrics_dir(&state)?;
+    let snapshot=state.inner.lock().map_err(|e|e.to_string())?.snapshot.clone();
+    if !snapshot.can_return_stable || (snapshot.sha!=sha && snapshot.running_sha!=sha) {return Err("Ревизия уже сменилась".into());}
+    let status=if stage=="ui.invalid" {"error"} else {"ok"};
+    dev_archive::append(&dir,now(),StageMetric{stage,sha,status:status.into(),duration_ms,cache_hit:None})
+}
+
+#[tauri::command]
+pub(crate) async fn dev_export(state:tauri::State<'_,DevState>)->Result<String,String>{
+    let dir=metrics_dir(&state)?;
+    tauri::async_runtime::spawn_blocking(move || -> Result<String,String>{
+        let version=|name:&str| -> Option<String>{
+            let ProbeResult::Version(raw)=probe_version_with_timeout(name,&["+1.100.1","--version"],Duration::from_secs(4)) else{return None};
+            let v=raw.split_whitespace().nth(1)?;
+            (v.len()<=24 && v.split('.').count()==3 && v.split('.').all(|s|s.parse::<u32>().is_ok())).then(||v.to_string())
+        };
+        #[cfg(windows)]
+        let ram=process_tree::physical_mib();
+        #[cfg(not(windows))]
+        let ram:Option<u64>=None;
+        let report=serde_json::json!({
+            "schema":1,"exportedAt":now(),"builder":env!("CARGO_PKG_VERSION"),"profile":"live-dev",
+            "system":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+            "ramMiB":ram,"parallelism":std::thread::available_parallelism().ok().map(|n|n.get())},
+            "rustc":version("rustc"),"cargo":version("cargo"),"incremental":true,
+            "updates":dev_archive::read(&dir)?
+        });
+        let path=dir.join(format!("Builder-DEV-{}.json",nonce()));
+        write_json(&path,&report)?;
+        Ok(external_path(&path).to_string_lossy().into_owned())
+    }).await.map_err(|e|e.to_string())?
+}
+
 fn restart_dev(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, candidate: &CoreRestart, cancel: &AtomicBool, jobs: &Arc<Mutex<JobState>>) -> Result<RestartOutcome, String> {
     verify_core_candidate(session, candidate)?;
-    let result = restart_dev_gated_with_spawn(app, inner, session, generation, candidate, cancel, |session| spawn_with_health(session, &candidate.executable, true), |session, candidate| {
+    let result = restart_dev_gated_with_spawn(app, inner, session, generation, candidate, cancel, |session| { flush_before_spawn(app,session)?; spawn_with_health(session, &candidate.executable, true) }, |session, candidate| {
         let final_gate = session.phase == "restarting";
         if !final_gate && dev_activation_pending() {
             return Ok(RestartGate::Deferred("Другое переключение DEV уже выполняется".into()));
@@ -1633,7 +1811,6 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
                         return Err(format!("Сохранение состояния после health ack: {error}"));
                     }
                     record(app, inner, session, generation, "restart", format!("DEV health ack получен · PID {}", child.id()), None);
-                    app.exit_app(0);
                     Ok(RestartOutcome::Restarted)
                 }
                 Ok(RestartGate::Deferred(reason)) => {
@@ -1672,6 +1849,7 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
         Ok(outcome) => {
             let status = match &outcome { RestartOutcome::Restarted | RestartOutcome::AlreadyRunning => "ok", RestartOutcome::Deferred(_) => "deferred", RestartOutcome::Superseded(_) => "superseded" };
             record_stage(inner, generation, "restart.gate", &candidate.sha, status, started, None);
+            if matches!(outcome,RestartOutcome::Restarted) { app.exit_app(0); }
             Ok(outcome)
         }
         Err(error) => {

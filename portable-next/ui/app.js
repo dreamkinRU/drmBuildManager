@@ -4,6 +4,105 @@ let devSnapshot=null,devBusy=false,devOperationMs=null,devPoll=0,devCssSha='',de
 const devSeenEvents=new Set();
 const DEV_UI_STATE_KEY='dbm.dev.ui-state.v1';
 const DEV_JOURNAL_KEY='dbm.dev.journal.v1';
+let devBooted=false,devArchiveEnabled=false,devSaving=Promise.resolve(),devSavedKey='';
+let devHistoryBusy=false,devHistoryAt=0,devRestoreMetric=null;
+const devClock=()=>window.performance?.now?.()??Date.now();
+function devDiskState(){
+ const ui=captureDevUiState();
+ // Не восстанавливаем из файла разрешения на операции, внешние цели и флаг занятости.
+ delete ui.remoteTarget;delete ui.remoteWorkspace;delete ui.building;
+ ui.performanceOpen=!!$('devPerformance')?.open;
+ ui.outputDraft=$('output')?.value||'';
+ ui.nativeJobsDraft=$('nativeJobs')?.value||'';
+ ui.journalEntries=ui.journalEntries.map(e=>({time:e.time,line:String(e.line).slice(0,1200),message:String(e.message).slice(0,1200)}));
+ return ui;
+}
+function saveDevCheckpoint(request=null){
+ if(!devArchiveEnabled)return Promise.resolve();
+ const ui=devDiskState();
+ const key=JSON.stringify({...ui,savedAt:0,window:[window.screenX,window.screenY,window.outerWidth,window.outerHeight]});
+ if(!request&&key===devSavedKey)return devSaving;
+ devSaving=devSaving.catch(()=>{}).then(async()=>{
+  await invoke('dev_checkpoint',{ui,request});
+  devSavedKey=key;
+ });
+ return devSaving;
+}
+function devTime(ms){
+ return ms>=1000?(ms/1000).toLocaleString('ru-RU',{maximumFractionDigits:2})+' с':ms+' мс';
+}
+function devStats(values){
+ if(!values.length)return null;
+ const sorted=[...values].sort((a,b)=>a-b),mid=Math.floor(values.length/2);
+ return {count:values.length,average:Math.round(values.reduce((a,b)=>a+b,0)/values.length),
+  median:Math.round((sorted[mid]+sorted[Math.floor((values.length-1)/2)])/2)};
+}
+const devStages={'git.revision':'Git','git.queue':'Проверка очереди','inputs.identity':'Входные данные','frontend.verify':'Проверка интерфейса',
+ 'cache.lookup':'Поиск в кэше','cache.existing':'Готовый EXE','cargo.build':'Подготовка и сборка','cargo.warm':'Cargo с существующим target',
+ 'cargo.cold':'Cargo с пустым target','candidate.publish':'Подготовка EXE','revision.total':'Обработка ревизии','restart.gate':'Перезапуск',
+ 'ui.restore':'Восстановление','ui.backup':'Резервная копия','ui.invalid':'Снимок повреждён','ui.empty':'Первый запуск','ui.css':'Стили','ui.bundle':'Загрузка интерфейса'};
+function renderDevHistory(rows){
+ const warm=rows.filter(row=>row.cargo?.compiled!==0).flatMap(row=>row.stages.filter(s=>s.stage==='cargo.warm'&&s.status==='ok').map(s=>s.durationMs));
+ const stats=devStats(warm);
+ const hits=rows.filter(row=>row.stages.some(s=>s.stage.startsWith('cache.')&&s.cacheHit&&s.status==='ok')).length;
+ $('devStats').textContent=(stats?'Cargo с существующим target · '+stats.count+' замеров · медиана '+devTime(stats.median)+' · среднее '+devTime(stats.average):'Пока нет сборок с существующим target')+' · готовый EXE из кэша '+hits+' · ревизий '+rows.length;
+ const chart=$('devChart');chart.replaceChildren();
+ const max=Math.max(1,...warm);
+ for(const value of warm.slice(0,40).reverse()){
+  const bar=document.createElement('progress');bar.max=max;bar.value=value;bar.title=devTime(value);bar.setAttribute('aria-label',bar.title);chart.append(bar);
+ }
+ const host=$('devRuns');host.replaceChildren();
+ for(const row of rows){
+  const details=document.createElement('details'),label=document.createElement('summary');
+  const error=row.stages.find(s=>s.status==='error');
+  const cargo=row.stages.find(s=>s.stage==='cargo.warm'||s.stage==='cargo.cold');
+  const total=row.stages.find(s=>s.stage==='revision.total');
+  const hit=row.stages.some(s=>s.stage.startsWith('cache.')&&s.cacheHit&&s.status==='ok');
+  const slowest=row.stages.filter(s=>!['revision.total','cargo.build','git.queue'].includes(s.stage)).sort((a,b)=>b.durationMs-a.durationMs)[0];
+  const kind=error?'Ошибка · '+devStages[error.stage]:cargo?devStages[cargo.stage]+' '+devTime(cargo.durationMs):hit?'Готовый EXE':'Без замера Cargo';
+  label.textContent=[new Date(row.timestamp*1000).toLocaleString('ru-RU'),row.sha.slice(0,12),kind,total?'Обработка '+devTime(total.durationMs):'',slowest?'Дольше всего · '+devStages[slowest.stage]:''].filter(Boolean).join(' · ');
+  details.append(label);
+  if(row.cargo){
+   const el=document.createElement('div');
+   el.textContent='Компиляций '+row.cargo.compiled+' · строк предупреждений '+row.cargo.warningLines+' · строк ошибок '+row.cargo.errorLines;
+   details.append(el);
+  }
+  for(const s of row.stages){
+   const el=document.createElement('div');
+   el.textContent=devStages[s.stage]+' · '+devTime(s.durationMs)+' · '+({ok:'готово',error:'ошибка',deferred:'отложено',superseded:'заменено'}[s.status]||s.status);
+   details.append(el);
+  }
+  host.append(details);
+ }
+}
+async function refreshDevHistory(force=false){
+ if(!devActive()||devSnapshot.project!=='drmBuildManager'||devHistoryBusy||!$('devPerformance')?.open)return;
+ if(!force&&Date.now()-devHistoryAt<8000)return;
+ devHistoryBusy=true;devHistoryAt=Date.now();
+ const root=devSnapshot.sessionRoot;
+ try{
+  const rows=await invoke('dev_history');
+  if(root===devSnapshot?.sessionRoot)renderDevHistory(rows);
+ }catch(e){$('devStats').textContent='История недоступна · '+String(e);}
+ finally{devHistoryBusy=false;}
+}
+async function exportDevReport(){
+ const button=$('devExport'),result=$('devReport');
+ button.disabled=true;result.textContent='Подготовка отчёта…';
+ try{result.textContent='Файл сохранён · '+await invoke('dev_export');}
+ catch(e){result.textContent='Не удалось сохранить отчёт · '+String(e);}
+ finally{button.disabled=false;}
+}
+function devMetric(stage,sha,durationMs){
+ if(!devArchiveEnabled||!sha)return;
+ void invoke('dev_ui_metric',{sha,stage,durationMs:Math.max(0,Math.round(durationMs))}).catch(()=>{});
+}
+if($('devPerformance'))$('devPerformance').ontoggle=()=>void refreshDevHistory(true);
+if($('devExport'))$('devExport').onclick=exportDevReport;
+setInterval(()=>{
+ if(devBooted&&devArchiveEnabled&&!devReloadPending)void saveDevCheckpoint().catch(e=>{if($('devReport'))$('devReport').textContent='Снимок не сохранён · '+String(e);});
+},5000);
+
 function devStorageGet(key){try{return window.sessionStorage.getItem(key);}catch{return null;}}
 function devStorageSet(key,value){try{if(value===null)window.sessionStorage.removeItem(key);else window.sessionStorage.setItem(key,value);}catch{}}
 function captureDevUiState(){
@@ -500,10 +599,12 @@ function renderDev(){
  $('devRecovery').hidden=!snap?.recovery;$('devRecovery').textContent=snap?.recovery||'';
  $('devChanges').hidden=!snap?.changedPaths?.length;displayRows('devChangeRows',snap?.changedPaths||[]);
  $('devEvents').textContent=(snap?.events||[]).slice(-20).map(event=>'['+new Date(event.timestamp*1000).toLocaleTimeString('ru-RU')+'] '+event.kind+' · '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':'')).join('\n')||'События DEV появятся после запуска.';
+ if($('devPerformance'))$('devPerformance').hidden=!enabled||snap.project!=='drmBuildManager';
  renderDevCompact(snap,enabled);
 }
 async function applyDevCss(snap){
  if(!snap.canReturnStable||snap.phase!=='ready'||snap.classification!=='frontend-css'||!snap.sha||devCssSha===snap.sha)return;
+ const cssStarted=devClock();
  const css=await invoke('dev_frontend_asset',{asset:'style.css',expectedSha:snap.sha});
  if(devSnapshot?.sha!==snap.sha)return;
  if(typeof CSSStyleSheet==='undefined'||!document.adoptedStyleSheets)throw Error('WebView не поддерживает обновление стилей DEV');
@@ -512,7 +613,7 @@ async function applyDevCss(snap){
  if(!sheet.cssRules.length)throw Error('DEV CSS не содержит применимых правил');
  document.adoptedStyleSheets=[...document.adoptedStyleSheets.filter(item=>item!==devStyleSheet),sheet];
  devStyleSheet=sheet;
- devCssSha=snap.sha;log('Builder DEV: CSS hot apply без Core-сборки · '+snap.sha.slice(0,12));
+ devCssSha=snap.sha;devMetric('ui.css',snap.sha,devClock()-cssStarted);log('Builder DEV: CSS hot apply без Core-сборки · '+snap.sha.slice(0,12));
 }
 async function requestDevBundle(snap){
  if(!snap.canReturnStable||snap.phase!=='ready'||!['frontend-js','frontend-html'].includes(snap.classification)||!snap.sha||window.__DBM_DEV_RUNTIME_SHA__===snap.sha||devBundleSha===snap.sha||devReloadPending||window.__DBM_DEV_FAILED_SHA__===snap.sha)return;
@@ -531,6 +632,7 @@ async function requestDevBundle(snap){
   DBMDevRuntime.validateBundle(bundle,snap.sha);
   window.sessionStorage.setItem(DBMDevRuntime.pendingKey,JSON.stringify(bundle));
   persistDevUiState();
+  devStorageSet("dbm.dev.bundle-start",JSON.stringify({sha:snap.sha,at:Date.now()}));
   devReloadPending=true;log('Builder DEV: JS/HTML bundle проверен; frontend reload без Rust · '+snap.sha.slice(0,12));
   window.location.assign('?dev='+snap.sha);
  }catch(error){devBundleSha='';devReloadPending=false;if(devSnapshot)devSnapshot.recovery=String(error);log('DEV bundle не применён: '+String(error));renderDev();}
@@ -560,6 +662,14 @@ async function pollDev(){
   if(request!==devPoll)return;
   const previousSha=previous?.sha||'';
   devSnapshot=snap;renderDev();
+  if(devRestoreMetric&&snap?.canReturnStable&&(snap.runningSha||snap.sha)){
+   devMetric(devRestoreMetric.stage,snap.runningSha||snap.sha,devRestoreMetric.ms);
+   devRestoreMetric=null;
+  }
+  void refreshDevHistory();
+  if(previous&&previous.sessionRoot!==snap?.sessionRoot){
+   $('devReport').textContent='';$('devRuns').replaceChildren();$('devChart').replaceChildren();$('devStats').textContent='Ожидание замеров';devHistoryAt=0;
+  }
   if(snap?.sha&&snap.sha!==previousSha&&previous&&snap.phase!=='stable'&&snap.phase!=='starting'){
    showDevUpdateNotice(snap,previousSha);
   }
@@ -593,7 +703,7 @@ async function stopDev(){
 }
 $('devToggle').onclick=()=>devActive()?stopDev():beginDev($('devBranch').value);
 $('devSwitch').onclick=()=>beginDev($('devBranch').value);
-setInterval(()=>{void pollDev();},1000);
+setInterval(()=>{if(devBooted)void pollDev();},1000);
 // Сохранённые результаты служат только для чтения. Они не задают remoteTarget.
 const revisionCache=new Map();
 function historyKey(project){
@@ -865,7 +975,14 @@ $('theme').onchange=()=>{settings.theme=$('theme').value;applyTheme();};
 async function init(){
  lock(true);
  try{
-  const persistedState=readPersistedDevUiState();
+  const restoring=devClock();
+  const hot=readPersistedDevUiState();
+  const disk=await invoke('dev_restore',{hot:!!hot}).catch(error=>{log('Снимок DEV недоступен · '+String(error));return null;});
+  devArchiveEnabled=!!disk;
+  const persistedState=hot||disk?.ui;
+  if(devArchiveEnabled&&window.__TAURI__.event?.listen){
+   await window.__TAURI__.event.listen('dev-checkpoint',({payload})=>void saveDevCheckpoint(payload).catch(e=>log('Ошибка сохранения DEV · '+String(e))));
+  }
   const loaded=await Promise.allSettled([invoke('list_projects'),invoke('load_settings'),invoke('runtime_info'),invoke('build_state'),invoke('app_version')]);
   if(loaded[0].status==='fulfilled')profiles=loaded[0].value;else log('Проекты: '+loaded[0].reason);
   if(loaded[1].status==='fulfilled')settings=loaded[1].value;else log('Настройки: '+loaded[1].reason);
@@ -911,10 +1028,23 @@ async function init(){
   // Restore scroll positions and drafts only after project rendering has finished.
   if(persistedState){
    restoreDevUiState(persistedState);
+   if(persistedState.performanceOpen&&$('devPerformance'))$('devPerformance').open=true;
+   if(typeof persistedState.outputDraft==='string')$('output').value=persistedState.outputDraft;
+   if(typeof persistedState.nativeJobsDraft==='string')$('nativeJobs').value=persistedState.nativeJobsDraft;
    clearPersistedDevUiState();
   }
+  if(disk&&!hot){
+   const stage={restored:'ui.restore',backup:'ui.backup',empty:'ui.empty',invalid:'ui.invalid'}[disk.status];
+   if(stage)devRestoreMetric={stage,ms:devClock()-restoring};
+   if(disk.status==='backup'||disk.status==='invalid')log(disk.status==='backup'?'DEV восстановлен из резервной копии':'Снимок DEV повреждён, применены исходные настройки');
+  }
+  if(hot){
+   const timing=devStorageGet('dbm.dev.bundle-start');
+   devStorageSet('dbm.dev.bundle-start',null);
+   try{const item=JSON.parse(timing);if(item?.sha&&item.sha===window.__DBM_DEV_RUNTIME_SHA__)devRestoreMetric={stage:'ui.bundle',ms:Date.now()-item.at};}catch{}
+  }
   if(loaded[0].status==='fulfilled'&&loaded[1].status==='fulfilled'&&loaded[4].status==='fulfilled')await invoke('update_boot_ready');
- }catch(e){log(String(e));}finally{lock(false);if(typeof window.innerWidth==='number')refreshReleaseChannels();}
+ }catch(e){log(String(e));}finally{devBooted=true;lock(false);if(typeof window.innerWidth==='number')refreshReleaseChannels();}
 }
 function displayPath(p){const bs=String.fromCharCode(92),prefix=bs+bs+'?'+bs;return p?.startsWith(prefix+'UNC'+bs)?bs+bs+p.slice(8):p?.startsWith(prefix)?p.slice(4):p||'—';}
 function setMark(el,valid){el.hidden=valid===undefined;el.textContent=valid?'✓':'×';el.classList.toggle('missing',valid===false);el.dataset.tooltip=valid?'Папка существует':'Папка недоступна';}
@@ -1155,7 +1285,7 @@ window.__DBM_CI_AUTORUN=async({workspace,requestedProfile})=>{
 init();
 
 // Native window chrome: drag only empty layout surfaces, never interactive controls or text.
-for(const [id,action] of [['winMin','minimize'],['winMax','toggle_maximize'],['winClose','close']]) $(id).onclick=()=>invoke('window_action',{action}).catch(e=>log(String(e)));
+for(const [id,action] of [['winMin','minimize'],['winMax','toggle_maximize'],['winClose','close']]) $(id).onclick=async()=>{try{if(action==='close')await saveDevCheckpoint();await invoke('window_action',{action});}catch(e){log(String(e));}};
 document.addEventListener('mousedown',e=>{if(e.button!==0||e.target.closest('button,input,select,textarea,a,label,pre,code,[role=log]'))return;if(!e.target.matches('body,main,.sidebar,.topbar,.content,.view,.page-heading,.brand,.top-actions,.window-controls'))return;invoke('window_action',{action:e.detail===2?'toggle_maximize':'drag'}).catch(e=>log(String(e)));});
 
 for(const card of document.querySelectorAll('[data-card]')){const activate=()=>{const id={projects:'projectSearch',project:'overviewPath',engine:'buildCurrentOperation',profile:'buildProfileSelect'}[card.dataset.card];const target=$(id);target.scrollIntoView({block:'nearest'});if(target.matches('input,select'))target.focus();else{target.tabIndex=-1;target.focus();}};card.onclick=activate;card.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate();}};}

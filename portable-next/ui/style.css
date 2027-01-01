@@ -239,3 +239,12 @@ main{overflow-x:hidden}
 :is(#topBuild,#localBuild,#localOnly,#projectBuild,#buildOnly){background:color-mix(in srgb,var(--panel2) 80%,#e79542);border-color:#b17b42;color:var(--text)}
 :is(#topLaunch,#localLaunch,#launchOnly):hover:not(:disabled){background:color-mix(in srgb,var(--panel2) 70%,#36a66b)}
 :is(#topBuild,#localBuild,#localOnly,#projectBuild,#buildOnly):hover:not(:disabled){background:color-mix(in srgb,var(--panel2) 65%,#e79542)}
+
+#devPerformance{margin:10px 0;padding:10px;border:1px solid var(--border);border-radius:8px;min-width:0}
+#devPerformance summary{cursor:pointer;font-weight:600;line-height:1.55}
+#devStats,#devReport{margin:8px 0;overflow-wrap:anywhere;user-select:text}
+#devRuns{max-height:230px;overflow:auto;font-variant-numeric:tabular-nums;margin:8px 0}
+#devRuns details{border-top:1px solid var(--border);padding:5px 0}
+#devRuns details div{padding:2px 12px;color:var(--muted)}
+#devChart{display:flex;align-items:end;gap:3px;overflow:hidden}
+#devChart progress{writing-mode:vertical-lr;direction:rtl;width:10px;height:60px;accent-color:var(--green)}
