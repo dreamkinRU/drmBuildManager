@@ -4,7 +4,7 @@ fn main() {
     let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("build clock").as_secs();
     println!("cargo:rustc-env=DBM_BUILD_TIMESTAMP={timestamp}");
     if std::env::var_os("DBM_DEV_BUILD").is_some() {
-        // Report dependency ACL metadata names and file availability, never environment values.
+        // Предупреждать только о пустых или недоступных файлах. Не выводить значения переменных.
         let mut keys: Vec<_> = std::env::vars_os()
             .filter(|(key, _)| {
                 let key = key.to_string_lossy();
@@ -15,7 +15,9 @@ fn main() {
         for (key, value) in keys {
             let path = std::path::PathBuf::from(value);
             let bytes = std::fs::metadata(&path).ok().map(|m| m.len());
-            println!("cargo:warning=DEV ACL {} metadata bytes={bytes:?}", key.to_string_lossy());
+            if matches!(bytes, None | Some(0)) {
+                println!("cargo:warning=DEV ACL {} metadata bytes={bytes:?}", key.to_string_lossy());
+            }
         }
     }
     tauri_build::build()
