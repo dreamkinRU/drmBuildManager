@@ -408,6 +408,32 @@ struct CoreReceipt {
     duration_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CoreLinkerPreference {
+    Auto,
+    Default,
+    RustLld,
+}
+
+#[derive(Clone, Debug)]
+enum CoreLinker {
+    Default,
+    RustLld { executable: PathBuf, version: String },
+}
+
+impl CoreLinker {
+    fn is_rust_lld(&self) -> bool {
+        matches!(self, Self::RustLld { .. })
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Default => "cargo-default",
+            Self::RustLld { .. } => "rust-lld",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CoreIdentity {
     key: String,
@@ -416,6 +442,26 @@ struct CoreIdentity {
     target: String,
     toolchain_sha256: String,
     frontend_inputs: BTreeMap<String, String>,
+    linker: CoreLinker,
+    linker_preference: CoreLinkerPreference,
+}
+
+#[derive(Debug)]
+struct CoreBuildError {
+    message: String,
+    linker_failure: bool,
+}
+
+impl From<String> for CoreBuildError {
+    fn from(message: String) -> Self {
+        Self { message, linker_failure: false }
+    }
+}
+
+impl From<&str> for CoreBuildError {
+    fn from(message: &str) -> Self {
+        Self { message: message.to_string(), linker_failure: false }
+    }
 }
 
 fn now() -> u64 {
@@ -1280,15 +1326,126 @@ fn identity_digest(inputs: &BTreeMap<String, String>, target: &str, toolchain_sh
     Ok(build_graph::digest(&bytes))
 }
 
+fn core_linker_preference() -> Result<CoreLinkerPreference, String> {
+    let Some(value) = std::env::var_os("DBM_DEV_LINKER") else { return Ok(CoreLinkerPreference::Auto) };
+    match value.to_str() {
+        Some("auto") => Ok(CoreLinkerPreference::Auto),
+        Some("default") => Ok(CoreLinkerPreference::Default),
+        Some("rust-lld") => Ok(CoreLinkerPreference::RustLld),
+        _ => Err("DBM_DEV_LINKER должен быть auto, default или rust-lld".into()),
+    }
+}
+
+fn target_env_key(target: &str, suffix: &str) -> String {
+    format!("CARGO_TARGET_{}_{}", target.to_ascii_uppercase().replace('-', "_"), suffix)
+}
+
+fn has_explicit_linker(revision: &Revision, target: &str) -> Result<bool, String> {
+    for name in [target_env_key(target, "LINKER"), target_env_key(target, "RUSTFLAGS")] {
+        if std::env::var_os(&name).is_some() { return Ok(true); }
+    }
+    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"] {
+        if std::env::var_os(name).is_some() { return Ok(true); }
+    }
+    for config in [revision.workspace.join(".cargo/config.toml"), revision.workspace.join("portable-next/.cargo/config.toml")] {
+        if config.exists() {
+            let source = std::fs::read_to_string(config).map_err(|e| e.to_string())?.to_ascii_lowercase();
+            if source.contains("linker") || source.contains("rustflags") { return Ok(true); }
+        }
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
+        std::env::var_os("USERPROFILE").map(|value| PathBuf::from(value).join(".cargo"))
+    }).or_else(|| {
+        std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".cargo"))
+    });
+    if let Some(cargo_home) = cargo_home {
+        for config in [cargo_home.join("config.toml"), cargo_home.join("config")] {
+            if config.exists() {
+                let source = std::fs::read_to_string(config).map_err(|e| e.to_string())?.to_ascii_lowercase();
+                if source.contains("linker") || source.contains("rustflags") { return Ok(true); }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn probe_rust_lld(target: &str) -> Result<(PathBuf, String), String> {
+    let sysroot = PathBuf::from(tool_output("rustc", &["+1.100.1", "--print", "sysroot"])?);
+    let executable = sysroot.join("lib").join("rustlib").join(target).join("bin").join("rust-lld.exe");
+    if !executable.is_file() { return Err("rust-lld.exe отсутствует в pinned toolchain".into()); }
+    let sysroot = sysroot.canonicalize().map_err(|e| e.to_string())?;
+    let executable = executable.canonicalize().map_err(|e| e.to_string())?;
+    if !executable.starts_with(&sysroot) { return Err("rust-lld.exe находится вне pinned toolchain".into()); }
+    let program = executable.to_str().ok_or("Некорректный путь rust-lld.exe")?;
+    let version = tool_output(program, &["-flavor", "link", "--version"])?;
+    if !version.to_ascii_uppercase().contains("LLD") { return Err("rust-lld.exe вернул некорректную версию".into()); }
+    Ok((executable, version))
+}
+
+fn select_core_linker(revision: &Revision, target: &str, preference: CoreLinkerPreference) -> Result<CoreLinker, String> {
+    if preference == CoreLinkerPreference::Default { return Ok(CoreLinker::Default); }
+    if has_explicit_linker(revision, target)? {
+        if preference == CoreLinkerPreference::RustLld {
+            return Err("Явный rust-lld конфликтует с существующей конфигурацией linker/RUSTFLAGS".into());
+        }
+        return Ok(CoreLinker::Default);
+    }
+    #[cfg(not(windows))]
+    {
+        if preference == CoreLinkerPreference::RustLld { return Err("rust-lld доступен только для Windows MSVC DEV".into()); }
+        return Ok(CoreLinker::Default);
+    }
+    #[cfg(windows)]
+    {
+        if target != "x86_64-pc-windows-msvc" {
+            if preference == CoreLinkerPreference::RustLld { return Err("rust-lld поддержан только для x86_64-pc-windows-msvc".into()); }
+            return Ok(CoreLinker::Default);
+        }
+        match probe_rust_lld(target) {
+            Ok((executable, version)) => Ok(CoreLinker::RustLld { executable, version }),
+            Err(error) if preference == CoreLinkerPreference::RustLld => Err(error),
+            Err(_) => Ok(CoreLinker::Default),
+        }
+    }
+}
+
 fn core_key(_session: &Session, revision: &Revision) -> Result<CoreIdentity, String> {
+    core_key_with_linker_preference(revision, core_linker_preference()?)
+}
+
+fn core_key_with_linker_preference(revision: &Revision, preference: CoreLinkerPreference) -> Result<CoreIdentity, String> {
     let tree = git(&revision.workspace, &["rev-parse", "HEAD^{tree}"])?;
     let rustc = tool_output("rustc", &["+1.100.1", "-vV"])?;
     let cargo = tool_output("cargo", &["+1.100.1", "--version"])?;
     let host = rustc.lines().find_map(|line| line.strip_prefix("host: ")).ok_or("rustc host отсутствует")?.to_string();
     let target = std::env::var("CARGO_BUILD_TARGET").unwrap_or(host);
+    let linker = select_core_linker(revision, &target, preference)?;
     let mut toolchain = format!("{rustc}\n{cargo}\ntarget={target}\nos={}\narch={}", std::env::consts::OS, std::env::consts::ARCH);
-    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTC", "CC", "CXX", "RC", "RC_x86_64_pc_windows_msvc"] {
-        if let Some(value) = std::env::var_os(name) { toolchain.push_str(&format!("\n{name}={}", value.to_string_lossy())); }
+    let names = vec![
+        "RUSTFLAGS".to_string(),
+        "CARGO_ENCODED_RUSTFLAGS".to_string(),
+        "CARGO_BUILD_RUSTC".to_string(),
+        "CC".to_string(),
+        "CXX".to_string(),
+        "RC".to_string(),
+        "RC_x86_64_pc_windows_msvc".to_string(),
+        "CARGO_BUILD_RUSTFLAGS".to_string(),
+        "RUSTC_WRAPPER".to_string(),
+        "RUSTC_WORKSPACE_WRAPPER".to_string(),
+        target_env_key(&target, "LINKER"),
+        target_env_key(&target, "RUSTFLAGS"),
+    ];
+    for name in names {
+        if let Some(value) = std::env::var_os(&name) { toolchain.push_str(&format!("\n{name}={}", value.to_string_lossy())); }
+    }
+    let mut profile: Vec<_> = std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("CARGO_PROFILE_LIVE_DEV_")).collect();
+    profile.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (name, value) in profile {
+        toolchain.push_str(&format!("\n{}={}", name.to_string_lossy(), value.to_string_lossy()));
+    }
+    if let CoreLinker::RustLld { executable, version } = &linker {
+        toolchain.push_str(&format!("\nDBM_DEV_LINKER=rust-lld\nlinker={}\nversion={version}\nflavor=lld-link", executable.display()));
     }
     let toolchain_sha256 = build_graph::digest(toolchain.as_bytes());
     let inputs = core_inputs(revision)?;
@@ -1299,7 +1456,7 @@ fn core_key(_session: &Session, revision: &Revision) -> Result<CoreIdentity, Str
         let digest = inputs.get(&path).cloned().ok_or_else(|| format!("Frontend input отсутствует: {path}"))?;
         Ok((name.to_string(), digest))
     }).collect::<Result<BTreeMap<_, _>, String>>()?;
-    Ok(CoreIdentity { key, native_key, tree, target, toolchain_sha256, frontend_inputs })
+    Ok(CoreIdentity { key, native_key, tree, target, toolchain_sha256, frontend_inputs, linker, linker_preference: preference })
 }
 
 fn verified_paths(session: &Session, key: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -1341,10 +1498,17 @@ fn existing_core(session: &Session, revision: &Revision, identity: &CoreIdentity
     Ok((key.clone(), executable, started.elapsed().as_millis() as u64))
 }
 
-fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, identity: &CoreIdentity, cancel: &AtomicBool) -> Result<(String, PathBuf, u64), String> {
+fn cargo_linker_failure(line: &str) -> bool {
+    line.starts_with("error: linking with") || line.contains("lld-link: error") || line.contains("rust-lld: error")
+}
+
+fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, identity: &CoreIdentity, cancel: &AtomicBool) -> Result<(String, PathBuf, u64), CoreBuildError> {
     let started = std::time::Instant::now();
     let (receipt_path, verified_exe) = verified_paths(session, &identity.key)?;
-    let target = session.root.join("t");
+    let target = match &identity.linker {
+        CoreLinker::Default => session.root.join("t"),
+        CoreLinker::RustLld { .. } => session.root.join("t-rust-lld"),
+    };
     let target_reused = target.is_dir() && std::fs::read_dir(&target).is_ok_and(|mut entries| entries.next().is_some());
     let (build_workspace, _) = prepare_build_workspace(session, revision)?;
     session.target_reused = Some(target_reused);
@@ -1363,12 +1527,16 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         .env("DBM_CONFIG_DIR", session.data())
         .env("DBM_DEV_BUILD", "1")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let CoreLinker::RustLld { executable, .. } = &identity.linker {
+        command.env(target_env_key(&identity.target, "LINKER"), git_path_argument(executable)?)
+            .env("CARGO_ENCODED_RUSTFLAGS", "-Clinker-flavor=lld-link");
+    }
     session.phase = "building".into();
     session.building_sha = Some(revision.sha.clone());
     session.candidate_sha = Some(revision.sha.clone());
     session.candidate_ready = false;
     session.restart_deferred_reason = None;
-    session.operation = "Core: cargo build --profile live-dev --locked · incremental=1 · stable worktree".into();
+    session.operation = format!("Core: cargo build --profile live-dev --locked · incremental=1 · linker={} · stable worktree", identity.linker.name());
     session.compile_count = session.compile_count.saturating_add(1);
     session.save()?;
     publish(inner, session, generation);
@@ -1389,6 +1557,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         let mut log=err_log;
         let mut bytes=Vec::new();
         let mut counts=dev_archive::CargoCounts::default();
+        let mut linker_failure=false;
         loop {
             bytes.clear();
             if reader.read_until(b'\n', &mut bytes)?==0 {break;}
@@ -1396,13 +1565,14 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
             let line=String::from_utf8_lossy(&bytes);
             let line=line.trim();
             counts.observe(line);
+            linker_failure|=cargo_linker_failure(line);
             if line.starts_with("Compiling ") || line.starts_with("Finished ") || line.starts_with("error:") || line.contains("DEV ACL ") {
                 let _=progress_tx.try_send(line.chars().take(500).collect());
             }
         }
         let finished=std::time::Instant::now();
         log.flush()?;
-        Ok((finished,counts))
+        Ok((finished,counts,linker_failure))
     });
     let mut next_probe = started + POLL_INTERVAL;
     let (mut queue_polls,mut queued_revisions)=(0u32,0u32);
@@ -1432,22 +1602,25 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     drop(_owned_job);
     let out_result = out.join().map_err(|_| "Core stdout reader panicked".to_string())?;
     let mut err_result = err.join().map_err(|_| "Core stderr reader panicked".to_string())?;
-    if let Ok((_,counts))=&mut err_result {counts.set_queue(queue_polls,queued_revisions);}
+    if let Ok((_,counts,_))=&mut err_result {counts.set_queue(queue_polls,queued_revisions);}
     for line in progress_rx.try_iter() { record(app, inner, session, generation, "build", line, None); }
     // stderr closes with Cargo even while the worker is waiting on a Git poll.
-    let cargo_ms=err_result.as_ref().map(|(end,_)|end.duration_since(cargo_start)).unwrap_or_else(|_|cargo_start.elapsed()).as_millis() as u64;
+    let cargo_ms=err_result.as_ref().map(|(end,_,_)|end.duration_since(cargo_start)).unwrap_or_else(|_|cargo_start.elapsed()).as_millis() as u64;
     let cargo_ok=status.as_ref().is_ok_and(|s|s.success()) && err_result.is_ok();
+    let linker_failure=err_result.as_ref().is_ok_and(|(_,_,failed)|*failed);
     archive_metric(session, StageMetric {
         sha:revision.sha.clone(), stage:if target_reused {"cargo.warm"}else{"cargo.cold"}.into(),
         duration_ms:cargo_ms,status:if cargo_ok {"ok"}else{"error"}.into(),cache_hit:None
-    },err_result.as_ref().ok().map(|(_,counts)|counts.clone()));
+    },err_result.as_ref().ok().map(|(_,counts,_)|counts.clone()));
     let status = status?;
     out_result.map_err(|e| format!("Журнал Core stdout: {e}"))?;
     err_result.map_err(|e| format!("Журнал Core stderr: {e}"))?;
-    if !status.success() { return Err(format!("Core build завершился с ошибкой. Журнал: {}", log_path.display())); }
+    if !status.success() {
+        return Err(CoreBuildError { message: format!("Core build завершился с ошибкой. Журнал: {}", log_path.display()), linker_failure });
+    }
     clean_worktree(session, &revision.workspace, &revision.sha)?;
     clean_worktree_in(session, &build_workspace, &revision.sha, &build_workspace.parent().ok_or("Нет каталога build worktree")?)?;
-    let verified_identity = core_key(session, &build_revision)?;
+    let verified_identity = core_key_with_linker_preference(&build_revision, identity.linker_preference)?;
     if verified_identity.key != identity.key || verified_identity.native_key != identity.native_key || verified_identity.toolchain_sha256 != identity.toolchain_sha256 || verified_identity.target != identity.target || verified_identity.tree != identity.tree {
         return Err("Реальные входы изменились во время Core build".into());
     }
@@ -2442,6 +2615,31 @@ fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInn
     Ok(false)
 }
 
+fn run_core_build_with_fallback<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, identity: &mut CoreIdentity, cancel: &AtomicBool) -> Result<(String, PathBuf, u64), String> {
+    match run_core_build(app, inner, session, generation, revision, identity, cancel) {
+        Ok(built) => Ok(built),
+        Err(first) if first.linker_failure && identity.linker.is_rust_lld() && identity.linker_preference == CoreLinkerPreference::Auto => {
+            record(app, inner, session, generation, "build", "rust-lld: ошибка линковки; повтор со штатной конфигурацией Cargo".into(), None);
+            *identity = core_key_with_linker_preference(revision, CoreLinkerPreference::Default)?;
+            session.cache_key = Some(identity.key.clone());
+            session.cache_native_key = Some(identity.native_key.clone());
+            if let Some((key, executable, duration_ms)) = cached_core(session, revision, identity)? {
+                session.cache_hit = true;
+                session.building_sha = None;
+                session.candidate_sha = Some(revision.sha.clone());
+                session.candidate_ready = true;
+                session.actions.push("Core cache hit после fallback linker: входы и SHA-256 EXE проверены".into());
+                record(app, inner, session, generation, "cache", format!("Core cache hit после fallback linker · {}", revision.sha), Some(duration_ms));
+                return Ok((key, executable, duration_ms));
+            }
+            run_core_build(app, inner, session, generation, revision, identity, cancel).map_err(|second| {
+                format!("{}; fallback cargo-default: {}", first.message, second.message)
+            })
+        }
+        Err(error) => Err(error.message),
+    }
+}
+
 fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, initial: bool, cancel: &AtomicBool) -> Result<Option<CoreRestart>, String> {
     let started = std::time::Instant::now();
     let fetch_started = std::time::Instant::now();
@@ -2469,7 +2667,7 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
     }
     let already_processed = initial && session.last_good_sha.as_deref() == Some(revision.sha.as_str());
     let identity_started = std::time::Instant::now();
-    let target_identity = match core_key(session, &revision) {
+    let mut target_identity = match core_key(session, &revision) {
         Ok(identity) => identity,
         Err(error) => {
             record_stage(inner, generation, "inputs.identity", &revision.sha, "error", identity_started, None);
@@ -2552,7 +2750,7 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
             }
             None => {
                 let build_started = std::time::Instant::now();
-                let built = run_core_build(app, inner, session, generation, &revision, &target_identity, cancel);
+                let built = run_core_build_with_fallback(app, inner, session, generation, &revision, &mut target_identity, cancel);
                 record_stage(inner, generation, "cargo.build", &revision.sha, if built.is_ok() { "ok" } else { "error" }, build_started, Some(false));
                 built?
             }
@@ -3166,6 +3364,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn linker_fallback_detection_does_not_retry_rust_errors() {
+        assert_eq!(target_env_key("x86_64-pc-windows-msvc", "LINKER"), "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER");
+        for line in [
+            "error: linking with `rust-lld.exe` failed: exit code: 1",
+            "lld-link: error: undefined symbol",
+            "rust-lld: error: unknown argument",
+        ] {
+            assert!(cargo_linker_failure(line), "{line}");
+        }
+        for line in [
+            "error[E0425]: cannot find value `missing` in this scope",
+            "error: could not compile `drmbuildmanager` due to previous error",
+            "warning: unused variable",
+        ] {
+            assert!(!cargo_linker_failure(line), "{line}");
+        }
+    }
 
     fn strings(paths: &[&str]) -> Vec<String> { paths.iter().map(|path| path.to_string()).collect() }
 

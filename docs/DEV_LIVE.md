@@ -51,7 +51,7 @@ Cache hit повторно проверяет receipt, текущие входы
 
 ## Builder: адресная сборка, restart и счётчики
 
-Для изменённого Builder Core выполняется только `cargo build --release --locked` с session-local `CARGO_TARGET_DIR`. Это адресная сборка компонента Builder Core, а не утверждение о per-file Rust recompilation; инкрементальность определяется Cargo.
+Для изменённого Builder Core выполняется только `cargo build --profile live-dev --locked` с session-local `CARGO_TARGET_DIR`. Это адресная сборка компонента Builder Core, а не утверждение о per-file Rust recompilation; инкрементальность определяется Cargo. В Windows MSVC automatic-режим может выбрать проверенный `rust-lld.exe` из pinned toolchain с изолированным `t-rust-lld`; штатный `t` и fallback сохраняются. Подробности и статус замеров — в [Rust performance A3](live-dev/rust-performance-a3.md).
 
 Кандидат получает `running_sha`, `last_good_sha` и `last_good_key` только после успешного health ack нового процесса за 30 секунд. При spawn/health/save error candidate process останавливается, а предыдущие running/last-good identity восстанавливаются. Verified EXE, pending SHA и пользовательские файлы сохраняются. Возврат к Stable также требует отдельный health ack; при ошибке DEV data остаются на месте.
 
