@@ -1271,7 +1271,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(original.join("tracked.txt")).unwrap(), "original-owner");
         assert_eq!(std::fs::read_to_string(original.join("local.txt")).unwrap(), "keep-local");
 
-        std::fs::write(second.workspace.join("portable-next/ui/style.css"), "dirty-owner").unwrap();
+        std::fs::write(second.workspace.join("portable-next/ui/style.css"), "dirty-staged").unwrap();
+        git(&second.workspace, &["add", "portable-next/ui/style.css"]).unwrap();
+        std::fs::write(second.workspace.join("tracked.txt"), "dirty-unstaged").unwrap();
+        std::fs::write(second.workspace.join("owner-untracked.txt"), "keep-untracked").unwrap();
         std::fs::write(second.workspace.join("owner.tmp"), "keep-ignored").unwrap();
         std::fs::write(remote.join("third.txt"), "third").unwrap();
         commit_fixture(&remote, "third");
@@ -1280,8 +1283,13 @@ mod tests {
             Ok(_) => panic!("dirty worktree was accepted"),
         };
         assert!(error.contains("Dirty worktree"), "{error}");
+        for path in ["portable-next/ui/style.css", "tracked.txt", "owner-untracked.txt", "owner.tmp"] {
+            assert!(error.contains(path), "{path} absent from {error}");
+        }
         assert_eq!(session.current_sha.as_deref(), Some(second_sha.as_str()));
-        assert_eq!(std::fs::read_to_string(second.workspace.join("portable-next/ui/style.css")).unwrap(), "dirty-owner");
+        assert_eq!(std::fs::read_to_string(second.workspace.join("portable-next/ui/style.css")).unwrap(), "dirty-staged");
+        assert_eq!(std::fs::read_to_string(second.workspace.join("tracked.txt")).unwrap(), "dirty-unstaged");
+        assert_eq!(std::fs::read_to_string(second.workspace.join("owner-untracked.txt")).unwrap(), "keep-untracked");
         assert_eq!(std::fs::read_to_string(second.workspace.join("owner.tmp")).unwrap(), "keep-ignored");
         assert_eq!(std::fs::read(stable.join("settings.json")).unwrap(), b"stable-owner");
         std::fs::remove_dir_all(base).unwrap();
