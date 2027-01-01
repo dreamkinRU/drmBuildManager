@@ -335,18 +335,20 @@ async function applyDevCss(snap){
  if(!snap.canReturnStable||snap.phase!=='ready'||snap.classification!=='frontend-css'||!snap.sha||devCssSha===snap.sha)return;
  const css=await invoke('dev_frontend_asset',{asset:'style.css',expectedSha:snap.sha});
  if(devSnapshot?.sha!==snap.sha)return;
- if(typeof CSSStyleSheet!=='undefined'&&document.adoptedStyleSheets){
-  try{const sheet=new CSSStyleSheet();sheet.replaceSync(css);document.adoptedStyleSheets=[...document.adoptedStyleSheets.filter(item=>item!==devStyleSheet),sheet];devStyleSheet=sheet;}
-  catch{$('devLiveStyle').textContent=css;}
- }else{$('devLiveStyle').textContent=css;}
+ if(typeof CSSStyleSheet==='undefined'||!document.adoptedStyleSheets)throw Error('WebView не поддерживает обновление стилей DEV');
+ const sheet=new CSSStyleSheet();
+ sheet.replaceSync(css);
+ if(!sheet.cssRules.length)throw Error('DEV CSS не содержит применимых правил');
+ document.adoptedStyleSheets=[...document.adoptedStyleSheets.filter(item=>item!==devStyleSheet),sheet];
+ devStyleSheet=sheet;
  devCssSha=snap.sha;log('Builder DEV: CSS hot apply без Core-сборки · '+snap.sha.slice(0,12));
 }
 async function requestDevBundle(snap){
- if(!snap.canReturnStable||snap.phase!=='ready'||!['frontend-js','frontend-html'].includes(snap.classification)||!snap.sha||devBundleSha===snap.sha||devReloadPending||window.__DBM_DEV_FAILED_SHA__===snap.sha)return;
+ if(!snap.canReturnStable||snap.phase!=='ready'||!['frontend-js','frontend-html'].includes(snap.classification)||!snap.sha||window.__DBM_DEV_RUNTIME_SHA__===snap.sha||devBundleSha===snap.sha||devReloadPending||window.__DBM_DEV_FAILED_SHA__===snap.sha)return;
  devBundleSha=snap.sha;
  try{
   const bundle=await invoke('dev_frontend_bundle',{expectedSha:snap.sha});
-  if(devSnapshot?.sha!==snap.sha)return;
+  if(devSnapshot?.sha!==snap.sha){if(devBundleSha===snap.sha)devBundleSha='';return;}
   if(typeof DBMDevRuntime==='undefined')throw Error('DEV runtime недоступен');
   DBMDevRuntime.validateBundle(bundle,snap.sha);
   window.sessionStorage.setItem(DBMDevRuntime.pendingKey,JSON.stringify(bundle));

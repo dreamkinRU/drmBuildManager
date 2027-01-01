@@ -29,7 +29,7 @@ function harness(invoke) {
   }
   const get = id => { if(!nodes.has(id)) nodes.set(id,new Element()); return nodes.get(id); };
   const document = {getElementById:get,createElement:()=>new Element(),querySelectorAll:()=>[],addEventListener(){},documentElement:{dataset:{}},adoptedStyleSheets:[]};
-  class StyleSheet { replaceSync(css) { this.css=css; } }
+  class StyleSheet { replaceSync(css) { this.css=css;this.cssRules=css ? [css] : []; } }
   const storage = new Map();
   const location = {pathname:'/index.html',hash:'',search:'',assign(value){calls.push({name:'location.assign',args:{value}});}};
   const sessionStorage = {getItem(key){return storage.get(key)||null;},setItem(key,value){storage.set(key,String(value));},removeItem(key){storage.delete(key);}};
@@ -183,4 +183,32 @@ test('Native DEV panel contains required controls and explicit scope limits',()=
   assert.match(html,/JS\/HTML — automatic frontend reload без Rust/);
   assert.match(html,/native Core-revision остаётся pending/);
   assert.match(html,/dev-runtime\.js/);
+});
+
+test('Fresh DEV page skips its running SHA across polls and accepts the next revision',async()=>{
+  let current=sha;
+  const h=harness(async name=>{
+    if(name==='dev_status')return snapshot({sha:current,classification:'frontend-html',canReturnStable:true,mode:'dev'});
+    if(name==='dev_frontend_bundle')return {schemaVersion:1,project:'drmBuildManager',sha:current,
+      html:fs.readFileSync(path.join(__dirname,'../../portable-next/ui/index.html'),'utf8'),css:'body{color:red}',javascript:source};
+    throw Error(name);
+  });
+  h.context.window.__DBM_DEV_RUNTIME_SHA__=sha;
+  for(let i=0;i<3;i++)await h.run('pollDev()');
+  assert.equal(h.calls.filter(c=>c.name==='dev_frontend_bundle').length,0);
+  current=nextSha;
+  await h.run('pollDev()');
+  await h.run('pollDev()');
+  assert.deepEqual(h.calls.filter(c=>c.name==='location.assign').map(c=>c.args.value),['?dev='+nextSha]);
+});
+
+test('Empty DEV stylesheet preserves the working sheet and does not mark success',async()=>{
+  const h=harness(async name=>name==='dev_status'
+    ? snapshot({classification:'frontend-css',canReturnStable:true,mode:'dev'}) : '');
+  const working={};
+  h.context.document.adoptedStyleSheets=[working];
+  await h.run('pollDev()');
+  assert.equal(h.run('devCssSha'),'');
+  assert.equal(h.context.document.adoptedStyleSheets[0],working);
+  assert.equal(h.get('devLiveStyle').textContent,'');
 });
