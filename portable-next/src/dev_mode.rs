@@ -360,7 +360,7 @@ impl Drop for UpdateLock {
 
 #[cfg(windows)]
 fn pid_running(pid: u32) -> bool {
-    Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().ok().is_some_and(|output| {
+    hidden_command("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().ok().is_some_and(|output| {
         String::from_utf8_lossy(&output.stdout).lines().any(|line| line.split(',').nth(1).and_then(|value| value.trim_matches('"').parse::<u32>().ok()) == Some(pid))
     })
 }
@@ -718,6 +718,7 @@ impl DevApp for tauri::AppHandle {
 }
 
 fn record<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, kind: &str, message: String, duration_ms: Option<u64>) {
+    if kind == "error" && session.events.last().is_some_and(|event| event.kind == kind && event.message == message) { publish(inner, session, generation); return; }
     let event = DevEvent { timestamp: now(), kind: kind.into(), message: message.clone(), sha: session.current_sha.clone().or_else(|| session.tracked_sha.clone()).unwrap_or_default(), duration_ms };
     session.events.push(event.clone());
     if session.events.len() > 80 { session.events.drain(..session.events.len() - 80); }
@@ -753,6 +754,18 @@ fn git_path_argument(path: &Path) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+// Only exact untracked Tauri outputs are allowed; tracked changes remain fatal.
+fn generated_tauri_schema(root: &Path, entry: &str) -> bool {
+    let Some(relative) = entry.strip_prefix("?? ") else { return false; };
+    if !matches!(relative, "portable-next/gen/schemas/acl-manifests.json" |
+        "portable-next/gen/schemas/desktop-schema.json" | "portable-next/gen/schemas/windows-schema.json") {
+        return false;
+    }
+    let file = root.join(relative);
+    std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) &&
+        file.canonicalize().is_ok_and(|p| p == file)
+}
+
 fn clean_worktree(session: &Session, path: &Path, sha: &str) -> Result<(), String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|e| format!("Worktree DEV: {e}"))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() { return Err("Worktree DEV подменён ссылкой".into()); }
@@ -762,7 +775,9 @@ fn clean_worktree(session: &Session, path: &Path, sha: &str) -> Result<(), Strin
     if git(path, &["rev-parse", "--verify", "HEAD"])? != sha { return Err("SHA изолированного worktree изменён".into()); }
     if git(path, &["rev-parse", "--abbrev-ref", "HEAD"])? != "HEAD" { return Err("Изолированный worktree не отсоединён".into()); }
     let status = git(path, &["status", "--porcelain=v1", "-z", "--ignored", "-uall"])?;
-    if !status.is_empty() { return Err(format!("Dirty worktree DEV сохранён без изменений: {}", status.replace('\0', "; "))); }
+    let unexpected = status.split('\0').any(|entry| !entry.is_empty() &&
+        !(session.project == "drmBuildManager" && generated_tauri_schema(path, entry)));
+    if unexpected { return Err(format!("Dirty worktree DEV сохранён без изменений: {}", status.replace('\0', "; "))); }
     Ok(())
 }
 
@@ -860,8 +875,18 @@ fn verify_frontend(session: &Session, revision: &Revision) -> Result<bool, Strin
     Ok(false)
 }
 
+fn hidden_command(executable: &str) -> Command {
+    let mut command = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command
+}
+
 fn tool_output(executable: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(executable).args(args).stdin(Stdio::null()).output().map_err(|e| format!("{executable}: {e}"))?;
+    let output = hidden_command(executable).args(args).stdin(Stdio::null()).output().map_err(|e| format!("{executable}: {e}"))?;
     if !output.status.success() { return Err(format!("{executable}: {}", String::from_utf8_lossy(&output.stderr).trim())); }
     Ok(String::from_utf8_lossy(&output.stdout).trim().into())
 }
@@ -961,6 +986,7 @@ fn core_inputs(revision: &Revision) -> Result<BTreeMap<String, String>, String> 
     for name in ["Cargo.toml", "Cargo.lock", "build.rs", "tauri.conf.json"] {
         add_input(&mut inputs, &root, &portable.join(name))?;
     }
+    if portable.join("capabilities").is_dir() { add_input_tree(&mut inputs, &root, &portable.join("capabilities"))?; }
     let mut seen = std::collections::BTreeSet::new();
     collect_rust(&mut inputs, &mut seen, &root, &portable.join("src/main.rs"))?;
     collect_rust(&mut inputs, &mut seen, &root, &portable.join("build.rs"))?;
@@ -1054,7 +1080,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     let log_path = session.logs().join(format!("core-{}-{}.log", &revision.sha[..12], nonce()));
     let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let manifest = revision.workspace.join("portable-next/Cargo.toml");
-    let mut command = Command::new("cargo");
+    let mut command = hidden_command("cargo");
     command.args(["+1.100.1", "build", "--release", "--locked", "--manifest-path"]).arg(git_path_argument(&manifest)?)
         .current_dir(git_path_argument(&revision.workspace)?)
         .env("CARGO_TARGET_DIR", git_path_argument(&target)?)
@@ -2006,7 +2032,7 @@ fn spawn_studio(session: &Session) -> Result<StudioChild, String> {
     if launch.root.starts_with(&session.root) || session.root.starts_with(&launch.root) { return Err("Studio supervisor пути пересекаются".into()); }
     let appdata = ensure_studio_appdata(session)?;
     let script = launch.root.join("apps/desktop/dev/live.mjs").canonicalize().map_err(|e| e.to_string())?;
-    let mut command = Command::new("node");
+    let mut command = hidden_command("node");
     command.arg(script).arg("--session").arg(&session.root);
     if let Some(executable) = &launch.executable { command.arg("--native").arg(executable); }
     command.current_dir(&launch.root).env("APPDATA", &appdata).env("DBM_CONFIG_DIR", session.data()).env("DBM_DEV_SESSION", &session.root)
