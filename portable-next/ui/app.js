@@ -92,7 +92,7 @@ async function selectBuilder(){
   await show(project);await refreshFolders();navigate('projects');
  }catch(e){hint(String(e));log(String(e));}finally{lock(false);}
 }
-function log(message){message=readableLogPaths(cleanCompilerOutput(message));if(!message)return;const line='['+stamp()+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
+function log(message,eventTime=null){message=readableLogPaths(cleanCompilerOutput(message));if(!message)return;const line='['+(eventTime==null?stamp():new Date(eventTime*1000).toLocaleTimeString('ru-RU'))+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
 function refreshBuildClock(){if(building&&buildStartedAt){const seconds=Math.floor((Date.now()-buildStartedAt)/1000);$('buildElapsed').textContent=Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else if(buildStartedAt){const seconds=Math.floor(((buildFinishedAt||Date.now())-buildStartedAt)/1000);$('buildElapsed').textContent=Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else $('buildElapsed').textContent='—';}
 setInterval(refreshBuildClock,1000);
 function hint(message){$('hint').textContent=message;}
@@ -363,7 +363,7 @@ async function pollDev(){
   devSnapshot=snap;renderDev();
   for(const event of (snap.events||[])){
    const key=[event.timestamp,event.kind,event.message].join('|');if(devSeenEvents.has(key))continue;
-   devSeenEvents.add(key);if(!previous)continue;log('DEV '+event.kind+': '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':''));
+   devSeenEvents.add(key);if(!previous)continue;log('DEV '+event.kind+': '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':''),event.timestamp);
   }
   await applyDevCss(snap);
   await requestDevBundle(snap);
