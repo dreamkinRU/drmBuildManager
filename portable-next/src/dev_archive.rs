@@ -104,7 +104,7 @@ impl CargoCounts {
 
 // Граница экспорта. Никаких сообщений компилятора, путей, введённых данных или имён веток.
 fn allowed(m: &crate::dev_performance::StageMetric) -> bool {
-    matches!(m.stage.as_str(), "git.revision"|"git.queue"|"inputs.identity"|"frontend.verify"|
+    matches!(m.stage.as_str(), "git.revision"|"git.poll"|"git.queue"|"inputs.identity"|"frontend.verify"|
         "cache.lookup"|"cache.existing"|"cargo.build"|"cargo.warm"|"cargo.cold"|
         "candidate.publish"|"revision.total"|"restart.gate"|"ui.restore"|"ui.css"|"ui.bundle"|"ui.backup"|"ui.empty"|"ui.invalid")
         && matches!(m.status.as_str(),"ok"|"error"|"superseded"|"deferred")
@@ -170,7 +170,7 @@ mod tests {
         }
         let d=temp();
         checkpoint(&d,"test",&json!({"ui":{"schema":1,"selectedProfile":"fixture"},"geometry":{"x":-940}})).unwrap();
-        append(&d,10,crate::dev_performance::StageMetric{stage:"cargo.warm".into(),status:"ok".into(),sha:"a".repeat(40),duration_ms:1234,cache_hit:None}).unwrap();
+        append(&d,10,crate::dev_performance::StageMetric{stage:"cargo.warm".into(),status:"ok".into(),sha:"a".repeat(40),duration_ms:1234,cache_hit:None,network_ms:None,local_ms:None}).unwrap();
         let status=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","dev_archive::tests::restart_from_another_process"])
             .env("DBM_TEST_ARCHIVE_READER",&d).status().unwrap();
@@ -209,9 +209,31 @@ mod tests {
         assert_eq!(counts.coalesced_revisions,0);
     }
     #[test]
+    fn git_poll_breakdown_preserves_original_revision() {
+        let d=temp();
+        let sha="a".repeat(40);
+        let metric=|stage:&str,duration_ms:u64,network_ms:u64,local_ms:u64|crate::dev_performance::StageMetric{
+            stage:stage.into(),status:"ok".into(),sha:sha.clone(),duration_ms,cache_hit:None,
+            network_ms:Some(network_ms),local_ms:Some(local_ms),
+        };
+        append(&d,1,metric("git.revision",100,70,30)).unwrap();
+        append(&d,2,metric("revision.total",120,70,50)).unwrap();
+        append(&d,3,metric("git.poll",20,15,5)).unwrap();
+        append(&d,4,metric("git.poll",25,20,5)).unwrap();
+        let rows=read(&d).unwrap();
+        let stages=&rows[0].stages;
+        assert_eq!(stages.iter().find(|m|m.stage=="git.revision").unwrap().duration_ms,100);
+        let poll=stages.iter().find(|m|m.stage=="git.poll").unwrap();
+        assert_eq!(poll.duration_ms,25);
+        assert_eq!(poll.network_ms,Some(20));
+        assert_eq!(poll.local_ms,Some(5));
+        assert_eq!(stages.iter().filter(|m|m.stage=="git.poll").count(),1);
+        std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
+    }
+    #[test]
     fn bounded_and_filtered() {
         let d=temp();
-        let mut m=crate::dev_performance::StageMetric{stage:"cargo.warm".into(),status:"ok".into(),sha:String::new(),duration_ms:25,cache_hit:None};
+        let mut m=crate::dev_performance::StageMetric{stage:"cargo.warm".into(),status:"ok".into(),sha:String::new(),duration_ms:25,cache_hit:None,network_ms:None,local_ms:None};
         for n in 0..102 {
             m.sha=format!("{n:040x}");
             append(&d,n,m.clone()).unwrap();
