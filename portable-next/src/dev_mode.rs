@@ -618,10 +618,10 @@ impl Session {
             native_dev,
             events: vec![],
         };
-        git(&root, &["init", "--bare", "--template=", session.repo().to_str().ok_or("Некорректный путь Git")?])?;
+        git(&root, &["init", "--bare", "--template=", &git_path_argument(&session.repo())?])?;
         let repo = session.repo();
         git(&repo, &["remote", "add", "origin", &origin])?;
-        git(&repo, &["config", "core.hooksPath", session.root.join("empty-hooks").to_str().ok_or("Некорректный путь hooks")?])?;
+        git(&repo, &["config", "core.hooksPath", &git_path_argument(&session.root.join("empty-hooks"))?])?;
         git(&repo, &["config", "core.fsmonitor", "false"])?;
         git(&repo, &["config", "submodule.recurse", "false"])?;
         session.save()?;
@@ -737,6 +737,22 @@ fn record<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &m
     app.emit_dev(event);
 }
 
+// Keep canonical paths for containment checks; Git for Windows needs DOS/UNC arguments.
+fn git_path_argument(path: &Path) -> Result<String, String> {
+    let value = path.to_str().ok_or("Некорректный путь Git")?;
+    if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
+        return Ok(format!(r"\\{unc}"));
+    }
+    if let Some(dos) = value.strip_prefix(r"\\?\") {
+        let bytes = dos.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+            return Ok(dos.to_owned());
+        }
+        return Err("Неподдерживаемый Windows namespace для Git".into());
+    }
+    Ok(value.to_owned())
+}
+
 fn clean_worktree(session: &Session, path: &Path, sha: &str) -> Result<(), String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|e| format!("Worktree DEV: {e}"))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() { return Err("Worktree DEV подменён ссылкой".into()); }
@@ -804,7 +820,7 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
         clean_worktree(session, &workspace, &target)?;
     } else {
         std::fs::create_dir_all(session.worktrees()).map_err(|e| e.to_string())?;
-        git(&repo, &["-c", "submodule.recurse=false", "worktree", "add", "--detach", "--", workspace.to_str().ok_or("Некорректный путь worktree")?, &target])?;
+        git(&repo, &["-c", "submodule.recurse=false", "worktree", "add", "--detach", "--", &git_path_argument(&workspace)?, &target])?;
         clean_worktree(session, &workspace, &target)?;
     }
     let details = git(&repo, &["show", "-s", "--format=%H%x09%cI", &target])?;
@@ -2343,6 +2359,19 @@ pub(crate) fn dev_frontend_javascript(window: tauri::WebviewWindow, state: tauri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_path_argument_preserves_dos_unc_and_spaces() {
+        for (input, expected) in [
+            (r"\\?\G:\Mega\dev sessions\worktree", r"G:\Mega\dev sessions\worktree"),
+            (r"\\?\UNC\server\share\dev", r"\\server\share\dev"),
+            (r"G:\Mega\dev", r"G:\Mega\dev"),
+            ("/tmp/dev", "/tmp/dev"),
+        ] {
+            assert_eq!(super::git_path_argument(std::path::Path::new(input)).unwrap(), expected);
+        }
+        assert!(super::git_path_argument(std::path::Path::new(r"\\?\Volume{abc}\dev")).is_err());
+    }
+
     use super::*;
 
     fn strings(paths: &[&str]) -> Vec<String> { paths.iter().map(|path| path.to_string()).collect() }
