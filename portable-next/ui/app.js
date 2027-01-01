@@ -314,7 +314,7 @@ async function applyDevCss(snap){
   try{const sheet=new CSSStyleSheet();sheet.replaceSync(css);document.adoptedStyleSheets=[...document.adoptedStyleSheets.filter(item=>item!==devStyleSheet),sheet];devStyleSheet=sheet;}
   catch{$('devLiveStyle').textContent=css;}
  }else{$('devLiveStyle').textContent=css;}
- devCssSha=snap.sha;log('Live DEV: style.css применён без Core-сборки · '+snap.sha.slice(0,12));
+ devCssSha=snap.sha;log('Builder DEV: CSS hot apply без Core-сборки · '+snap.sha.slice(0,12));
 }
 async function pollDev(){
  if(devBusy)return;

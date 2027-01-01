@@ -1,19 +1,24 @@
 # Получение исходников DEV
 
-Этот этап добавляет отдельные команды для разработчика и встроенный режим Builder Live DEV. Они не меняют установленные Stable-приложения, профили, настройки обновлений, кэши или релизы. Браузерный просмотр и нативный DEV — разные режимы с отдельными данными.
+Этот этап добавляет отдельные команды для разработчика и ограниченный встроенный **Builder DEV: GitHub watch и CSS hot apply**. Они не меняют установленные Stable-приложения, профили, настройки обновлений, кэши или релизы. Браузерный просмотр и нативный DEV — разные режимы с отдельными данными.
 
-## Встроенный Builder Live DEV
+## Встроенный Builder DEV: watch и CSS hot apply
 
 В Builder выберите исходный репозиторий `dreamkinRU/drmBuildManager`, ветку `develop` или `feature/*` и нажмите одну кнопку **DEV**. Повторное нажатие останавливает DEV; из нативного DEV-процесса кнопка называется **Вернуться к Stable**. Поле ветки и кнопка **Сменить ветку** создают отдельную сессию другого агента, не перезаписывая предыдущую.
+
+### Явное разделение области
+
+- **Studio orchestration не входит в Builder-пакет.** `builder_origin` и `Session::create` по-прежнему принимают только `dreamkinRU/drmBuildManager`; Studio отклоняется. Нативное окно Studio, React HMR, сохранение чата/панелей и разделение frontend/Core принадлежат отдельному [A1 — drmLLMstudio#575](https://github.com/dreamkinRU/drmLLMstudio/issues/575). Команды `--studio` ниже относятся только к прежнему браузерному просмотру исходников, не к нативной оркестрации Builder.
+- **Genuine JS/HTML hot reload без Core-компиляции не реализован.** Единственный hot-apply путь этого пакета — `style.css`. Изменения HTML/JS получают класс `frontend-core`, требуют точечную Builder Core-сборку и restart и явно обозначены как **не hot reload**. Поэтому пакет не заявляет complete Live DEV или полный frontend HMR.
 
 1. **Режим DEV.** Stable-процесс остаётся активным до успешного health ack изолированного процесса.
 2. **Выбор ветки.** Разрешены только `develop` и `feature/*`; `main`, `release/*` и Preview не являются источниками DEV.
 3. **SHA, дата, версия.** Панель показывает полный source SHA, отдельный running SHA, дату коммита и версию из самого коммита.
 4. **Отслеживание GitHub.** После завершения проверки следующая выполняется через 8 секунд. Повторный тот же SHA не запускает операцию.
 5. **Изолированная копия.** Для пары origin+branch создаются отдельные bare-репозиторий, `data`, `logs`, `cache` и worktree на каждый SHA. Stable settings/projects/profiles не копируются.
-6. **Защита dirty worktree.** Отслеживаемые, staged, untracked и ignored-изменения останавливают использование копии. `reset`, `clean`, `stash` и force не выполняются.
-7. **Классификация.** CSS-only, встроенный frontend, Core, metadata, CI и неизвестные входы различаются. После сбоя diff считается от последнего хорошего SHA, поэтому потерянные входы не пропускаются.
-8. **Автообновление frontend.** `style.css` применяется опросом только внутри DEV без компиляции. HTML/JS встроены Tauri в EXE, поэтому для них нужна точечная Core-сборка и restart; это не называется CSS hot reload.
+6. **Защита dirty worktree.** Staged, unstaged, untracked и ignored-изменения останавливают использование копии. `reset`, `clean`, `stash` и force не выполняются.
+7. **Классификация.** `frontend-css`, `frontend-core`, Core, metadata, CI и неизвестные входы различаются. После сбоя diff считается от последнего хорошего SHA, поэтому потерянные входы не пропускаются.
+8. **CSS hot apply вместо полного frontend HMR.** `style.css` применяется опросом только внутри DEV без компиляции. HTML/JS встроены Tauri в EXE, поэтому класс `frontend-core` требует точечную Core-сборку и restart; genuine hot reload для них не заявлен и не проверен.
 9. **Точечная Core сборка и restart.** Выполняется только `cargo build --release --locked` для Builder с отдельным `CARGO_TARGET_DIR`. Runtime/Shader не собираются. Новый процесс должен отправить health ack за 30 секунд; при ошибке он останавливается, а предыдущий процесс и verified EXE сохраняются.
 10. **Переиспользование кэшей.** Cargo target кэша сессии сохраняется между ревизиями. Отдельный verified receipt связывает SHA, tree, rustc/cargo, recipe и SHA-256 EXE. Cache hit требует повторной проверки файла; Stable кэши не удаляются.
 11. **Журнал и длительности.** `logs/dev.jsonl` и `core-*.log` хранят события и длительности. Отклик UI на принятие команды измеряется отдельно от сборки; целевой показатель ≤1 с до начала операции не является результатом физической приёмки.
@@ -32,13 +37,13 @@ cargo check --target x86_64-pc-windows-msvc --locked \
   --manifest-path portable-next/Cargo.toml
 ```
 
-Результат — **PASS**, `Finished dev profile` за 1.25 s; остались два предупреждения build script `GNU compiler is not supported for this target`, ошибок кода нет. Команда `cargo test --target x86_64-pc-windows-msvc --locked --manifest-path portable-next/Cargo.toml dev_mode::tests --no-run` скомпилировала производственный и тестовый код, но линковка остановилась на `linker link.exe not found`. Это **BLOCKED**, не пройденный Windows-тест.
+Результат — **PASS**, `Finished dev profile` за 1.73 s; остались два предупреждения build script `GNU compiler is not supported for this target`, ошибок кода нет. Команда `cargo test --target x86_64-pc-windows-msvc --locked --manifest-path portable-next/Cargo.toml dev_mode::tests --no-run` скомпилировала производственный и тестовый код, но линковка остановилась на `linker link.exe not found`. Это **BLOCKED**, не пройденный Windows-тест.
 
-Дополнительный нативный Linux harness подключал неизменённый `dev_mode.rs` и выполнял реальные временные Git-репозитории, worktree, файлы и дочерние процессы; заменялись только Tauri-оболочка и Windows-специфичная обёртка Git. Результат — **12/12 PASS за 4.81 s**. Fixtures проверяют изоляцию Stable/data, staged/unstaged/untracked/ignored dirty guard, разделение DEV/Stable environment, атомарный health marker и запрет пути вне root, health ack с PID другого процесса, restart/rollback с сохранением last-good и возврат к Stable с сохранением DEV. При первом прогоне fixture обнаружил пропуск dirty-проверки старого worktree при появлении нового SHA; теперь текущий worktree проверяется на каждом poll до no-op или переключения. Harness не заменяет реальный Windows Cargo check и не является физической Windows-приёмкой.
+Дополнительный нативный Linux harness подключал неизменённый `dev_mode.rs` и выполнял реальные временные Git-репозитории, worktree, файлы и дочерние процессы; заменялись только Tauri-оболочка и Windows-специфичная обёртка Git. Результат — **12/12 PASS за 5.26 s**. Fixtures проверяют Builder-only origin, класс `frontend-core`, изоляцию Stable/data, staged/unstaged/untracked/ignored dirty guard, разделение DEV/Stable environment, атомарный health marker и запрет пути вне root, health ack с PID другого процесса, restart/rollback с сохранением last-good и возврат к Stable с сохранением DEV. При первом прогоне fixture обнаружил пропуск dirty-проверки старого worktree при появлении нового SHA; теперь текущий worktree проверяется на каждом poll до no-op или переключения. Harness не заменяет реальный Windows Cargo check и не является физической Windows-приёмкой. После scope review адресный Node-набор также прошёл **56/56** за 635.793589 ms: отдельный тест подтверждает, что `frontend-core` не запрашивается как CSS hot reload, а панель содержит границы Builder/Studio.
 
 ### Границы проверки текущего пакета
 
-Физический Windows 10 restart, реальная release Core-компиляция нового EXE и его запуск, живой GitHub watch, WebView CSS, измерение ≤1 с на оборудовании владельца, тяжёлый CI и полная приёмка для этого пакета — **NOT_RUN**. Успешный `cargo check`, макет или Linux harness не подтверждают их.
+Studio orchestration и genuine JS/HTML hot reload без Core-компиляции — **вне этого Builder-пакета**, а не выполненные шаги. Физический Windows 10 restart, реальная release Core-компиляция нового EXE и его запуск, живой GitHub watch, WebView CSS, измерение ≤1 с на оборудовании владельца, тяжёлый CI и полная приёмка — **NOT_RUN**. Успешный `cargo check`, макет или Linux harness не подтверждают их и не превращают ограниченный пакет в complete Live DEV.
 
 ## Одна команда для просмотра
 

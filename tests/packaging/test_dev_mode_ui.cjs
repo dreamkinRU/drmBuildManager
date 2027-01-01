@@ -118,7 +118,24 @@ test('Active DEV disables Stable build actions and panel exposes revision eviden
   assert.equal(h.get('devChanges').hidden,false);
 });
 
-test('Native DEV panel contains all required status and recovery controls',()=>{
+test('JS frontend revision is never requested as CSS hot reload',async()=>{
+  let assetCalls=0;
+  const h=harness(async(name,args)=>{
+    if(name==='dev_status')return snapshot({sha:nextSha,runningSha:sha,classification:'frontend-core',phase:'ready',canReturnStable:true,mode:'dev'});
+    if(name==='dev_frontend_asset'){assetCalls++;return 'throw Error("not CSS")';}
+    throw Error('Unexpected invoke: '+name);
+  });
+  await h.run('pollDev()');
+  assert.equal(assetCalls,0);
+  assert.equal(h.run('devCssSha'),'');
+  assert.equal(h.context.document.adoptedStyleSheets.length,0);
+  assert.equal(h.calls.some(call=>call.name==='start_build'||call.name==='dev_start'),false);
+});
+
+test('Native DEV panel contains required controls and explicit scope limits',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../../portable-next/ui/index.html'),'utf8');
-  for(const id of ['devToggle','devBranch','devSwitch','devState','devRevision','devVersion','devClassification','devOperation','devActions','devDuration','devRecovery','devEvents']) assert.match(html,new RegExp('id="'+id+'"'));
+  for(const id of ['devToggle','devBranch','devSwitch','devState','devRevision','devVersion','devClassification','devOperation','devScope','devActions','devDuration','devRecovery','devEvents']) assert.match(html,new RegExp('id="'+id+'"'));
+  assert.match(html,/Builder DEV · CSS hot apply/);
+  assert.match(html,/JS\/HTML — Core restart, не hot reload/);
+  assert.match(html,/Studio orchestration — отдельный A1, drmLLMstudio#575/);
 });

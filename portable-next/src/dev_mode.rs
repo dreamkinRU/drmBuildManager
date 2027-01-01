@@ -298,7 +298,7 @@ fn classify(paths: &[String], initial: bool) -> &'static str {
             matches!(path, "portable-next/Cargo.toml" | "portable-next/Cargo.lock" | "portable-next/build.rs" | "portable-next/tauri.conf.json")
     };
     if paths.iter().all(|path| css(path) || metadata(path)) && paths.iter().any(|path| css(path)) { return "frontend-css"; }
-    if paths.iter().all(|path| frontend(path) || metadata(path)) && paths.iter().any(|path| frontend(path)) { return "frontend"; }
+    if paths.iter().all(|path| frontend(path) || metadata(path)) && paths.iter().any(|path| frontend(path)) { return "frontend-core"; }
     if paths.iter().all(|path| metadata(path)) { return "metadata"; }
     if paths.iter().all(|path| ci(path)) { return "ci"; }
     if paths.iter().all(|path| core(path) || frontend(path) || metadata(path)) && paths.iter().any(|path| core(path)) { return "core"; }
@@ -310,14 +310,14 @@ fn actions_for(classification: &str, core_required: bool) -> Vec<String> {
     match classification {
         "none" => actions.push("Изменений нет; сборка не требуется".into()),
         "frontend-css" => actions.push("Применить CSS без Core-сборки и перезапуска".into()),
-        "frontend" => actions.push("Обновить встроенный frontend и собрать только Builder Core".into()),
+        "frontend-core" => actions.push("HTML/JS: точечная Builder Core-сборка и restart; hot reload без Core не входит в пакет".into()),
         "metadata" => actions.push("Обновить метаданные без компиляции".into()),
         "ci" => actions.push("Workflow изменён; локальный и тяжёлый CI не запускаются".into()),
         "core" => actions.push("Собрать только изменённый Builder Core".into()),
         "full" => actions.push("Неизвестные входы: консервативная сборка Builder Core".into()),
         _ => actions.push("Классификация недоступна".into()),
     }
-    if core_required && classification != "frontend" && classification != "core" && classification != "full" {
+    if core_required && classification != "frontend-core" && classification != "core" && classification != "full" {
         actions.push("Первый запуск DEV: проверить кэш и подготовить Builder Core".into());
     }
     actions
@@ -351,7 +351,7 @@ impl Session {
     fn create(workspace: &str, branch: &str, dev_root: PathBuf) -> Result<Self, String> {
         if !valid_branch(branch) { return Err("Допустимы только develop и feature/<имя>".into()); }
         let project = inspect(workspace.to_string())?;
-        let origin = builder_origin(&project.origin).ok_or("DEV разрешён только для dreamkinRU/drmBuildManager")?;
+        let origin = builder_origin(&project.origin).ok_or("Builder DEV принимает только dreamkinRU/drmBuildManager; Studio orchestration отдельна: drmLLMstudio#575")?;
         let (stable_exe, stable_config) = stable_identity()?;
         Self::create_at("drmBuildManager".into(), origin, branch, dev_root, stable_exe, stable_config)
     }
@@ -853,9 +853,9 @@ fn process_once(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &
         classify(&revision.changed_paths, revision.previous.is_none())
     };
     let core_required = if already_processed { false } else if initial {
-        session.running_sha.is_none() || matches!(classification, "frontend" | "core" | "full")
+        session.running_sha.is_none() || matches!(classification, "frontend-core" | "core" | "full")
     } else {
-        matches!(classification, "frontend" | "core" | "full")
+        matches!(classification, "frontend-core" | "core" | "full")
     };
     session.commit_date = revision.commit_date.clone();
     session.version = revision.version.clone();
@@ -1098,7 +1098,7 @@ pub(crate) async fn dev_stop(app: tauri::AppHandle, state: tauri::State<'_, DevS
 
 #[tauri::command]
 pub(crate) fn dev_frontend_asset(state: tauri::State<'_, DevState>, asset: String) -> Result<String, String> {
-    if asset != "style.css" { return Err("Live DEV применяет только style.css без перезапуска".into()); }
+    if asset != "style.css" { return Err("Builder DEV применяет только style.css; JS/HTML hot reload без Core не реализован".into()); }
     let state = state.inner.lock().map_err(|e| e.to_string())?;
     let session = state.session.as_ref().ok_or("DEV-сессия не активна")?;
     if !session.native_dev { return Err("CSS из DEV применяется только внутри изолированного DEV-процесса".into()); }
@@ -1220,7 +1220,7 @@ mod tests {
     }
 
     #[test]
-    fn branches_and_origin_are_allowlisted() {
+    fn branches_and_builder_only_origin_are_allowlisted() {
         for branch in ["develop", "feature/voice", "feature/agent-2/live_dev"] { assert!(valid_branch(branch), "{branch}"); }
         for branch in ["main", "stable", "release/x", "feature/../main", "feature/.hidden", "feature/x.lock", "feature/x..y"] { assert!(!valid_branch(branch), "{branch}"); }
         assert_eq!(builder_origin("git@github.com:dreamkinRU/drmBuildManager.git").as_deref(), Some("https://github.com/dreamkinRU/drmBuildManager.git"));
@@ -1233,13 +1233,16 @@ mod tests {
         assert_eq!(classify(&[], false), "none");
         assert_eq!(classify(&strings(&["portable-next/ui/style.css"]), false), "frontend-css");
         assert_eq!(classify(&strings(&["portable-next/ui/style.css", "docs/DEV_LIVE.md"]), false), "frontend-css");
-        assert_eq!(classify(&strings(&["portable-next/ui/app.js"]), false), "frontend");
+        assert_eq!(classify(&strings(&["portable-next/ui/app.js"]), false), "frontend-core");
         assert_eq!(classify(&strings(&["portable-next/src/main.rs"]), false), "core");
         assert_eq!(classify(&strings(&["docs/DEV_LIVE.md", "tests/dev/test_live.py"]), false), "metadata");
         assert_eq!(classify(&strings(&[".github/workflows/portable-next.yml"]), false), "ci");
         assert_eq!(classify(&strings(&["unknown/binary.bin"]), false), "full");
         assert_eq!(classify(&strings(&["portable-next/ui/style.css"]), true), "full");
         assert!(!actions_for("frontend-css", false).iter().any(|action| action.contains("cargo")));
+        let frontend_actions = actions_for("frontend-core", true).join("\n");
+        assert!(frontend_actions.contains("Core-сборка и restart"), "{frontend_actions}");
+        assert!(frontend_actions.contains("hot reload без Core не входит в пакет"), "{frontend_actions}");
     }
 
     #[test]
