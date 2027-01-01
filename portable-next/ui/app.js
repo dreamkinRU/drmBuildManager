@@ -4,7 +4,6 @@ let devSnapshot=null,devBusy=false,devOperationMs=null,devPoll=0,devCssSha='',de
 const devSeenEvents=new Set();
 const DEV_UI_STATE_KEY='dbm.dev.ui-state.v1';
 const DEV_JOURNAL_KEY='dbm.dev.journal.v1';
-const DEV_POLL_MESSAGE_KEY='dbm.dev.last-poll-message.v1';
 function devStorageGet(key){try{return window.sessionStorage.getItem(key);}catch{return null;}}
 function devStorageSet(key,value){try{if(value===null)window.sessionStorage.removeItem(key);else window.sessionStorage.setItem(key,value);}catch{}}
 function captureDevUiState(){
@@ -61,6 +60,7 @@ function readPersistedDevUiState(){
 }
 function clearPersistedDevUiState(){
  devStorageSet(DEV_UI_STATE_KEY,null);
+ devStorageSet(DEV_JOURNAL_KEY,null);
 }
 function restoreDevUiState(state){
  if(!state||state.schema!==1)return;
@@ -442,12 +442,27 @@ function devLastCheckText(snap){
  if(!match)return '';
  return 'Последняя проверка GitHub: '+new Date(Number(match[1])*1000).toLocaleTimeString('ru-RU');
 }
+function devDisplayPhase(snap){
+ if(!snap||snap.phase==='failed')return snap?.phase||'stable';
+ if(snap.restartDeferredReason)return 'restarting';
+ if(snap.phase==='ready'&&snap.queue?.pendingSha)return 'pending';
+ return snap.phase||'stable';
+}
+function devQueueText(snap){
+ const queue=snap?.queue;
+ const fields=[];
+ if(queue?.buildingSha)fields.push('Сборка '+queue.buildingSha.slice(0,12));
+ if(queue?.pendingSha)fields.push('В очереди '+queue.pendingSha.slice(0,12));
+ if(queue?.coalescedCount)fields.push('Объединено ревизий '+queue.coalescedCount);
+ if(snap?.restartDeferredReason&&!snap.operation?.includes(snap.restartDeferredReason))fields.push(snap.restartDeferredReason);
+ return fields.join(' · ');
+}
 function renderDevCompact(snap,enabled){
  const bar=$('devCompactBar');
  if(!bar)return;
  bar.hidden=!enabled;
  if(!enabled)return;
- const phase=snap?.phase||'stable';
+ const phase=devDisplayPhase(snap);
  bar.dataset.state=phase;
  $('devCompactState').textContent=devPhaseLabel(phase);
  $('devCompactSha').textContent=snap?.sha?snap.sha.slice(0,12):'—';
@@ -458,26 +473,29 @@ function renderDevCompact(snap,enabled){
 }
 function renderDev(){
  const snap=devSnapshot,enabled=devActive();
- $('devPanel').dataset.state=snap?.phase||'stable';
+ $('devPanel').dataset.state=devDisplayPhase(snap);
  document.documentElement.dataset.devMode=enabled?(snap.mode||'dev'):'stable';
  $('devModeBadge').textContent=enabled?(snap.canReturnStable?'DEV':'DEV · Stable host'):'Stable';
- $('devModeBadge').dataset.state=snap?.phase||'stable';
+ $('devModeBadge').dataset.state=devDisplayPhase(snap);
  $('devToggle').textContent=devBusy?'DEV…':enabled?(snap.canReturnStable?'Вернуться к Stable':'Остановить DEV'):'DEV';
  $('devToggle').disabled=devBusy||building||updating||appUpdating||appRunning||(!enabled&&!active);
  $('devSwitch').hidden=!enabled;$('devSwitch').disabled=devBusy||!enabled||$('devBranch').value.trim()===(snap?.branch||'');
  $('devBranch').disabled=devBusy;
- $('devState').textContent=snap?((snap.project?snap.project+' · ':'')+devPhaseLabel(snap.phase)):'Stable';
+ $('devState').textContent=snap?((snap.project?snap.project+' · ':'')+devPhaseLabel(devDisplayPhase(snap))):'Stable';
  const studio=isStudioOrigin(active?.origin);$('devNativeRow').hidden=!studio;$('devNativeExe').disabled=devBusy||enabled||!studio;
  $('devRevision').textContent=snap?.sha?(snap.sha+'\nRunning: '+(snap.runningSha||'—')+(snap.project==='drmLLMstudio'?'\nPublished: '+(snap.publishedSha||'—'):'')):'—';
  $('devVersion').textContent=snap?.sha?(formatCommitDate(snap.commitDate)+formatRevisionVersion(snap.version)):'—';
  $('devClassification').textContent=snap?(snap.classification+(snap.cacheHit?' · Core cache hit':' · кэш не использован')+' · compilations: '+(snap.compileCount??0)+' · publications: '+(snap.publicationCount??0)):'—';
  $('devOperation').textContent=(snap?.operation||'DEV не запущен. Stable и его данные не изменяются.').replace(/UNIX (\d+)/g,(_,seconds)=>new Date(Number(seconds)*1000).toLocaleTimeString('ru-RU'));
+ const queueText=devQueueText(snap);
+ if(queueText)$('devOperation').textContent+=' · '+queueText;
  const lastCheck=devLastCheckText(snap);
  $('devLastCheck').textContent=lastCheck;
  $('devLastCheck').hidden=!lastCheck;
  $('devActions').textContent=(snap?.actions||[]).join('\n');
  $('devDuration').textContent=snap?.lastDurationMs!=null?'Последняя операция: '+snap.lastDurationMs+' мс':'';
  if(devOperationMs!=null)$('devDuration').textContent+=(snap?.lastDurationMs!=null?' · ':'')+'Отклик команды DEV: '+devOperationMs+' мс · цель ≤1000 мс, не физическая приёмка';
+ if(Number.isFinite(snap?.activeOperation?.elapsedMs))$('devDuration').textContent+=' · Текущий этап '+snap.activeOperation.elapsedMs+' мс';
  $('devEndpoint').textContent=snap?.endpointUrl?'Studio loopback endpoint: '+snap.endpointUrl:'';
  $('devRecovery').hidden=!snap?.recovery;$('devRecovery').textContent=snap?.recovery||'';
  $('devChanges').hidden=!snap?.changedPaths?.length;displayRows('devChangeRows',snap?.changedPaths||[]);
@@ -502,7 +520,13 @@ async function requestDevBundle(snap){
  devBundleSha=snap.sha;
  try{
   const bundle=await invoke('dev_frontend_bundle',{expectedSha:snap.sha});
-  if(devSnapshot?.sha!==snap.sha){if(devBundleSha===snap.sha)devBundleSha='';return;}
+  // A build or branch switch can start while the native bundle is in flight.
+  if(devSnapshot?.sha!==snap.sha||!devSnapshot.canReturnStable||devSnapshot.phase!=='ready'||
+     devSnapshot.branch!==snap.branch||devSnapshot.sessionRoot!==snap.sessionRoot||
+     building||busy||updating||appUpdating||appRunning||devBusy){
+   if(devBundleSha===snap.sha)devBundleSha='';
+   return;
+  }
   if(typeof DBMDevRuntime==='undefined')throw Error('DEV runtime недоступен');
   DBMDevRuntime.validateBundle(bundle,snap.sha);
   window.sessionStorage.setItem(DBMDevRuntime.pendingKey,JSON.stringify(bundle));
@@ -517,7 +541,7 @@ function showDevUpdateNotice(snap,previousSha){
  if(!notice)return;
  const changed=(snap.changedPaths||[]).slice(0,10);
  const classification=snap.classification||'изменения';
- notice.textContent='Обновление DEV · '+devPhaseLabel(snap.phase)+' · '+String(snap.sha||'').slice(0,12)+(previousSha&&previousSha!==snap.sha?' (было '+String(previousSha).slice(0,12)+')':'')+(changed.length?'\nИзменённые компоненты:\n'+changed.join('\n'):'');
+ notice.textContent='Обновление DEV · '+devPhaseLabel(devDisplayPhase(snap))+' · '+String(snap.sha||'').slice(0,12)+(previousSha&&previousSha!==snap.sha?' (было '+String(previousSha).slice(0,12)+')':'')+(changed.length?'\nИзменённые компоненты:\n'+changed.join('\n'):'');
  notice.hidden=false;
  clearTimeout(devUpdateNoticeTimer);
  devUpdateNoticeTimer=setTimeout(()=>{notice.hidden=true;},8000);
@@ -850,7 +874,6 @@ async function init(){
   if(loaded[4].status==='fulfilled')$('footerVersion').textContent='v'+loaded[4].value;try{const seconds=await invoke('app_build_timestamp');if(seconds)$('footerVersion').textContent+=' · '+formatCommitDate(Number(seconds)*1000);}catch{}
   $('theme').value=settings.theme;$('output').value=settings.outputDirectory;$('closeOnSuccess').checked=settings.closeOnSuccess;$('nativeJobs').value=String(settings.nativeJobs||0);$('productionBuild').checked=!!settings.productionBuild;$('previewUpdates').checked=!!settings.previewUpdates;
   applyTheme();if(typeof window.innerWidth==='number'&&!settings.nativeJobs)await persistSettings({nativeJobs:2});syncInlineControls();await refreshFolders();
-  if(persistedState)restoreDevUiState(persistedState);
   const listen=window.__TAURI__.event?.listen;
   if(listen)await listen('builder-event',async({payload:e})=>{
    log(e.message);
@@ -882,9 +905,13 @@ async function init(){
      const option=[...$('revisionChoice').options].find(o=>o.value===persistedState.revisionChoice);
      if(option)$('revisionChoice').value=persistedState.revisionChoice;
     }
-    clearPersistedDevUiState();
    }
    else if(last!=='@none')hint('Последний выбранный проект недоступен. Выберите исходную папку явно.');
+  }
+  // Restore scroll positions and drafts only after project rendering has finished.
+  if(persistedState){
+   restoreDevUiState(persistedState);
+   clearPersistedDevUiState();
   }
   if(loaded[0].status==='fulfilled'&&loaded[1].status==='fulfilled'&&loaded[4].status==='fulfilled')await invoke('update_boot_ready');
  }catch(e){log(String(e));}finally{lock(false);if(typeof window.innerWidth==='number')refreshReleaseChannels();}

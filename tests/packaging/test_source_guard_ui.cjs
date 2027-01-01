@@ -19,6 +19,7 @@ function harness({current=project, confirm=false, startError, inspectError, upda
     append(...children){this.children.push(...children);}
     add(child){this.options.push(child);}
     scrollIntoView(){}
+    setAttribute(name,value){this[name]=String(value);}
     querySelectorAll(){return [];}
   }
   const get = id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
@@ -267,7 +268,7 @@ test('Checking new revisions exposes the fetched SHA and does not change the loc
 });
 
 test('Compiler display drops Cargo bookkeeping and keeps C++ diagnostics and progress',()=>{
- const clean=vm.runInNewContext(source.slice(source.indexOf('function cleanCompilerOutput'),source.indexOf('function log(message)'))+';cleanCompilerOutput');
+ const clean=vm.runInNewContext(source.slice(source.indexOf('function cleanCompilerOutput'),source.indexOf('function readableLogPaths'))+';cleanCompilerOutput');
  const prefix='[llama-cpp-sys-2 0.1.161] ';
  assert.equal(clean(prefix+'cargo:rerun-if-changed=common.cpp'),'');
  assert.equal(clean(prefix+'PATH = Some(C:\\tools)'),'');
