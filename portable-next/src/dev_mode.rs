@@ -96,6 +96,31 @@ impl Default for DevSnapshot {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct StudioStatus {
+    schema: String,
+    contract: String,
+    project: String,
+    state: String,
+    kind: String,
+    source_sha: String,
+    ready_sha: String,
+    generation: u64,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    artifact_path: Option<String>,
+    #[serde(default)]
+    artifact_sha256: Option<String>,
+    #[serde(default)]
+    bundle_sha256: Option<String>,
+    #[serde(default)]
+    css_sha256: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Session {
     schema_version: u32,
     id: String,
@@ -134,6 +159,10 @@ struct Session {
     compile_count: u64,
     #[serde(default)]
     publication_count: u64,
+    #[serde(default)]
+    studio_contract_v2: bool,
+    #[serde(default)]
+    studio_status: Option<StudioStatus>,
     #[serde(skip)]
     native_dev: bool,
     #[serde(skip)]
@@ -159,7 +188,7 @@ impl Session {
             origin: self.origin.clone(),
             branch: self.branch.clone(),
             session_root: self.root.to_string_lossy().into_owned(),
-            workspace: if self.project == "drmLLMstudio" { self.root.join("source").to_string_lossy().into_owned() } else { self.current_sha.as_ref().map(|sha| self.workspace(sha).to_string_lossy().into_owned()).unwrap_or_default() },
+            workspace: if self.project == "drmLLMstudio" && !self.studio_contract_v2 { self.root.join("source").to_string_lossy().into_owned() } else { self.current_sha.as_ref().map(|sha| self.workspace(sha).to_string_lossy().into_owned()).unwrap_or_default() },
             sha: self.current_sha.clone().unwrap_or_default(),
             running_sha: self.running_sha.clone().unwrap_or_default(),
             published_sha: self.published_sha.clone().unwrap_or_default(),
@@ -584,6 +613,8 @@ impl Session {
             published_sha: None,
             compile_count: 0,
             publication_count: 0,
+            studio_contract_v2: studio.as_ref().is_some_and(|value| std::fs::read_to_string(value.root.join("apps/desktop/dev/live.mjs")).is_ok_and(|source| source.contains("dbm-dev-contract-v2"))),
+            studio_status: None,
             native_dev,
             events: vec![],
         };
@@ -626,6 +657,8 @@ impl Session {
         if session.project == "drmLLMstudio" {
             let recovery = recover_studio_transaction(&mut session)?;
             if recovery.is_some() { session.recovery = recovery; }
+            recover_studio_v2(&mut session)?;
+            sync_studio_running(&mut session)?;
         }
         session.native_dev = std::env::var_os("DBM_DEV_SESSION").is_some_and(|value| PathBuf::from(value).canonicalize().ok().as_ref() == Some(&expected));
         session.events = read_journal(&session.logs());
@@ -636,6 +669,15 @@ impl Session {
         if self.project == "drmLLMstudio" {
             let recovered = recover_studio_transaction(self)?;
             if recovered.is_some() { return Ok(recovered); }
+            if self.studio_contract_v2 {
+                recover_studio_v2(self)?;
+                sync_studio_running(self)?;
+                if !matches!(self.phase.as_str(), "updating" | "building" | "restarting") { return Ok(self.recovery.clone()); }
+                self.phase = if self.running_sha.is_some() { "ready".into() } else { "pending".into() };
+                self.operation = "Восстановлена последняя подтверждённая Studio A1 generation".into();
+                self.save()?;
+                return Ok(self.recovery.clone());
+            }
         }
         if !matches!(self.phase.as_str(), "updating" | "building" | "restarting") { return Ok(None); }
         let _lock = UpdateLock::acquire(self)?;
@@ -709,6 +751,10 @@ fn clean_worktree(session: &Session, path: &Path, sha: &str) -> Result<(), Strin
 }
 
 fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> Result<Option<Revision>, String> {
+    if session.project == "drmLLMstudio" && session.studio_contract_v2 {
+        recover_studio_v2(session)?;
+        sync_studio_running(session)?;
+    }
     let repo = session.repo();
     let previous = session.tracked_sha.clone();
     let mut args = vec!["fetch".to_string()];
@@ -725,13 +771,23 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
         if let Some(published) = session.published_sha.clone() {
             let workspace = session.workspace(&published);
             clean_worktree(session, &workspace, &published)?;
-            let source = session.root.join("source");
-            if !source.is_dir() || source_digest(&source)? != source_digest(&workspace)? {
-                return Err("Published Studio source изменён или отсутствует; watch остановлен без замены".into());
-            }
             let marker = read_studio_marker(session)?;
+            if session.studio_contract_v2 {
+                if marker.as_ref().and_then(|value| value.get("contract")).and_then(|value| value.as_str()) != Some("dbm-dev-contract-v2") ||
+                    marker.as_ref().and_then(|value| value.get("sourcePath")).and_then(|value| value.as_str()) != Some(format!("worktrees/{published}").as_str()) {
+                    return Err("Studio ready v2 не совпадает с published worktree".into());
+                }
+            } else {
+                let source = session.root.join("source");
+                if !source.is_dir() || source_digest(&source)? != source_digest(&workspace)? {
+                    return Err("Published Studio source изменён или отсутствует; watch остановлен без замены".into());
+                }
+                if marker.as_ref().and_then(|value| value.get("state")).and_then(|value| value.as_str()) != Some("ready") || marker.as_ref().and_then(|value| value.get("sha")).and_then(|value| value.as_str()) != Some(published.as_str()) {
+                    return Err("Studio ready.json не совпадает с последней good generation".into());
+                }
+            }
             if marker.as_ref().and_then(|value| value.get("state")).and_then(|value| value.as_str()) != Some("ready") || marker.as_ref().and_then(|value| value.get("sha")).and_then(|value| value.as_str()) != Some(published.as_str()) {
-                return Err("Studio ready.json не совпадает с последней good generation".into());
+                return Err("Studio ready.json не совпадает с published generation".into());
             }
         }
     }
@@ -1291,7 +1347,202 @@ fn studio_marker(session: &Session, sha: &str, state: &str) -> Result<serde_json
 fn read_studio_marker(session: &Session) -> Result<Option<serde_json::Value>, String> {
     let path = session.root.join("ready.json");
     if !path.exists() { return Ok(None); }
+    let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 16384 {
+        return Err("Studio ready.json должен быть обычным файлом до 16 KiB".into());
+    }
     Ok(Some(serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?))
+}
+
+fn valid_sha(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn studio_marker_v2(session: &Session, revision: &Revision, state: &str, kind: &str) -> Result<serde_json::Value, String> {
+    if !["frontend", "native", "runtime", "metadata"].contains(&kind) { return Err("Недопустимый Studio DEV kind".into()); }
+    let changed_paths: Vec<String> = revision.changed_paths.iter().take(50).cloned().collect();
+    for path in &changed_paths {
+        let relative = Path::new(path);
+        if path.is_empty() || path.len() > 240 || path.contains('\\') || relative.is_absolute() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+            return Err("Некорректный changedPaths в Studio DEV contract v2".into());
+        }
+    }
+    let mut marker = studio_marker(session, &revision.sha, state)?;
+    marker["contract"] = serde_json::Value::String("dbm-dev-contract-v2".into());
+    marker["sourcePath"] = serde_json::Value::String(format!("worktrees/{}", revision.sha));
+    marker["kind"] = serde_json::Value::String(kind.into());
+    marker["changedPaths"] = serde_json::to_value(changed_paths).map_err(|e| e.to_string())?;
+    Ok(marker)
+}
+
+fn read_studio_status(session: &Session) -> Result<Option<StudioStatus>, String> {
+    let path = session.root.join("running.json");
+    if !path.exists() { return Ok(None); }
+    let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 16384 {
+        return Err("Studio running.json должен быть обычным файлом до 16 KiB".into());
+    }
+    Ok(Some(serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?))
+}
+
+fn studio_inputs_equal(session: &Session, left: &str, right: &str, kinds: &[&str]) -> Result<bool, String> {
+    if left == right { return Ok(true); }
+    let left_workspace = session.workspace(left);
+    let right_workspace = session.workspace(right);
+    clean_worktree(session, &left_workspace, left)?;
+    clean_worktree(session, &right_workspace, right)?;
+    Ok(studio_inputs_key(&source_digest(&left_workspace)?, kinds)? == studio_inputs_key(&source_digest(&right_workspace)?, kinds)?)
+}
+
+fn verify_studio_artifact(session: &Session, status: &StudioStatus) -> Result<(), String> {
+    let relative = status.artifact_path.as_deref().ok_or("Native running status не содержит artifactPath")?;
+    let path = Path::new(relative);
+    if path.is_absolute() || path.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return Err("Некорректный artifactPath в Studio running status".into());
+    }
+    let artifact = session.root.join(path);
+    let canonical = artifact.canonicalize().map_err(|e| format!("Studio artifact: {e}"))?;
+    let metadata = std::fs::symlink_metadata(&artifact).map_err(|e| e.to_string())?;
+    if canonical != artifact || !canonical.starts_with(&session.root) || !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("Studio artifact escapes session или подменён ссылкой".into());
+    }
+    let expected = status.artifact_sha256.as_deref().filter(|value| valid_digest(value)).ok_or("Некорректный artifactSha256")?;
+    if file_sha256(&artifact)? != expected { return Err("Studio artifact SHA-256 не совпадает с running status".into()); }
+    Ok(())
+}
+
+fn studio_current_running(session: &Session) -> bool {
+    session.running_sha.is_some() && session.running_sha == session.published_sha && session.studio_status.as_ref().is_some_and(|status| {
+        status.state == "running" && status.source_sha == session.published_sha.clone().unwrap_or_default()
+    })
+}
+
+fn sync_studio_running(session: &mut Session) -> Result<bool, String> {
+    if !session.studio_contract_v2 { return Ok(false); }
+    let Some(status) = read_studio_status(session)? else { return Ok(false); };
+    if status.schema != "dbm-dev-running-v1" || status.contract != "dbm-dev-contract-v2" || status.project != "drmLLMstudio" ||
+        !["running", "pending"].contains(&status.state.as_str()) || !["frontend", "native"].contains(&status.kind.as_str()) ||
+        !valid_sha(&status.source_sha) || !valid_sha(&status.ready_sha) || status.generation == 0 {
+        return Err("Некорректный Studio running status; last-good сохранён".into());
+    }
+    if let Some(previous) = &session.studio_status {
+        if status.generation < previous.generation { return Err("Studio running generation регрессировал".into()); }
+        if status.generation == previous.generation { return Ok(false); }
+    }
+    let published = session.published_sha.clone().ok_or("Studio running status получен без published SHA")?;
+    if status.state == "pending" {
+        let current = status.ready_sha == published;
+        session.studio_status = Some(status);
+        if current {
+            session.phase = "pending".into();
+            session.operation = "Studio A1 сообщил pending; последняя подтверждённая generation сохранена".into();
+            session.recovery = Some("Pending A1 не меняет running_sha/last_good_sha; повторная публикация выполнится после нового ready".into());
+        }
+        session.save()?;
+        return Ok(true);
+    }
+    if status.kind == "frontend" {
+        if status.source_sha != published || status.ready_sha != published { return Err("Stale frontend running status отклонён".into()); }
+        let bundle = status.bundle_sha256.as_deref().filter(|value| valid_digest(value)).ok_or("Frontend running status без bundleSha256")?;
+        let css = status.css_sha256.as_deref().filter(|value| valid_digest(value)).ok_or("Frontend running status без cssSha256")?;
+        let _ = (bundle, css);
+        let native_ready = match &session.running_sha {
+            Some(running) => studio_inputs_equal(session, running, &published, &["native"])?,
+            None => studio_inputs_key(&source_digest(&session.workspace(&published))?, &["native"])? == studio_inputs_key(&BTreeMap::new(), &["native"])?,
+        };
+        session.studio_status = Some(status);
+        if native_ready {
+            session.running_sha = Some(published.clone());
+            session.last_good_sha = Some(published);
+            session.phase = "ready".into();
+            session.operation = "Studio A1 frontend running подтверждён; HMR без Rust compilation".into();
+            session.recovery = None;
+        } else {
+            session.phase = "pending".into();
+            session.operation = "Studio frontend running получен; native revision всё ещё pending".into();
+        }
+        session.save()?;
+        return Ok(true);
+    }
+    if status.ready_sha != status.source_sha { return Err("Native running status не привязан к своей ready generation".into()); }
+    verify_studio_artifact(session, &status)?;
+    if !studio_inputs_equal(session, &status.source_sha, &published, &["native"])? {
+        return Err("Stale native running status: native input digest изменился".into());
+    }
+    let frontend_ready = studio_inputs_equal(session, &status.source_sha, &published, &["frontend"])?;
+    session.running_sha = Some(status.source_sha.clone());
+    session.last_good_sha = Some(status.source_sha.clone());
+    session.studio_status = Some(status);
+    session.phase = if frontend_ready { "ready".into() } else { "pending".into() };
+    session.operation = if frontend_ready { "Studio A1 native artifact и running lifecycle подтверждены".into() } else { "Studio native running подтверждён; frontend revision pending".into() };
+    session.recovery = None;
+    session.save()?;
+    Ok(true)
+}
+
+fn recover_studio_v2(session: &mut Session) -> Result<bool, String> {
+    if !session.studio_contract_v2 { return Ok(false); }
+    let Some(marker) = read_studio_marker(session)? else { return Ok(false); };
+    if marker.get("contract").and_then(|value| value.as_str()).is_none() { return Ok(false); }
+    if marker.get("contract").and_then(|value| value.as_str()) != Some("dbm-dev-contract-v2") {
+        return Err("Неизвестный Studio DEV contract".into());
+    }
+    let sha = marker.get("sha").and_then(|value| value.as_str()).filter(|value| valid_sha(value)).ok_or("Некорректный SHA в Studio ready v2")?;
+    let state = marker.get("state").and_then(|value| value.as_str()).unwrap_or_default();
+    if !["ready", "updating"].contains(&state) || marker.get("project").and_then(|value| value.as_str()) != Some("drmLLMstudio") ||
+        marker.get("branch").and_then(|value| value.as_str()) != Some(session.branch.as_str()) ||
+        marker.get("origin").and_then(|value| value.as_str()) != Some(session.origin.as_str()) ||
+        marker.get("sourcePath").and_then(|value| value.as_str()) != Some(format!("worktrees/{sha}").as_str()) ||
+        !marker.get("kind").and_then(|value| value.as_str()).is_some_and(|kind| ["frontend", "native", "runtime", "metadata"].contains(&kind)) ||
+        !marker.get("changedPaths").and_then(|value| value.as_array()).is_some_and(|paths| paths.len() <= 50 && paths.iter().all(|path| path.as_str().is_some_and(|path| !path.is_empty() && path.len() <= 240 && !path.contains('\\') && !Path::new(path).is_absolute() && Path::new(path).components().all(|part| matches!(part, std::path::Component::Normal(_)))))) {
+        return Err("Некорректный Studio ready contract v2".into());
+    }
+    let base = studio_marker(session, sha, state)?;
+    if marker.get("configSha256") != base.get("configSha256") { return Err("Studio ready config identity изменён".into()); }
+    let workspace = session.workspace(sha);
+    clean_worktree(session, &workspace, sha)?;
+    let mut changed = false;
+    if state == "updating" {
+        let mut ready = marker.clone();
+        ready["state"] = serde_json::Value::String("ready".into());
+        write_json(&session.root.join("ready.json"), &ready)?;
+        changed = true;
+    }
+    if session.published_sha.as_deref() != Some(sha) {
+        session.published_sha = Some(sha.into());
+        session.current_sha = Some(sha.into());
+        session.tracked_sha = Some(sha.into());
+        session.publication_count = session.publication_count.saturating_add(1);
+        changed = true;
+    }
+    if matches!(session.phase.as_str(), "updating" | "building" | "restarting" | "starting") {
+        session.phase = "pending".into();
+        session.operation = "Studio worktree опубликован; ожидание validated A1 running status".into();
+        changed = true;
+    }
+    if changed { session.save()?; }
+    Ok(changed)
+}
+
+fn publish_studio_source_v2(session: &mut Session, revision: &Revision, kind: &str) -> Result<(), String> {
+    clean_worktree(session, &revision.workspace, &revision.sha)?;
+    let ready = session.root.join("ready.json");
+    write_json(&ready, &studio_marker_v2(session, revision, "updating", kind)?)?;
+    if let Err(error) = write_json(&ready, &studio_marker_v2(session, revision, "ready", kind)?) {
+        let _ = recover_studio_v2(session);
+        return Err(error);
+    }
+    session.published_sha = Some(revision.sha.clone());
+    session.publication_count = session.publication_count.saturating_add(1);
+    session.phase = "pending".into();
+    session.operation = format!("Studio {kind} worktree опубликован; running_sha изменится только после validated A1 status");
+    session.recovery = Some("A1 build/running confirmation pending; предыдущий running и last-good сохранены".into());
+    session.save()?;
+    Ok(())
 }
 
 fn transaction_directory(session: &Session, name: &str) -> Result<PathBuf, String> {
@@ -1440,6 +1691,10 @@ fn publish_studio_source(session: &mut Session, revision: &Revision) -> Result<(
 }
 
 fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, initial: bool, started: std::time::Instant) -> Result<bool, String> {
+    if session.studio_contract_v2 {
+        recover_studio_v2(session)?;
+        sync_studio_running(session)?;
+    }
     let already_processed = initial && session.published_sha.as_deref() == Some(revision.sha.as_str());
     let target_files = source_digest(&revision.workspace)?;
     let previous_files = match &session.published_sha {
@@ -1452,7 +1707,7 @@ fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInn
     let classification = if already_processed {
         session.classification.as_str()
     } else if session.published_sha.is_none() {
-        "frontend"
+        if session.studio_contract_v2 && native_changed { "studio-native-pending" } else { "frontend" }
     } else if native_changed {
         "studio-native-pending"
     } else if runtime_changed {
@@ -1483,8 +1738,12 @@ fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInn
         _ => vec!["Studio Core/shell изменён; revision pending до явного A1 contract v2, verified new EXE и running-status handoff".into()],
     };
     if already_processed {
-        session.phase = "ready".into();
-        session.operation = "Studio A1 generation уже опубликована; отслеживание GitHub".into();
+        if session.studio_contract_v2 {
+            session.phase = if studio_current_running(session) { "ready".into() } else { "pending".into() };
+        } else {
+            session.phase = "ready".into();
+        }
+        session.operation = "Studio A1 generation уже опубликована; отслеживание GitHub и running status".into();
         session.last_duration_ms = Some(started.elapsed().as_millis() as u64);
         session.save()?;
         publish(inner, session, generation);
@@ -1494,13 +1753,18 @@ fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInn
     record(app, inner, session, generation, "revision", format!("{} · {} · {}", revision.sha, classification, branch), Some(started.elapsed().as_millis() as u64));
     match classification {
         "frontend" => {
-            publish_studio_source(session, revision)?;
-            session.operation = "Studio source опубликован; A1 выполняет адресный frontend build/HMR".into();
-            session.phase = "ready".into();
+            if session.studio_contract_v2 {
+                publish_studio_source_v2(session, revision, "frontend")?;
+                session.operation = "Studio frontend worktree опубликован; A1 выполняет адресный esbuild/HMR без Rust".into();
+            } else {
+                publish_studio_source(session, revision)?;
+                session.operation = "Studio source опубликован; A1 выполняет адресный frontend build/HMR".into();
+                session.phase = "ready".into();
+            }
         }
         "metadata" | "none" => {
             session.operation = "Studio metadata получена; опубликованная A1 generation и compilation counters не изменены".into();
-            session.phase = "ready".into();
+            session.phase = if session.studio_contract_v2 && !studio_current_running(session) { "pending".into() } else { "ready".into() };
         }
         "studio-runtime-pending" => {
             session.operation = "Studio A1 runtime revision pending; last-good source остаётся опубликованным".into();
@@ -1508,9 +1772,14 @@ fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInn
             session.recovery = Some("Runtime handoff не выполнен; pending SHA и last-good source сохранены".into());
         }
         _ => {
-            session.operation = "Studio Core/shell revision pending; старый EXE не перезапускается как будто он новый".into();
-            session.phase = "pending".into();
-            session.recovery = Some("Требуется явный A1 contract v2 с verified build и running-status handoff; last-good source сохранён".into());
+            if session.studio_contract_v2 {
+                publish_studio_source_v2(session, revision, "native")?;
+                session.operation = "Studio native worktree опубликован; A1 выполняет addressed build и безопасный restart".into();
+            } else {
+                session.operation = "Studio Core/shell revision pending; старый EXE не перезапускается как будто он новый".into();
+                session.phase = "pending".into();
+                session.recovery = Some("Требуется явный A1 contract v2 с verified build и running-status handoff; last-good source сохранён".into());
+            }
         }
     }
     session.last_duration_ms = Some(started.elapsed().as_millis() as u64);
@@ -2171,6 +2440,8 @@ mod tests {
             published_sha: None,
             compile_count: 0,
             publication_count: 0,
+            studio_contract_v2: false,
+            studio_status: None,
             native_dev: false,
             events: vec![],
         }
@@ -2200,6 +2471,7 @@ mod tests {
         session.origin = "https://github.com/dreamkinRU/drmLLMstudio.git".into();
         session.studio_root = Some(trusted.canonicalize().unwrap());
         session.studio_runtime_sha256 = Some(studio_launch(&trusted.to_string_lossy(), None).unwrap().runtime_sha256);
+        session.studio_contract_v2 = std::fs::read_to_string(trusted.join("apps/desktop/dev/live.mjs")).is_ok_and(|source| source.contains("dbm-dev-contract-v2"));
         session
     }
 
@@ -2389,6 +2661,128 @@ mod tests {
         };
         assert!(error.contains("Published Studio source"), "{error}");
         assert_eq!(std::fs::read_to_string(owner).unwrap(), "keep-owner");
+        assert_eq!(std::fs::read(stable.join("settings.json")).unwrap(), b"stable-owner");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn studio_contract_v2_separates_publication_from_validated_running_and_recovers() {
+        let base = std::env::temp_dir().join(format!("dbm-studio-v2-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_studio_repository(&remote);
+        commit_fixture(&remote, "base");
+        let trusted = base.join("trusted");
+        write_studio_runtime(&trusted, true, false);
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("settings.json"), b"stable-owner").unwrap();
+        let mut session = fixture_studio_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable, &trusted);
+        assert!(session.studio_contract_v2);
+        let app = FixtureApp::default();
+        let inner = Arc::new(Mutex::new(DevInner::default()));
+        let cancel = AtomicBool::new(false);
+        let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        process_studio_revision(&app, &inner, &mut session, 0, &first, true, std::time::Instant::now()).unwrap();
+        assert_eq!(session.published_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.running_sha, None);
+        assert_eq!(session.last_good_sha, None);
+        assert_eq!(session.phase, "pending");
+        assert_eq!(session.publication_count, 1);
+        assert_eq!(session.compile_count, 0);
+        assert!(!session.root.join("source").exists());
+        let marker = read_studio_marker(&session).unwrap().unwrap();
+        assert_eq!(marker.get("contract").and_then(|value| value.as_str()), Some("dbm-dev-contract-v2"));
+        assert_eq!(marker.get("sourcePath").and_then(|value| value.as_str()), Some(format!("worktrees/{}", first.sha).as_str()));
+
+        let frontend_status = |sha: &str, generation: u64| serde_json::json!({
+            "schema": "dbm-dev-running-v1", "contract": "dbm-dev-contract-v2", "project": "drmLLMstudio",
+            "state": "running", "kind": "frontend", "sourceSha": sha, "readySha": sha,
+            "generation": generation, "revision": 0, "bundleSha256": "a".repeat(64), "cssSha256": "b".repeat(64)
+        });
+        write_json(&session.root.join("running.json"), &frontend_status(&first.sha, 1)).unwrap();
+        assert!(sync_studio_running(&mut session).unwrap());
+        assert_eq!(session.running_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.phase, "ready");
+
+        std::fs::create_dir_all(remote.join("docs")).unwrap();
+        std::fs::write(remote.join("docs/DEV_LIVE.md"), "metadata").unwrap();
+        commit_fixture(&remote, "docs");
+        let docs = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        process_studio_revision(&app, &inner, &mut session, 0, &docs, false, std::time::Instant::now()).unwrap();
+        assert_eq!(session.classification, "metadata");
+        assert_eq!(session.publication_count, 1);
+        assert_eq!(session.published_sha.as_deref(), Some(first.sha.as_str()));
+
+        std::fs::write(remote.join("apps/desktop/src/StudioApp.tsx"), "export const version = 2;\n").unwrap();
+        commit_fixture(&remote, "frontend");
+        let second = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        process_studio_revision(&app, &inner, &mut session, 0, &second, false, std::time::Instant::now()).unwrap();
+        assert_eq!(session.published_sha.as_deref(), Some(second.sha.as_str()));
+        assert_eq!(session.running_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.publication_count, 2);
+        write_json(&session.root.join("running.json"), &frontend_status(&first.sha, 2)).unwrap();
+        assert!(sync_studio_running(&mut session).is_err());
+        assert_eq!(session.running_sha.as_deref(), Some(first.sha.as_str()));
+        assert_eq!(session.studio_status.as_ref().unwrap().generation, 1);
+        write_json(&session.root.join("running.json"), &frontend_status(&second.sha, 3)).unwrap();
+        assert!(sync_studio_running(&mut session).unwrap());
+        assert_eq!(session.running_sha.as_deref(), Some(second.sha.as_str()));
+        assert_eq!(session.phase, "ready");
+
+        std::fs::create_dir_all(remote.join("crates/core")).unwrap();
+        std::fs::write(remote.join("crates/core/lib.rs"), "pub fn core() {}\n").unwrap();
+        commit_fixture(&remote, "native");
+        let third = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        process_studio_revision(&app, &inner, &mut session, 0, &third, false, std::time::Instant::now()).unwrap();
+        assert_eq!(session.published_sha.as_deref(), Some(third.sha.as_str()));
+        assert_eq!(session.running_sha.as_deref(), Some(second.sha.as_str()));
+        assert_eq!(session.phase, "pending");
+        assert_eq!(read_studio_marker(&session).unwrap().unwrap().get("kind").and_then(|value| value.as_str()), Some("native"));
+        let revisions = session.root.join("revisions");
+        std::fs::create_dir_all(&revisions).unwrap();
+        let artifact = revisions.join("studio.exe");
+        std::fs::write(&artifact, b"verified-native").unwrap();
+        let native_status = serde_json::json!({
+            "schema": "dbm-dev-running-v1", "contract": "dbm-dev-contract-v2", "project": "drmLLMstudio",
+            "state": "running", "kind": "native", "sourceSha": third.sha, "readySha": third.sha,
+            "generation": 4, "revision": 7, "artifactPath": "revisions/studio.exe",
+            "artifactSha256": file_sha256(&artifact).unwrap()
+        });
+        write_json(&session.root.join("running.json"), &native_status).unwrap();
+        assert!(sync_studio_running(&mut session).unwrap());
+        assert_eq!(session.running_sha.as_deref(), Some(third.sha.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(third.sha.as_str()));
+        assert_eq!(session.phase, "ready");
+        assert_eq!(session.compile_count, 0);
+
+        let mut tampered = native_status.clone();
+        tampered["generation"] = serde_json::Value::from(5);
+        tampered["artifactSha256"] = serde_json::Value::String("0".repeat(64));
+        write_json(&session.root.join("running.json"), &tampered).unwrap();
+        assert!(sync_studio_running(&mut session).is_err());
+        assert_eq!(session.running_sha.as_deref(), Some(third.sha.as_str()));
+        assert_eq!(session.studio_status.as_ref().unwrap().generation, 4);
+        let pending = serde_json::json!({
+            "schema": "dbm-dev-running-v1", "contract": "dbm-dev-contract-v2", "project": "drmLLMstudio",
+            "state": "pending", "kind": "native", "sourceSha": third.sha, "readySha": third.sha,
+            "generation": 6, "revision": 8, "error": "build pending"
+        });
+        write_json(&session.root.join("running.json"), &pending).unwrap();
+        assert!(sync_studio_running(&mut session).unwrap());
+        assert_eq!(session.phase, "pending");
+        assert_eq!(session.running_sha.as_deref(), Some(third.sha.as_str()));
+
+        session.published_sha = Some(second.sha.clone());
+        session.publication_count = 2;
+        session.phase = "updating".into();
+        assert!(recover_studio_v2(&mut session).unwrap());
+        assert_eq!(session.published_sha.as_deref(), Some(third.sha.as_str()));
+        assert_eq!(session.publication_count, 3);
+        assert_eq!(session.running_sha.as_deref(), Some(third.sha.as_str()));
         assert_eq!(std::fs::read(stable.join("settings.json")).unwrap(), b"stable-owner");
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -2937,7 +3331,7 @@ mod tests {
     fn core_cache_rejects_tampering() {
         let root = std::env::temp_dir().join(format!("dbm-dev-cache-{}-{}", std::process::id(), nonce()));
         let session = Session {
-            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, events: vec![],
+            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, studio_contract_v2: false, studio_status: None, events: vec![],
         };
         let key = "a".repeat(64);
         let (receipt_path, executable) = verified_paths(&session, &key).unwrap();
@@ -2957,7 +3351,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("dbm-dev-lock-{}-{}", std::process::id(), nonce()));
         std::fs::create_dir_all(root.join("logs")).unwrap();
         let session = Session {
-            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "none".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, events: vec![],
+            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "none".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, studio_contract_v2: false, studio_status: None, events: vec![],
         };
         let first = UpdateLock::acquire(&session).unwrap();
         assert!(UpdateLock::acquire(&session).is_err());
@@ -2980,7 +3374,7 @@ mod tests {
         let old = "a".repeat(40);
         let pending = "b".repeat(40);
         let mut session = Session {
-            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: Some(pending.clone()), current_sha: Some(pending.clone()), last_good_sha: Some(old.clone()), running_sha: Some(old.clone()), last_good_key: Some("c".repeat(64)), phase: "building".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: true, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, events: vec![],
+            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: Some(pending.clone()), current_sha: Some(pending.clone()), last_good_sha: Some(old.clone()), running_sha: Some(old.clone()), last_good_key: Some("c".repeat(64)), phase: "building".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, native_dev: true, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, studio_contract_v2: false, studio_status: None, events: vec![],
         };
         session.save().unwrap();
         std::fs::create_dir_all(session.workspace(&pending)).unwrap();
