@@ -690,6 +690,11 @@ pub(crate) fn update_boot_ready()->Result<(),String>{
         }
         std::fs::write(path,b"ready").map_err(|e|e.to_string())?;
     }
+    if let Some(path)=std::env::var_os("DBM_DEV_HEALTH_FILE"){
+        let path=PathBuf::from(path);
+        let root=std::env::var_os("DBM_DEV_HEALTH_ROOT").map(PathBuf::from).ok_or("Invalid DEV health root")?;
+        crate::dev_mode::publish_dev_health(&path,&root,std::env::var_os("DBM_DEV_SESSION").is_some())?;
+    }
     Ok(())
 }
 
