@@ -390,6 +390,7 @@ struct Revision {
     commit_date: String,
     version: Option<String>,
     changed_paths: Vec<String>,
+    tree_sha: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -865,9 +866,13 @@ fn archive_metric(session:&Session, metric:StageMetric, counts:Option<dev_archiv
 }
 
 fn record_stage(inner: &Arc<Mutex<DevInner>>, generation: u64, stage: &str, sha: &str, status: &str, started: std::time::Instant, cache_hit: Option<bool>) {
+    record_stage_breakdown(inner, generation, stage, sha, status, started.elapsed().as_millis() as u64, cache_hit, None, None);
+}
+
+fn record_stage_breakdown(inner: &Arc<Mutex<DevInner>>, generation: u64, stage: &str, sha: &str, status: &str, duration_ms: u64, cache_hit: Option<bool>, network_ms: Option<u64>, local_ms: Option<u64>) {
     if let Ok(mut state) = inner.lock() {
         if state.generation != generation { return; }
-        state.stages.record(stage, sha, status, started, cache_hit);
+        state.stages.record_breakdown(stage, sha, status, duration_ms, cache_hit, network_ms, local_ms);
         state.snapshot.stage_metrics = state.stages.metrics();
         let metric=state.snapshot.stage_metrics.last().cloned();
         let session=state.session.clone();
@@ -927,7 +932,7 @@ fn git_path_argument(path: &Path) -> Result<String, String> {
 
 // Only exact untracked Tauri outputs are allowed; tracked changes remain fatal.
 fn generated_tauri_schema(root: &Path, entry: &str) -> bool {
-    let Some(relative) = entry.strip_prefix("?? ") else { return false; };
+    let Some(relative) = entry.strip_prefix("? ") else { return false; };
     if !matches!(relative, "portable-next/gen/schemas/acl-manifests.json" |
         "portable-next/gen/schemas/capabilities.json" |
         "portable-next/gen/schemas/desktop-schema.json" | "portable-next/gen/schemas/windows-schema.json") {
@@ -938,19 +943,27 @@ fn generated_tauri_schema(root: &Path, entry: &str) -> bool {
         file.canonicalize().is_ok_and(|p| p == file)
 }
 
-fn clean_worktree_in(session: &Session, path: &Path, sha: &str, parent: &Path) -> Result<(), String> {
+fn inspect_worktree_in(session: &Session, path: &Path, expected_sha: Option<&str>, parent: &Path) -> Result<String, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|e| format!("Worktree DEV: {e}"))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() { return Err("Worktree DEV подменён ссылкой".into()); }
     let parent = parent.canonicalize().map_err(|e| e.to_string())?;
     let canonical = path.canonicalize().map_err(|e| e.to_string())?;
     if canonical.parent() != Some(parent.as_path()) || canonical.as_path() != path { return Err("Каталог worktree DEV подменён".into()); }
-    if git(path, &["rev-parse", "--verify", "HEAD"])? != sha { return Err("SHA изолированного worktree изменён".into()); }
-    if git(path, &["rev-parse", "--abbrev-ref", "HEAD"])? != "HEAD" { return Err("Изолированный worktree не отсоединён".into()); }
-    let status = git(path, &["status", "--porcelain=v1", "-z", "--ignored", "-uall"])?;
-    let unexpected = status.split('\0').any(|entry| !entry.is_empty() &&
+    let status = git(path, &["status", "--porcelain=v2", "--branch", "-z", "--ignored", "-uall"])?;
+    let mut records = status.split('\0').filter(|entry| !entry.is_empty());
+    let head = records.find_map(|entry| entry.strip_prefix("# branch.oid ")).ok_or("Git status не вернул SHA worktree")?;
+    let branch = records.find_map(|entry| entry.strip_prefix("# branch.head ")).ok_or("Git status не вернул ветку worktree")?;
+    if !valid_sha(head) { return Err("Git status вернул некорректный SHA worktree".into()); }
+    if expected_sha.is_some_and(|sha| sha != head) { return Err("SHA изолированного worktree изменён".into()); }
+    if branch != "(detached)" { return Err("Изолированный worktree не отсоединён".into()); }
+    let unexpected = records.any(|entry| !entry.starts_with("# branch.") &&
         !(session.project == "drmBuildManager" && generated_tauri_schema(path, entry)));
     if unexpected { return Err(format!("Dirty worktree DEV сохранён без изменений: {}", status.replace('\0', "; "))); }
-    Ok(())
+    Ok(head.to_string())
+}
+
+fn clean_worktree_in(session: &Session, path: &Path, sha: &str, parent: &Path) -> Result<(), String> {
+    inspect_worktree_in(session, path, Some(sha), parent).map(|_| ())
 }
 
 fn clean_worktree(session: &Session, path: &Path, sha: &str) -> Result<(), String> {
@@ -961,8 +974,7 @@ fn prepare_build_workspace(session: &Session, revision: &Revision) -> Result<(Pa
     let workspace = session.build_workspace();
     let parent = workspace.parent().ok_or("Нет каталога build worktree")?;
     if workspace.exists() {
-        let current = git(&workspace, &["rev-parse", "--verify", "HEAD"])?;
-        clean_worktree_in(session, &workspace, &current, parent)?;
+        let current = inspect_worktree_in(session, &workspace, None, parent)?;
         if current != revision.sha {
             git(&session.repo(), &["merge-base", "--is-ancestor", &current, &revision.sha])
                 .map_err(|_| "Build worktree не является предком новой ревизии; требуется новая сессия без force".to_string())?;
@@ -977,36 +989,81 @@ fn prepare_build_workspace(session: &Session, revision: &Revision) -> Result<(Pa
     Ok((workspace, false))
 }
 
-fn fetch_target(session: &Session, cancel: &AtomicBool) -> Result<String, String> {
+struct FetchedTarget {
+    sha: String,
+    commit_date: String,
+    tree_sha: String,
+}
+
+fn fetch_remote(session: &Session, cancel: &AtomicBool) -> Result<(), String> {
     let repo = session.repo();
     let mut args = vec!["fetch".to_string()];
     if session.tracked_sha.is_none() { args.push("--depth=1".into()); }
     args.extend(["--no-tags".into(), "--no-recurse-submodules".into(), "--refmap=".into(), "origin".into(), format!("refs/heads/{}", session.branch)]);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     network_git(&repo, &refs, || cancel.load(Ordering::Relaxed), |_| {})?;
-    let target = git(&repo, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
-    if !valid_sha(&target) { return Err("GitHub вернул некорректный SHA".into()); }
-    Ok(target)
+    Ok(())
 }
 
+fn resolve_target(repo: &Path) -> Result<FetchedTarget, String> {
+    let details = git(repo, &["show", "-s", "--format=%H%x09%cI%x09%T", "FETCH_HEAD^{commit}"])?;
+    let mut columns = details.split('\t');
+    let sha = columns.next().ok_or("Некорректные данные коммита")?;
+    let commit_date = columns.next().ok_or("Некорректные данные коммита")?;
+    let tree_sha = columns.next().ok_or("Некорректные данные коммита")?;
+    if columns.next().is_some() || !valid_sha(sha) || !valid_sha(tree_sha) {
+        return Err("GitHub вернул некорректные метаданные коммита".into());
+    }
+    Ok(FetchedTarget { sha: sha.to_string(), commit_date: commit_date.to_string(), tree_sha: tree_sha.to_string() })
+}
+
+fn checked_tree_paths(entries: &str) -> Result<Vec<String>, String> {
+    entries.split('\0').filter(|entry| !entry.is_empty()).map(|entry| {
+        let (metadata, path) = entry.split_once('\t').ok_or("Некорректная запись Git tree")?;
+        if !metadata.starts_with("100644 blob ") && !metadata.starts_with("100755 blob ") {
+            return Err("В DEV запрещены символические ссылки и подмодули".into());
+        }
+        if path.is_empty() { return Err("Git tree содержит пустой путь".into()); }
+        Ok(path.to_string())
+    }).collect()
+}
+
+#[cfg(test)]
+fn fetch_target(session: &Session, cancel: &AtomicBool) -> Result<FetchedTarget, String> {
+    fetch_remote(session, cancel)?;
+    resolve_target(&session.repo())
+}
+
+#[cfg(test)]
 fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> Result<Option<Revision>, String> {
+    let target = fetch_target(session, cancel)?;
+    fetch_revision_at(session, initial, target)
+}
+
+fn fetch_revision_at(session: &mut Session, initial: bool, target: FetchedTarget) -> Result<Option<Revision>, String> {
     if session.project == "drmLLMstudio" && session.studio_contract_v2 {
         recover_studio_v2(session)?;
         sync_studio_running(session)?;
     }
     let repo = session.repo();
     let previous = session.tracked_sha.clone();
-    let target = fetch_target(session, cancel)?;
+    let FetchedTarget { sha: target, commit_date, tree_sha } = target;
+    let mut verified_worktrees = std::collections::BTreeSet::new();
     if let Some(current) = session.current_sha.clone() {
         // A failed candidate is preserved, but must not block a newer revision.
         if session.phase != "failed" || session.running_sha.as_deref() == Some(current.as_str()) || current == target {
-            clean_worktree(session, &session.workspace(&current), &current)?;
+            let workspace = session.workspace(&current);
+            clean_worktree(session, &workspace, &current)?;
+            verified_worktrees.insert(workspace);
         }
     }
     if session.project == "drmLLMstudio" {
         if let Some(published) = session.published_sha.clone() {
             let workspace = session.workspace(&published);
-            clean_worktree(session, &workspace, &published)?;
+            if !verified_worktrees.contains(&workspace) {
+                clean_worktree(session, &workspace, &published)?;
+                verified_worktrees.insert(workspace.clone());
+            }
             let marker = read_studio_marker(session)?;
             if session.studio_contract_v2 {
                 if marker.as_ref().and_then(|value| value.get("contract")).and_then(|value| value.as_str()) != Some("dbm-dev-contract-v2") ||
@@ -1045,9 +1102,7 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
         if old != &target { git(&repo, &["merge-base", "--is-ancestor", old, &target]).map_err(|_| "Ветка DEV переписана; требуется новая сессия без force".to_string())?; }
     }
     let entries = git(&repo, &["ls-tree", "-r", "-z", &target])?;
-    if entries.split('\0').any(|entry| !entry.is_empty() && !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ")) {
-        return Err("В DEV запрещены символические ссылки и подмодули".into());
-    }
+    let tree_paths = checked_tree_paths(&entries)?;
     let workspace = session.workspace(&target);
     if workspace.exists() {
         clean_worktree(session, &workspace, &target)?;
@@ -1056,16 +1111,13 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
         git(&repo, &["-c", "submodule.recurse=false", "worktree", "add", "--detach", "--", &git_path_argument(&workspace)?, &target])?;
         clean_worktree(session, &workspace, &target)?;
     }
-    let details = git(&repo, &["show", "-s", "--format=%H%x09%cI", &target])?;
-    let (sha, commit_date) = details.split_once('\t').ok_or("Некорректные данные коммита")?;
-    if sha != target { return Err("SHA коммита изменился во время получения".into()); }
     let classification_base = session.last_good_sha.clone().or_else(|| previous.clone());
-    let changed = if let Some(old) = &classification_base {
-        git(&repo, &["diff", "--name-only", "-z", "--no-renames", old, &target])?
+    let changed_paths = if let Some(old) = &classification_base {
+        let changed = git(&repo, &["diff", "--name-only", "-z", "--no-renames", old, &target])?;
+        changed.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect()
     } else {
-        git(&repo, &["ls-tree", "-r", "--name-only", "-z", &target])?
+        tree_paths
     };
-    let changed_paths: Vec<String> = changed.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect();
     let version = commit_version(&workspace, &target);
     session.tracked_sha = Some(target.clone());
     session.current_sha = Some(target.clone());
@@ -1076,38 +1128,48 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
     session.restart_deferred_reason = None;
     session.phase = "updating".into();
     session.save()?;
-    Ok(Some(Revision { sha: target, previous: classification_base, workspace, commit_date: commit_date.into(), version, changed_paths }))
+    Ok(Some(Revision { sha: target, previous: classification_base, workspace, commit_date, version, changed_paths, tree_sha: Some(tree_sha) }))
 }
 
-fn queue_remote_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, active_sha: &str, cancel: &AtomicBool) -> Result<bool, String> {
-    let target = fetch_target(session, cancel)?;
-    if target == active_sha {
+fn queue_remote_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, active_sha: &str, cancel: &AtomicBool, probe_started: std::time::Instant) -> Result<bool, String> {
+    let network_started = std::time::Instant::now();
+    let network = fetch_remote(session, cancel);
+    let network_ms = network_started.elapsed().as_millis() as u64;
+    let local_started = std::time::Instant::now();
+    let result = (|| -> Result<bool, String> {
+        network?;
+        let target = resolve_target(&session.repo())?.sha;
+        if target == active_sha {
+            if let Some(pending) = session.queue.pending_sha() {
+                git(&session.repo(), &["merge-base", "--is-ancestor", pending, &target])
+                    .map_err(|_| "Очередь DEV переписана во время сборки; требуется новая сессия без force".to_string())?;
+            }
+            return Ok(false);
+        }
+        if session.failure.blocks(&target) {
+            return Ok(false);
+        }
+        git(&session.repo(), &["merge-base", "--is-ancestor", active_sha, &target])
+            .map_err(|_| "Ветка DEV переписана во время сборки; требуется новая сессия без force".to_string())?;
         if let Some(pending) = session.queue.pending_sha() {
-            git(&session.repo(), &["merge-base", "--is-ancestor", pending, &target])
-                .map_err(|_| "Очередь DEV переписана во время сборки; требуется новая сессия без force".to_string())?;
+            if pending != target {
+                git(&session.repo(), &["merge-base", "--is-ancestor", pending, &target])
+                    .map_err(|_| "Очередь DEV переписана; кандидаты сохранены без переключения".to_string())?;
+            }
         }
-        return Ok(false);
-    }
-    if session.failure.blocks(&target) {
-        return Ok(false);
-    }
-    git(&session.repo(), &["merge-base", "--is-ancestor", active_sha, &target])
-        .map_err(|_| "Ветка DEV переписана во время сборки; требуется новая сессия без force".to_string())?;
-    if let Some(pending) = session.queue.pending_sha() {
-        if pending != target {
-            git(&session.repo(), &["merge-base", "--is-ancestor", pending, &target])
-                .map_err(|_| "Очередь DEV переписана; кандидаты сохранены без переключения".to_string())?;
+        let offer = session.queue.offer(active_sha, &target);
+        if matches!(offer, QueueOffer::Duplicate | QueueOffer::Rejected) {
+            return Ok(false);
         }
-    }
-    let offer = session.queue.offer(active_sha, &target);
-    if matches!(offer, QueueOffer::Duplicate | QueueOffer::Rejected) {
-        return Ok(false);
-    }
-    session.operation = format!("Core build продолжается · latest-wins очередь: {target}");
-    session.save()?;
-    publish(inner, session, generation);
-    record(app, inner, session, generation, "queue", format!("Latest-wins · активная сборка {active_sha} · очередь {target} · coalesced {}", session.queue.coalesced_count()), None);
-    Ok(true)
+        session.operation = format!("Core build продолжается · latest-wins очередь: {target}");
+        session.save()?;
+        publish(inner, session, generation);
+        record(app, inner, session, generation, "queue", format!("Latest-wins · активная сборка {active_sha} · очередь {target} · coalesced {}", session.queue.coalesced_count()), None);
+        Ok(true)
+    })();
+    let local_ms = local_started.elapsed().as_millis() as u64;
+    record_stage_breakdown(inner, generation, "git.queue", active_sha, if result.is_ok() { "ok" } else { "error" }, probe_started.elapsed().as_millis() as u64, None, Some(network_ms), Some(local_ms));
+    result
 }
 
 fn verify_frontend_files(session: &Session, revision: &Revision, files: &BTreeMap<String, String>) -> Result<bool, String> {
@@ -1159,7 +1221,7 @@ fn tool_output(executable: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().into())
 }
 
-fn add_input(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<PathBuf, String> {
+fn add_input_bytes(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<(PathBuf, Vec<u8>), String> {
     let canonical = path.canonicalize().map_err(|e| format!("Compile input {}: {e}", path.display()))?;
     if !canonical.starts_with(root) { return Err(format!("Compile input вне workspace: {}", path.display())); }
     let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -1167,7 +1229,11 @@ fn add_input(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) ->
     let relative = canonical.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
     let bytes = std::fs::read(&canonical).map_err(|e| format!("Compile input {}: {e}", canonical.display()))?;
     inputs.insert(relative, build_graph::digest(&bytes));
-    Ok(canonical)
+    Ok((canonical, bytes))
+}
+
+fn add_input(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<PathBuf, String> {
+    add_input_bytes(inputs, root, path).map(|(canonical, _)| canonical)
 }
 
 fn add_input_tree(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<(), String> {
@@ -1220,9 +1286,9 @@ fn module_declarations(source: &str) -> Vec<(String, Option<String>)> {
 }
 
 fn collect_rust(inputs: &mut BTreeMap<String, String>, seen: &mut std::collections::BTreeSet<PathBuf>, root: &Path, path: &Path) -> Result<(), String> {
-    let canonical = add_input(inputs, root, path)?;
+    let (canonical, bytes) = add_input_bytes(inputs, root, path)?;
     if !seen.insert(canonical.clone()) { return Ok(()); }
-    let source = std::fs::read_to_string(&canonical).map_err(|e| format!("Rust input {}: {e}", canonical.display()))?;
+    let source = std::str::from_utf8(&bytes).map_err(|e| format!("Rust input {}: {e}", canonical.display()))?;
     for name in ["include_bytes!", "include_str!"] {
         for include in macro_literals(&source, name) {
             add_input(inputs, root, &canonical.parent().ok_or("Нет каталога Rust input")?.join(include))?;
@@ -1251,14 +1317,15 @@ fn core_inputs(revision: &Revision) -> Result<BTreeMap<String, String>, String> 
     let root = revision.workspace.canonicalize().map_err(|e| e.to_string())?;
     let portable = root.join("portable-next");
     let mut inputs = BTreeMap::new();
-    for name in ["Cargo.toml", "Cargo.lock", "build.rs", "tauri.conf.json"] {
+    for name in ["Cargo.toml", "Cargo.lock", "build.rs"] {
         add_input(&mut inputs, &root, &portable.join(name))?;
     }
     if portable.join("capabilities").is_dir() { add_input_tree(&mut inputs, &root, &portable.join("capabilities"))?; }
     let mut seen = std::collections::BTreeSet::new();
     collect_rust(&mut inputs, &mut seen, &root, &portable.join("src/main.rs"))?;
     collect_rust(&mut inputs, &mut seen, &root, &portable.join("build.rs"))?;
-    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(portable.join("tauri.conf.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let (_, config_bytes) = add_input_bytes(&mut inputs, &root, &portable.join("tauri.conf.json"))?;
+    let config: serde_json::Value = serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
     let frontend = config.get("build").and_then(|value| value.get("frontendDist")).and_then(|value| value.as_str()).ok_or("frontendDist отсутствует")?;
     add_input_tree(&mut inputs, &root, &portable.join(frontend))?;
     let icons = config.get("bundle").and_then(|value| value.get("icon")).and_then(|value| value.as_array()).ok_or("bundle.icon отсутствует")?;
@@ -1281,7 +1348,10 @@ fn identity_digest(inputs: &BTreeMap<String, String>, target: &str, toolchain_sh
 }
 
 fn core_key(_session: &Session, revision: &Revision) -> Result<CoreIdentity, String> {
-    let tree = git(&revision.workspace, &["rev-parse", "HEAD^{tree}"])?;
+    let tree = match &revision.tree_sha {
+        Some(tree) => tree.clone(),
+        None => git(&revision.workspace, &["rev-parse", "HEAD^{tree}"])?,
+    };
     let rustc = tool_output("rustc", &["+1.100.1", "-vV"])?;
     let cargo = tool_output("cargo", &["+1.100.1", "--version"])?;
     let host = rustc.lines().find_map(|line| line.strip_prefix("host: ")).ok_or("rustc host отсутствует")?.to_string();
@@ -1410,11 +1480,10 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         for line in progress_rx.try_iter().take(128) { record(app, inner, session, generation, "build", line, None); }
         if std::time::Instant::now() >= next_probe {
             let probe_started = std::time::Instant::now();
-            let queued = queue_remote_revision(app, inner, session, generation, &revision.sha, cancel);
+            let queued = queue_remote_revision(app, inner, session, generation, &revision.sha, cancel, probe_started);
             queue_polls+=1;
             if matches!(&queued,Ok(true)) { queued_revisions+=1; }
             next_probe = std::time::Instant::now() + POLL_INTERVAL;
-            record_stage(inner, generation, "git.queue", &revision.sha, if queued.is_ok() { "ok" } else { "error" }, probe_started, None);
             if let Err(error) = queued {
                 record(app, inner, session, generation, "queue", format!("Опрос очереди отложен; Core build продолжается: {error}"), None);
             }
@@ -1426,7 +1495,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
             Err(error) => { let _ = child.kill(); let _ = child.wait(); break Err(format!("Core build: {error}")); }
         }
         if started.elapsed() >= BUILD_TIMEOUT { let _ = child.kill(); let _ = child.wait(); break Err("Core build: превышен лимит 15 минут".into()); }
-        std::thread::sleep(Duration::from_millis(100));
+        wait_process_slice(&child, 100);
     };
     #[cfg(windows)]
     drop(_owned_job);
@@ -1439,7 +1508,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     let cargo_ok=status.as_ref().is_ok_and(|s|s.success()) && err_result.is_ok();
     archive_metric(session, StageMetric {
         sha:revision.sha.clone(), stage:if target_reused {"cargo.warm"}else{"cargo.cold"}.into(),
-        duration_ms:cargo_ms,status:if cargo_ok {"ok"}else{"error"}.into(),cache_hit:None
+        duration_ms:cargo_ms,status:if cargo_ok {"ok"}else{"error"}.into(),cache_hit:None,network_ms:None,local_ms:None
     },err_result.as_ref().ok().map(|(_,counts)|counts.clone()));
     let status = status?;
     out_result.map_err(|e| format!("Журнал Core stdout: {e}"))?;
@@ -1518,7 +1587,7 @@ fn wait_for_health(child: &mut std::process::Child, path: &Path, cancel: &Atomic
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? { return Err(format!("Новый процесс завершился до health ack: {status}")); }
         if started.elapsed() >= HEALTH_TIMEOUT { return Err("Ожидание health ack превысило 30 с".into()); }
-        std::thread::sleep(Duration::from_millis(100));
+        wait_process_slice(child, 100);
     }
 }
 
@@ -1701,7 +1770,7 @@ pub(crate) fn dev_ui_metric(state:tauri::State<'_,DevState>,sha:String,stage:Str
     let snapshot=state.inner.lock().map_err(|e|e.to_string())?.snapshot.clone();
     if !snapshot.can_return_stable || (snapshot.sha!=sha && snapshot.running_sha!=sha) {return Err("Ревизия уже сменилась".into());}
     let status=if stage=="ui.invalid" {"error"} else {"ok"};
-    dev_archive::append(&dir,now(),StageMetric{stage,sha,status:status.into(),duration_ms,cache_hit:None})
+    dev_archive::append(&dir,now(),StageMetric{stage,sha,status:status.into(),duration_ms,cache_hit:None,network_ms:None,local_ms:None})
 }
 
 #[tauri::command]
@@ -2445,12 +2514,24 @@ fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInn
 fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, initial: bool, cancel: &AtomicBool) -> Result<Option<CoreRestart>, String> {
     let started = std::time::Instant::now();
     let fetch_started = std::time::Instant::now();
-    let fetched = fetch_revision(session, initial, cancel);
-    match &fetched {
-        Ok(Some(revision)) => record_stage(inner, generation, "git.revision", &revision.sha, "ok", fetch_started, None),
-        Ok(None) => {}
-        Err(_) => record_stage(inner, generation, "git.revision", session.current_sha.as_deref().unwrap_or(""), "error", fetch_started, None),
-    }
+    let network_started = std::time::Instant::now();
+    let network = fetch_remote(session, cancel);
+    let network_ms = network_started.elapsed().as_millis() as u64;
+    let local_started = std::time::Instant::now();
+    let fetched = match network {
+        Ok(()) => match resolve_target(&session.repo()) {
+            Ok(target) => fetch_revision_at(session, initial, target),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let local_ms = local_started.elapsed().as_millis() as u64;
+    let metric_sha = match &fetched {
+        Ok(Some(revision)) => revision.sha.clone(),
+        _ => session.current_sha.clone().unwrap_or_default(),
+    };
+    let fetch_stage = if matches!(&fetched, Ok(None)) { "git.poll" } else { "git.revision" };
+    record_stage_breakdown(inner, generation, fetch_stage, &metric_sha, if fetched.is_ok() { "ok" } else { "error" }, fetch_started.elapsed().as_millis() as u64, None, Some(network_ms), Some(local_ms));
     let Some(revision) = fetched? else {
         if let Some(reason) = session.restart_deferred_reason.clone() {
             session.operation = reason;
@@ -2487,7 +2568,7 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
         } else {
             let workspace = session.workspace(&running);
             clean_worktree(session, &workspace, &running)?;
-            let running_revision = Revision { sha: running, previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![] };
+            let running_revision = Revision { sha: running, previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![], tree_sha: None };
             let running_identity = core_key(session, &running_revision)?;
             session.last_good_native_key = Some(running_identity.native_key.clone());
             running_identity.native_key != target_identity.native_key
@@ -3086,7 +3167,7 @@ fn frontend_revision(session: &Session, expected_sha: &str, classifications: &[&
     if sha != expected_sha { return Err("DEV-ревизия изменилась после запроса frontend bundle".into()); }
     let workspace = session.workspace(sha);
     clean_worktree(session, &workspace, sha)?;
-    let revision = Revision { sha: sha.clone(), previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![] };
+    let revision = Revision { sha: sha.clone(), previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![], tree_sha: None };
     verify_frontend(session, &revision)?;
     Ok(revision)
 }
@@ -3141,14 +3222,14 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let relative = "portable-next/gen/schemas/windows-schema.json";
         std::fs::write(root.join(relative), "{}").unwrap();
-        assert!(generated_tauri_schema(&root, &format!("?? {relative}")));
+        assert!(generated_tauri_schema(&root, &format!("? {relative}")));
         assert!(!generated_tauri_schema(&root, &format!(" M {relative}")));
         let capabilities = "portable-next/gen/schemas/capabilities.json";
         std::fs::write(root.join(capabilities), "{}").unwrap();
-        assert!(generated_tauri_schema(&root, &format!("?? {capabilities}")));
+        assert!(generated_tauri_schema(&root, &format!("? {capabilities}")));
         assert!(!generated_tauri_schema(&root, &format!(" M {capabilities}")));
-        assert!(!generated_tauri_schema(&root, "?? portable-next/gen/schemas/unknown.json"));
-        assert!(!generated_tauri_schema(&root, "?? portable-next/gen/schemas/desktop-schema.json"));
+        assert!(!generated_tauri_schema(&root, "? portable-next/gen/schemas/unknown.json"));
+        assert!(!generated_tauri_schema(&root, "? portable-next/gen/schemas/desktop-schema.json"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3166,6 +3247,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn tree_paths_preserve_unicode_and_reject_non_blobs() {
+        let entries = format!(
+            "100644 blob {}\tportable-next/ui/привет мир.js\0100755 blob {}\tportable-next/scripts/имя\tс tab.rs\0",
+            "a".repeat(40),
+            "b".repeat(40),
+        );
+        assert_eq!(checked_tree_paths(&entries).unwrap(), vec![
+            "portable-next/ui/привет мир.js".to_string(),
+            "portable-next/scripts/имя\tс tab.rs".to_string(),
+        ]);
+        let symlink = format!("120000 blob {}\tportable-next/ui/link.js\0", "c".repeat(40));
+        assert!(checked_tree_paths(&symlink).unwrap_err().contains("запрещены"));
+        let submodule = format!("160000 commit {}\tportable-next/dependency\0", "d".repeat(40));
+        assert!(checked_tree_paths(&submodule).unwrap_err().contains("запрещены"));
+        assert!(checked_tree_paths("100644 blob malformed\0").is_err());
+    }
 
     fn strings(paths: &[&str]) -> Vec<String> { paths.iter().map(|path| path.to_string()).collect() }
 
@@ -4126,6 +4225,40 @@ mod tests {
     }
 
     #[test]
+    fn no_op_poll_and_clean_check_use_bounded_git_calls() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-git-calls-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_frontend(&remote, "fixture");
+        commit_fixture(&remote, "base");
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("stable.exe"), b"stable").unwrap();
+        let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        let cancel = AtomicBool::new(false);
+        reset_git_call_count();
+        let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        assert_eq!(git_call_count(), 7, "initial fetch must combine metadata, tree paths and clean checks");
+
+        reset_git_call_count();
+        clean_worktree(&session, &first.workspace, &first.sha).unwrap();
+        assert_eq!(git_call_count(), 1);
+
+        reset_git_call_count();
+        assert!(fetch_revision(&mut session, false, &cancel).unwrap().is_none());
+        assert_eq!(git_call_count(), 3, "no-op poll must be fetch + metadata + one status");
+
+        let wrong_sha = "0".repeat(40);
+        assert!(clean_worktree(&session, &first.workspace, &wrong_sha).unwrap_err().contains("SHA"));
+        git(&first.workspace, &["checkout", "-b", "attached"]).unwrap();
+        assert!(clean_worktree(&session, &first.workspace, &first.sha).unwrap_err().contains("не отсоединён"));
+        git(&first.workspace, &["checkout", "--detach", &first.sha]).unwrap();
+        clean_worktree(&session, &first.workspace, &first.sha).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn git_queue_coalesces_to_latest_without_duplicate_work() {
         let base = std::env::temp_dir().join(format!("dbm-dev-git-queue-{}-{}", std::process::id(), nonce()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4145,15 +4278,15 @@ mod tests {
 
         std::fs::write(remote.join("tracked.txt"), "second").unwrap();
         let second = commit_fixture(&remote, "second");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel, std::time::Instant::now()).unwrap());
         assert_eq!(session.queue.pending_sha(), Some(second.as_str()));
 
         std::fs::write(remote.join("tracked.txt"), "third").unwrap();
         let third = commit_fixture(&remote, "third");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel, std::time::Instant::now()).unwrap());
         assert_eq!(session.queue.pending_sha(), Some(third.as_str()));
         assert_eq!(session.queue.coalesced_count(), 1);
-        assert!(!queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel).unwrap());
+        assert!(!queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel, std::time::Instant::now()).unwrap());
         assert_eq!(session.queue.coalesced_count(), 1);
 
         let latest = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
@@ -4177,7 +4310,9 @@ mod tests {
         let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
         let cancel = AtomicBool::new(false);
         let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        reset_git_call_count();
         let (first_build, first_reused) = prepare_build_workspace(&session, &first).unwrap();
+        assert_eq!(git_call_count(), 2, "new build worktree must be add + one status");
         assert!(!first_reused);
         assert_eq!(first_build, session.build_workspace());
 
@@ -4185,7 +4320,9 @@ mod tests {
         std::fs::write(remote.join("docs/DEV_LIVE.md"), "metadata").unwrap();
         commit_fixture(&remote, "docs");
         let second = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        reset_git_call_count();
         let (second_build, second_reused) = prepare_build_workspace(&session, &second).unwrap();
+        assert_eq!(git_call_count(), 4, "ff build worktree must be status + ancestry + checkout + status");
         assert!(second_reused);
         assert_eq!(second_build, first_build);
         assert_eq!(git(&second_build, &["rev-parse", "HEAD"]).unwrap(), second.sha);
@@ -4323,7 +4460,9 @@ mod tests {
         let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
         let cancel = AtomicBool::new(false);
         let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        reset_git_call_count();
         let first_identity = core_key(&session, &first).unwrap();
+        assert_eq!(git_call_count(), 0, "fetched tree SHA must be reused by core identity");
         let inputs = core_inputs(&first).unwrap();
         for path in ["portable-next/src/main.rs", "portable-next/src/child.rs", "portable-next/ui/dev-runtime.js", "portable-next/icons/icon.ico", "profiles/fixture/profile.json", "portable-next/Cargo.lock"] {
             assert!(inputs.contains_key(path), "missing input {path}");

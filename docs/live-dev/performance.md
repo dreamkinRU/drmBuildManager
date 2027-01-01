@@ -112,7 +112,7 @@ Node/npm не добавлялись в Builder Core path. Studio frontend по-
 - `restartDeferredReason` заполняется только при отложенном переключении; устаревший кандидат вместо этого получает `Superseded` и новое значение `operation`.
 - `stageMetrics` хранит последние 80 записей текущего процесса и не записывается в `session.json`. `cacheHit` опционально и может отсутствовать. Все `durationMs` получены на монотонных `Instant`; UNIX time используется только для журнальных timestamps.
 
-Stage names: `git.revision`, `git.queue`, `inputs.identity`, `frontend.verify`, `cache.lookup`, `cache.existing`, `cargo.build`, `candidate.publish`, `restart.gate`, `revision.total`. Статус `error` записывается для завершившегося с ошибкой этапа; `deferred` и `superseded` относятся к restart gate.
+Stage names: `git.revision`, `git.poll`, `git.queue`, `inputs.identity`, `frontend.verify`, `cache.lookup`, `cache.existing`, `cargo.build`, `candidate.publish`, `restart.gate`, `revision.total`. Статус `error` записывается для завершившегося с ошибкой этапа; `deferred` и `superseded` относятся к restart gate. Для Git-этапов additive поля `networkMs` и `localMs` разделяют ожидание `git fetch` и локальную обработку; `git.poll` сохраняет холостой опрос отдельно от исходной обработки ревизии. Подробности оптимизации A2 — в [Git/input pipeline performance](git-input-performance.md).
 
 ## События `dev-event`
 

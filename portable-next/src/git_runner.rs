@@ -1,7 +1,25 @@
 use super::*;
 // Read-only Git checks and fetches must not block a build behind a hidden credential prompt.
 pub(super) const GIT_FETCH_TIMEOUT:Duration=Duration::from_secs(90);
+#[cfg(test)]
+thread_local! {
+    static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn count_git_call() {
+    GIT_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+#[cfg(test)]
+pub(super) fn reset_git_call_count() {
+    GIT_CALLS.with(|calls| calls.set(0));
+}
+#[cfg(test)]
+pub(super) fn git_call_count() -> usize {
+    GIT_CALLS.with(|calls| calls.get())
+}
 pub(super) fn bounded_git_command(cmd:&mut Command,operation:&str,timeout:Duration,cancel:impl Fn()->bool,progress:impl Fn(u64))->Result<String,String>{
+    #[cfg(test)]
+    count_git_call();
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child,job)=process_tree::Job::spawn(cmd).map_err(|e|format!("Git {operation}: {e}"))?;
     let mut stdout=child.stdout.take().ok_or("Git stdout unavailable")?;
@@ -50,6 +68,8 @@ pub(super) fn git(path:&Path,args:&[&str])->Result<String,String> {
         return bounded_git_command(&mut cmd,operation,Duration::from_secs(60),||false,|_|{});
     }
     // Do not forcibly interrupt working-tree mutations halfway through a transaction.
+    #[cfg(test)]
+    count_git_call();
     let out=cmd.creation_flags(0x08000000).output().map_err(|e|e.to_string())?;
     if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())}
     decode_git(operation, &out.stdout)

@@ -302,6 +302,18 @@ test('Панель показывает время Cargo отдельно и с�
  assert.match(h.get('devStats').textContent,/Последняя сборка Cargo · 801 мс · a{12}/);
 });
 
+test('Git poll показывает сетевое и локальное время отдельно',()=>{
+ const h=harness(async()=>{});
+ const row={sha,timestamp:1000,stages:[
+  {stage:'git.revision',durationMs:100,networkMs:70,localMs:30,status:'ok'},
+  {stage:'git.poll',durationMs:25,networkMs:20,localMs:5,status:'ok'},
+ ]};
+ h.run('renderDevHistory('+JSON.stringify([row])+')');
+ const text=h.get('devRuns').children[0].children.map(el=>el.textContent).join('\n');
+ assert.match(text,/Git · 100 мс · сеть 70 мс · локально 30 мс/);
+ assert.match(text,/Git poll без изменений · 25 мс · сеть 20 мс · локально 5 мс/);
+});
+
 test('Очередь относится к конкретной сборке. Старые записи не имитируют замеры',()=>{
  const h=harness(async()=>{});
  const row={sha,timestamp:1000,cargo:{compiled:1,warningLines:0,errorLines:0},stages:[{stage:'cargo.warm',durationMs:801,status:'ok'}]};

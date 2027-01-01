@@ -36,7 +36,7 @@ function devStats(values){
  return {count:values.length,average:Math.round(values.reduce((a,b)=>a+b,0)/values.length),
   median:Math.round((sorted[mid]+sorted[Math.floor((values.length-1)/2)])/2)};
 }
-const devStages={'git.revision':'Git','git.queue':'Проверка очереди','inputs.identity':'Входные данные','frontend.verify':'Проверка интерфейса',
+const devStages={'git.revision':'Git','git.poll':'Git poll без изменений','git.queue':'Проверка очереди','inputs.identity':'Входные данные','frontend.verify':'Проверка интерфейса',
  'cache.lookup':'Поиск в кэше','cache.existing':'Готовый EXE','cargo.build':'Подготовка и сборка','cargo.warm':'Cargo с существующим target',
  'cargo.cold':'Cargo с пустым target','candidate.publish':'Подготовка EXE','revision.total':'Обработка ревизии','restart.gate':'Перезапуск',
  'ui.restore':'Восстановление','ui.backup':'Резервная копия','ui.invalid':'Снимок повреждён','ui.empty':'Первый запуск','ui.css':'Стили','ui.bundle':'Загрузка интерфейса'};
@@ -80,7 +80,8 @@ function renderDevHistory(rows){
   }
   for(const s of row.stages){
    const el=document.createElement('div');
-   el.textContent=devStages[s.stage]+' · '+devTime(s.durationMs)+' · '+({ok:'готово',error:'ошибка',deferred:'отложено',superseded:'заменено'}[s.status]||s.status);
+   const breakdown=Number.isFinite(s.networkMs)&&Number.isFinite(s.localMs)?' · сеть '+devTime(s.networkMs)+' · локально '+devTime(s.localMs):'';
+   el.textContent=devStages[s.stage]+' · '+devTime(s.durationMs)+breakdown+' · '+({ok:'готово',error:'ошибка',deferred:'отложено',superseded:'заменено'}[s.status]||s.status);
    details.append(el);
   }
   host.append(details);
