@@ -311,3 +311,17 @@ test('Очередь относится к конкретной сборке. С
  assert.match(measured.children[2].textContent,/Опросов во время сборки 4 · новых ревизий в очереди 2 · заменено более свежими 1/);
  assert.equal(legacy.children.some(c=>c.className==='dev-queue-result'),false);
 });
+
+test('Замер JS относится к загруженному интерфейсу, восстановление — к EXE',async()=>{
+ const h=harness(async name=>{
+  if(name==='dev_status')return snapshot({sha:nextSha,runningSha:sha});
+  if(name!=='dev_ui_metric')throw Error(name);
+ });
+ h.run('devArchiveEnabled=true');
+ h.run('devRestoreMetric='+JSON.stringify({stage:'ui.bundle',sha:nextSha,ms:934}));
+ await h.run('pollDev()');
+ h.run('devRestoreMetric={stage:"ui.restore",ms:52}');
+ await h.run('pollDev()');
+ await h.run('pollDev()');
+ assert.deepEqual(h.calls.filter(c=>c.name==='dev_ui_metric').map(c=>[c.args.stage,c.args.sha]),[['ui.bundle',nextSha],['ui.restore',sha]]);
+});

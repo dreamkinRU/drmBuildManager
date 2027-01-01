@@ -676,7 +676,7 @@ async function pollDev(){
   const previousSha=previous?.sha||'';
   devSnapshot=snap;renderDev();
   if(devRestoreMetric&&snap?.canReturnStable&&(snap.runningSha||snap.sha)){
-   devMetric(devRestoreMetric.stage,snap.runningSha||snap.sha,devRestoreMetric.ms);
+   devMetric(devRestoreMetric.stage,devRestoreMetric.sha||snap.runningSha||snap.sha,devRestoreMetric.ms);
    devRestoreMetric=null;
   }
   void refreshDevHistory();
@@ -1054,7 +1054,7 @@ async function init(){
   if(hot){
    const timing=devStorageGet('dbm.dev.bundle-start');
    devStorageSet('dbm.dev.bundle-start',null);
-   try{const item=JSON.parse(timing);if(item?.sha&&item.sha===window.__DBM_DEV_RUNTIME_SHA__)devRestoreMetric={stage:'ui.bundle',ms:Date.now()-item.at};}catch{}
+   try{const item=JSON.parse(timing);if(item?.sha&&item.sha===window.__DBM_DEV_RUNTIME_SHA__)devRestoreMetric={stage:'ui.bundle',sha:item.sha,ms:Date.now()-item.at};}catch{}
   }
   if(loaded[0].status==='fulfilled'&&loaded[1].status==='fulfilled'&&loaded[4].status==='fulfilled')await invoke('update_boot_ready');
  }catch(e){log(String(e));}finally{devBooted=true;lock(false);if(typeof window.innerWidth==='number')refreshReleaseChannels();}
