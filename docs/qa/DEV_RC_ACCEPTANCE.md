@@ -5,9 +5,9 @@
 ## Границы безопасности
 
 - По умолчанию выполняется только `PLAN`: продуктовые действия отсутствуют, все десять `productGates` имеют статус `NOT_RUN`, код выхода — `2`.
-- `SELF_TEST` создаёт временные Git/file fixtures только под системным `%TEMP%` и удаляет только каталог с проверенным маркером `fixture-owner.json`. Fixture PASS не закрывает продуктовый gate.
+- `SELF_TEST` создаёт временные Git/file fixtures только под системным `%TEMP%` и удаляет только каталог с проверенным маркером `fixture-owner.json`. Перед recursive removal повторно проверяются root, marker и их existing ancestors на reparse point. Отдельный `reparse-guards` fixture проверяет ancestor junction, overlap с `ProtectedPath`, root и marker junction; Fixture PASS не закрывает продуктовый gate.
 - `PHYSICAL_PREFLIGHT` только читает hardware, Git identity, SHA-256 артефактов и snapshots защищённых путей. Он не запускает EXE, inference, компилятор, установщик, workflow, публикацию или сетевую операцию. Даже при `preflightStatus=PASS` продуктовая приёмка остаётся `NOT_RUN`, код выхода — `2`.
-- Сценарий не очищает кэши, не меняет `main`, Stable/Preview, Runtime/Shader, настройки и пользовательские данные. `OutputDirectory` обязан находиться вне обоих checkout; reparse point отклоняется.
+- Сценарий не очищает кэши, не меняет `main`, Stable/Preview, Runtime/Shader, настройки и пользовательские данные. `OutputDirectory` обязан находиться вне обоих checkout и не пересекаться с `ProtectedPath`. Reparse point отклоняется в каждом существующем ancestor до и после `New-Item`; та же проверка применяется к atomic write, snapshot и artifact paths.
 - Полный цикл RC открывается только прямой командой владельца `Готовим релиз`. Строка в documentation, PR или скрипте самой по себе такой командой не является.
 - В отчёты нельзя помещать токены, секреты, приватные пользовательские данные и полные частные пути. Перед публикацией пути redact, а SHA-256 и идентификаторы ревизий сохранить.
 

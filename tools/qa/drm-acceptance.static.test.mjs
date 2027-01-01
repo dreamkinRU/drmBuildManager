@@ -99,13 +99,52 @@ test("PhysicalPreflight содержит только read-only проверки
 
 test("Удаление разрешено только для проверенного временного fixture", () => {
   assert.equal((source.match(/Remove-Item/g) || []).length, 1);
-  assert.equal((source.match(/\[IO\.File\]::Delete/g) || []).length, 1);
+  assert.equal((source.match(/\[IO\.File\]::Delete/g) || []).length, 2);
+  assert.match(source, /\$backup = \$Destination \+ '\.backup-'/);
+  assert.match(source, /Assert-NoReparsePointsInExistingAncestors \$backup 'Atomic backup file'/);
   assert.match(source, /function Remove-Fixture/);
   assert.match(source, /fixture-owner\.json/);
   assert.match(source, /Fixture cleanup is restricted to the temporary root/);
   assert.match(source, /Fixture owner marker mismatch/);
   assert.match(source, /ReparsePoint/);
   assert.match(source, /OutputDirectory must be outside Builder and Studio checkouts/);
+});
+
+test("Output guard проверяет ancestors и ProtectedPath до и после New-Item", () => {
+  const start = source.indexOf("function Assert-OutputDirectory");
+  const end = source.indexOf("function Invoke-FixtureCase");
+  assert.ok(start >= 0 && end > start);
+  const guard = source.slice(start, end);
+  assert.match(guard, /Assert-NoReparsePointsInExistingAncestors \$full 'OutputDirectory'/);
+  assert.match(guard, /foreach \(\$protected in @\(\$ProtectedPaths\)\)/);
+  assert.match(guard, /Assert-NoReparsePointsInExistingAncestors \$protectedFull 'ProtectedPath'/);
+  assert.match(guard, /OutputDirectory must not overlap ProtectedPath/);
+  assert.match(guard, /Assert-OutputDirectory \$OutputDirectory \$ProtectedPath\s+New-Item[\s\S]+Assert-OutputDirectory \$OutputDirectory \$ProtectedPath/);
+});
+
+test("Remove-Fixture проверяет root и marker перед recursive removal", () => {
+  const start = source.indexOf("function Remove-Fixture");
+  const end = source.indexOf("function New-DirectoryReparsePoint");
+  assert.ok(start >= 0 && end > start);
+  const removal = source.slice(start, end);
+  const deleteIndex = removal.indexOf("Remove-Item -LiteralPath $root -Recurse -Force");
+  assert.ok(deleteIndex > 0);
+  assert.ok(removal.indexOf("Assert-NoReparsePointsInExistingAncestors $root 'Fixture root'") < deleteIndex);
+  assert.ok(removal.lastIndexOf("Assert-NoReparsePointsInExistingAncestors $root 'Fixture root'") < deleteIndex);
+  assert.ok(removal.indexOf("Assert-NotReparsePoint $markerPath 'Fixture marker'") < deleteIndex);
+  assert.ok(removal.lastIndexOf("Assert-NotReparsePoint $markerPath 'Fixture marker'") < deleteIndex);
+  assert.match(removal, /Fixture root must be a directory/);
+});
+
+test("Reparse fixtures покрывают ancestor, ProtectedPath, root и marker", () => {
+  assert.match(source, /Invoke-FixtureCase 'reparse-guards' 'worktree-isolation'/);
+  assert.match(source, /New-Item -ItemType Junction/);
+  assert.match(source, /New-Item -ItemType SymbolicLink/);
+  assert.match(source, /ancestorReparseRejected = \$true/);
+  assert.match(source, /protectedPathOverlapRejected = \$true/);
+  assert.match(source, /fixtureRootReparseRejected = \$true/);
+  assert.match(source, /fixtureMarkerReparseRejected = \$true/);
+  assert.match(source, /retired-marker-fixture/);
 });
 
 test("Все десять продуктовых gates имеют независимые критерии доказательств", () => {

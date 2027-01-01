@@ -83,6 +83,42 @@ function Test-PathWithin {
     return $pathFull.StartsWith($rootFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Assert-NotReparsePoint {
+    param([string]$Path, [string]$Reason)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return $null
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "$Reason reparse point is not accepted: $($item.FullName)"
+    }
+    return $item
+}
+
+function Assert-NoReparsePointsInExistingAncestors {
+    param([string]$Path, [string]$Reason)
+    $full = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($full)
+    if ([string]::IsNullOrWhiteSpace($root)) {
+        throw "$Reason path root is unavailable: $full"
+    }
+    $current = $root
+    $rootItem = Assert-NotReparsePoint $current $Reason
+    if ($null -eq $rootItem) {
+        throw "$Reason path root does not exist: $root"
+    }
+    $relative = $full.Substring($root.Length)
+    $separators = [char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $segments = $relative.Split($separators, [StringSplitOptions]::RemoveEmptyEntries)
+    foreach ($segment in $segments) {
+        $current = Join-Path $current $segment
+        $item = Assert-NotReparsePoint $current $Reason
+        if ($null -eq $item) {
+            return
+        }
+    }
+}
+
 function Get-RelativePath {
     param([string]$Root, [string]$Path)
     $separators = [char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
@@ -99,15 +135,20 @@ function Get-RelativePath {
 
 function Write-AtomicText {
     param([string]$Destination, [string]$Content)
+    Assert-NoReparsePointsInExistingAncestors $Destination 'Atomic write destination'
     $parent = Split-Path -Parent $Destination
     if (-not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
     $temporary = $Destination + '.tmp-' + [guid]::NewGuid().ToString('N')
+    $backup = $Destination + '.backup-' + [guid]::NewGuid().ToString('N')
+    Assert-NoReparsePointsInExistingAncestors $temporary 'Atomic temporary file'
+    Assert-NoReparsePointsInExistingAncestors $backup 'Atomic backup file'
     [IO.File]::WriteAllText($temporary, $Content)
     try {
+        Assert-NoReparsePointsInExistingAncestors $Destination 'Atomic write destination'
         if (Test-Path -LiteralPath $Destination) {
-            [IO.File]::Replace($temporary, $Destination, $null)
+            [IO.File]::Replace($temporary, $Destination, $backup)
         } else {
             [IO.File]::Move($temporary, $Destination)
         }
@@ -115,11 +156,15 @@ function Write-AtomicText {
         if (Test-Path -LiteralPath $temporary) {
             [IO.File]::Delete($temporary)
         }
+        if (Test-Path -LiteralPath $backup) {
+            [IO.File]::Delete($backup)
+        }
     }
 }
 
 function Get-TreeSnapshot {
     param([string]$Path)
+    Assert-NoReparsePointsInExistingAncestors $Path 'Snapshot path'
     $item = Get-Item -LiteralPath $Path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Reparse point is not accepted: $($item.FullName)"
@@ -190,6 +235,7 @@ function New-Fixture {
     $temporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     $id = [guid]::NewGuid().ToString('N')
     $root = Join-Path $temporaryRoot ('drm-acceptance-' + $id)
+    Assert-NoReparsePointsInExistingAncestors $root 'Fixture root'
     New-Item -ItemType Directory -Path $root -Force | Out-Null
     $marker = [ordered]@{ schemaVersion = 1; id = $id } | ConvertTo-Json -Compress
     Write-AtomicText (Join-Path $root 'fixture-owner.json') $marker
@@ -199,6 +245,11 @@ function New-Fixture {
 function Remove-Fixture {
     param([object]$Fixture)
     $root = [IO.Path]::GetFullPath($Fixture['Root'])
+    Assert-NoReparsePointsInExistingAncestors $root 'Fixture root'
+    $rootItem = Get-Item -LiteralPath $root -Force
+    if (-not $rootItem.PSIsContainer) {
+        throw 'Fixture root must be a directory'
+    }
     $temporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar))
     $parent = [IO.Path]::GetDirectoryName($root)
     Assert-Equal $temporaryRoot $parent 'Fixture cleanup is restricted to the temporary root'
@@ -206,9 +257,23 @@ function Remove-Fixture {
         throw 'Fixture name is not owned by this harness'
     }
     $markerPath = Join-Path $root 'fixture-owner.json'
+    Assert-NotReparsePoint $markerPath 'Fixture marker' | Out-Null
     $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
     Assert-Equal $Fixture['Id'] $marker.id 'Fixture owner marker mismatch'
+    Assert-NoReparsePointsInExistingAncestors $root 'Fixture root'
+    Assert-NotReparsePoint $markerPath 'Fixture marker' | Out-Null
     Remove-Item -LiteralPath $root -Recurse -Force
+}
+
+function New-DirectoryReparsePoint {
+    param([string]$Link, [string]$Target)
+    Assert-NoReparsePointsInExistingAncestors $Target 'Reparse fixture target'
+    Assert-NoReparsePointsInExistingAncestors $Link 'Reparse fixture link'
+    if ($env:OS -eq 'Windows_NT') {
+        New-Item -ItemType Junction -Path $Link -Target $Target | Out-Null
+    } else {
+        New-Item -ItemType SymbolicLink -Path $Link -Target $Target | Out-Null
+    }
 }
 
 function Get-HardwareInventory {
@@ -348,21 +413,32 @@ function New-BaseReport {
 }
 
 function Assert-OutputDirectory {
-    param([string]$Path)
+    param([string]$Path, [string[]]$ProtectedPaths = $ProtectedPath)
     if ([string]::IsNullOrWhiteSpace($Path)) {
         return
     }
     $full = [IO.Path]::GetFullPath($Path)
+    Assert-NoReparsePointsInExistingAncestors $full 'OutputDirectory'
     $roots = Get-RootConfiguration
     foreach ($root in @($roots['builderRoot'], $roots['studioRoot'])) {
         if (Test-PathWithin $root $full) {
             throw 'OutputDirectory must be outside Builder and Studio checkouts'
         }
     }
+    foreach ($protected in @($ProtectedPaths)) {
+        if ([string]::IsNullOrWhiteSpace($protected)) {
+            continue
+        }
+        $protectedFull = [IO.Path]::GetFullPath($protected)
+        Assert-NoReparsePointsInExistingAncestors $protectedFull 'ProtectedPath'
+        if ((Test-PathWithin $protectedFull $full) -or (Test-PathWithin $full $protectedFull)) {
+            throw 'OutputDirectory must not overlap ProtectedPath'
+        }
+    }
     if (Test-Path -LiteralPath $full) {
         $item = Get-Item -LiteralPath $full -Force
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw 'OutputDirectory must not be a reparse point'
+        if (-not $item.PSIsContainer) {
+            throw 'OutputDirectory must be a directory'
         }
     }
 }
@@ -372,8 +448,9 @@ function Write-Report {
     if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
         return $null
     }
-    Assert-OutputDirectory $OutputDirectory
+    Assert-OutputDirectory $OutputDirectory $ProtectedPath
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    Assert-OutputDirectory $OutputDirectory $ProtectedPath
     $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssffffZ')
     $name = "drm-acceptance-$Mode-$stamp-$([guid]::NewGuid().ToString('N').Substring(0, 8)).json"
     $path = Join-Path $OutputDirectory $name
@@ -533,6 +610,76 @@ function Invoke-SelfTest {
                 Assert-Equal $feature (Invoke-Git $source @('rev-parse', 'HEAD')) 'HEAD changed after rejected switch'
                 return [ordered]@{ baseSha = $base; featureSha = $feature; dirtySwitchRejected = $true; dirtyPreserved = $true }
             }
+            $cases += Invoke-FixtureCase 'reparse-guards' 'worktree-isolation' $root {
+                param($caseRoot)
+                $target = Join-Path $caseRoot 'target'
+                $protected = Join-Path $caseRoot 'protected'
+                $directories = @($target, $protected)
+                New-Item -ItemType Directory -Path $directories -Force | Out-Null
+                Write-AtomicText (Join-Path $target 'sentinel.txt') 'preserve'
+                $link = Join-Path $caseRoot 'linked'
+                New-DirectoryReparsePoint $link $target
+                $candidate = Join-Path $link 'reports'
+                $message = ''
+                try {
+                    Assert-OutputDirectory -Path $candidate -ProtectedPaths @($protected)
+                } catch {
+                    $message = $_.Exception.Message
+                }
+                if ($message -notmatch 'reparse') {
+                    throw "Expected ancestor reparse rejection, actual: $message"
+                }
+                if (Test-Path -LiteralPath $candidate) {
+                    throw 'Output was created through a reparse ancestor'
+                }
+                $protectedCandidate = Join-Path $protected 'reports'
+                $message = ''
+                try {
+                    Assert-OutputDirectory -Path $protectedCandidate -ProtectedPaths @($protected)
+                } catch {
+                    $message = $_.Exception.Message
+                }
+                if ($message -notmatch 'ProtectedPath') {
+                    throw "Expected ProtectedPath rejection, actual: $message"
+                }
+                if (Test-Path -LiteralPath $protectedCandidate) {
+                    throw 'Output was created under ProtectedPath'
+                }
+                $message = ''
+                try {
+                    Remove-Fixture ([ordered]@{ Root = $link; Id = 'invalid' })
+                } catch {
+                    $message = $_.Exception.Message
+                }
+                if ($message -notmatch 'reparse') {
+                    throw "Expected fixture root reparse rejection, actual: $message"
+                }
+                Assert-Equal 'preserve' (Get-Content -LiteralPath (Join-Path $target 'sentinel.txt') -Raw) 'Reparse target changed'
+                $fakeRoot = Join-Path ([IO.Path]::GetTempPath()) ('drm-acceptance-' + [guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory -Path $fakeRoot -Force | Out-Null
+                try {
+                    $markerTarget = Join-Path $caseRoot 'marker-target'
+                    New-Item -ItemType Directory -Path $markerTarget -Force | Out-Null
+                    Write-AtomicText (Join-Path $markerTarget 'sentinel.txt') 'preserve-marker'
+                    $markerLink = Join-Path $fakeRoot 'fixture-owner.json'
+                    New-DirectoryReparsePoint $markerLink $markerTarget
+                    $message = ''
+                    try {
+                        Remove-Fixture ([ordered]@{ Root = $fakeRoot; Id = 'invalid' })
+                    } catch {
+                        $message = $_.Exception.Message
+                    }
+                    if ($message -notmatch 'reparse') {
+                        throw "Expected fixture marker reparse rejection, actual: $message"
+                    }
+                    Assert-Equal 'preserve-marker' (Get-Content -LiteralPath (Join-Path $markerTarget 'sentinel.txt') -Raw) 'Marker reparse target changed'
+                } finally {
+                    if (Test-Path -LiteralPath $fakeRoot) {
+                        Move-Item -LiteralPath $fakeRoot -Destination (Join-Path $caseRoot 'retired-marker-fixture')
+                    }
+                }
+                return [ordered]@{ ancestorReparseRejected = $true; protectedPathOverlapRejected = $true; fixtureRootReparseRejected = $true; fixtureMarkerReparseRejected = $true; sentinelPreserved = $true }
+            }
             $cases += Invoke-FixtureCase 'zero-compilation' 'zero-compilation' $root {
                 param($caseRoot)
                 $forbidden = @(foreach ($entry in $script:CommandLog) {
@@ -588,6 +735,7 @@ function Invoke-SelfTest {
 
 function Get-ArtifactIdentity {
     param([string]$Path)
+    Assert-NoReparsePointsInExistingAncestors $Path 'Artifact path'
     $item = Get-Item -LiteralPath $Path -Force
     if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Artifact must be a regular file: $Path"
