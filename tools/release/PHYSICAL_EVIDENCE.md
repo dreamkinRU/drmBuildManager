@@ -2,23 +2,21 @@
 
 Документ описывает контракт `drm.physical-evidence.v2`; сам по себе он не является приёмкой и не открывает публикацию.
 
-## Интегрированная ревизия и ревью
+## Frozen aggregate review и trusted baseline
 
-`source_sha` — полный SHA merge commit или squash commit PR в `develop`, а не HEAD feature-ветки. RC dispatch обязан выполняться на этом же SHA. `verify-review` проверяет:
+`source_sha` — полный SHA merge commit или squash commit PR в `develop`, а не HEAD feature-ветки. RC dispatch обязан выполняться на этом же SHA. `baseline_sha` — предыдущий accepted Stable; он сверяется с trusted release ID и bytes baseline manifest. Для `update.json` проверяется `sourceSha`, для checksum baseline — release `target_commitish`.
 
-- `pull.merge_commit_sha == source_sha` и наличие source в текущем `develop`;
-- ordinary merge по второму родителю `head.sha` либо squash по новому коммиту с одним родителем;
-- точное совпадение состава файлов и blob SHA интегрированного diff с diff ревьювенного PR head;
-- `APPROVED` ожидаемого независимого reviewer на exact PR head и доверенную `author_association`;
-- отсутствие reviewer среди авторов PR и всех его коммитов.
+`verify-review` больше не ограничивается approval final PR head. Он повторно получает через GitHub API complete `baseline...source` compare, включая pagination, все commit SHA/авторов, baseline/source tree SHA, canonical files и `diff_sha256`. Независимый reviewer обязан проверить весь frozen delta, включая earlier parents и все включённые PR. Unreviewed earlier parent, пропущенная страница, подмена blob/коммита или расхождение tree блокируют RC.
 
-Rebase/fast-forward, устаревший review SHA, неревьювенный conflict resolution и расхождение diff блокируют RC.
+Review доказательство находится в locked issue того же репозитория, в immutable comment schema `drm.rc-review.v1`. Оно связывает repository, `cycle_id`, baseline/source SHA и tree, `baseline_release_id`, `baseline_manifest_sha256`, complete `commit_shas`, `diff_sha256`, `result=APPROVED`, reviewer и `reviewed_at`. Comment body SHA-256, repository/URL, trusted association и `created_at == updated_at` обязательны.
 
-## Доверенный источник
+`DRM_REVIEW_REVIEWER` и `DRM_PHYSICAL_ACCEPTOR` берутся только из protected repository `vars`, не из workflow inputs. Dispatch actor отличен от reviewer/acceptor; ни reviewer, ни acceptor не могут быть авторами любого commit полного delta. Rebase/squash, меняющий reviewed HEAD, conflict resolution и любое новое изменение требуют нового полного review.
 
-Доказательство размещается как комментарий к issue или PR **того же репозитория**. В dispatch передаются номер issue/PR, неизменяемый ID комментария, SHA-256 точных UTF-8 байтов `comment.body` и ожидаемый логин acceptor. Произвольный JSON, локальный proof-файл и произвольная GitHub-ссылка не принимаются.
+## Доверенный источник физического доказательства
 
-Автор комментария должен совпасть с ожидаемым acceptor, иметь `author_association` `OWNER`, `MEMBER` или `COLLABORATOR` и не входить в авторов PR и его коммитов. Самоприёмка запрещена. `publish` заново получает PR, reviews, commits, compare, develop ref, issue и comment через GitHub API; ошибка или отсутствие любого источника закрывает gate. Локальные `review-proof.json` и `physical-proof.json` являются только результатами этой проверки.
+Физическое доказательство размещается как комментарий к locked issue или PR **того же репозитория**. В dispatch передаются номер issue/PR, immutable ID комментария и SHA-256 точных UTF-8 байтов `comment.body`. Произвольный JSON, локальный proof-файл и произвольная GitHub-ссылка не принимаются. Для comment обязательны `minimized != true` и `created_at == updated_at`.
+
+Автор комментария должен совпасть с protected `DRM_PHYSICAL_ACCEPTOR`, иметь `author_association` `OWNER`, `MEMBER` или `COLLABORATOR` и не входить в авторов полного frozen delta. Самоприёмка запрещена. `publish` заново получает baseline release/manifest, integrated commit, complete compare, develop ref, review issue/comment и physical issue/comment через GitHub API; ошибка или отсутствие любого источника закрывает gate. Локальные `review-proof.json` и `physical-proof.json` являются только результатами этой проверки.
 
 ## Тело комментария
 
