@@ -2,7 +2,7 @@
 
 Встроенный **Live DEV** работает с каноническими репозиториями `dreamkinRU/drmBuildManager` и `dreamkinRU/drmLLMstudio`, ветками `develop` и `feature/*`. Он не изменяет `main`, Stable, Shader Freeze, Release Gate, Runtime/Shader, пользовательские рабочие копии и их кэши. CAS для обновления ветки PR — обычный fast-forward, `force=false`.
 
-Текущий пакет не является полной физической приёмкой Live DEV. Builder frontend и Studio browser/frontend orchestration реализованы и проверены указанными ниже локальными fixtures. Native Studio Core handoff остаётся **pending/fail-closed**, пока A1 не предоставит явный contract v2 и подтверждение running status.
+Текущий пакет не является полной физической приёмкой Live DEV. Builder frontend и Studio A1 contract v2 реализованы и проверены указанными ниже локальными fixtures. Publication и validated running разделены: native/frontend status fail-closed, а реальный Windows cross-process restart остаётся **NOT_RUN**.
 
 ## Запуск и изоляция
 
@@ -10,7 +10,7 @@
 2. Разрешены только точные canonical origins двух проектов. UI использует ту же exact-origin проверку; fork или похожее имя не принимаются.
 3. Для origin+branch создаются отдельные bare repository, worktree на SHA, `data`, `logs` и `cache`. Stable EXE/config закрепляются в identity сессии и не копируются в DEV data.
 4. Git poll выполняется через 8 секунд после завершения предыдущей операции. Принимаются только fast-forward потомки текущего SHA; rewritten history требует новой сессии без force.
-5. Staged, unstaged, untracked и ignored-изменения изолированного worktree останавливают его использование. `reset`, `clean`, `stash` и force не выполняются. Опубликованный Studio `source` также проверяется на dirt перед каждым poll.
+5. Staged, unstaged, untracked и ignored-изменения изолированного worktree останавливают его использование. `reset`, `clean`, `stash` и force не выполняются. Опубликованный Studio `worktrees/<sha>` также проверяется на dirt перед каждым poll.
 6. `update.lock` исключает concurrent update активного owner. Stale lock и pending transaction сохраняются для диагностики и recovery, а не удаляются без проверки.
 
 Панель показывает project, phase, source/current SHA, отдельные running и published SHA, дату коммита, версию, classification, cache hit, изменённые пути, recovery и журнал операций.
@@ -59,38 +59,39 @@ Cache hit повторно проверяет receipt, текущие входы
 
 - `compile_count` увеличивается только при реальном старте `cargo build`, включая завершившуюся ошибкой компиляцию;
 - cache hit и frontend/metadata publication его не увеличивают;
-- `publication_count` считает успешные публикации Studio source отдельно.
+- `publication_count` считает успешные публикации Studio ready worktree отдельно; A1 native compilation не включается в Builder `compile_count`.
 
 `logs/dev.jsonl` и `core-*.log` хранят события и `duration_ms`. UI отдельно показывает длительность последней операции и время принятия команды. Измерение отклика mock UI не является физическим Instant Build `≤1 s`.
 
-## Studio A1: поддержанный browser/frontend contract
+## Studio A1: contract v2 publication и validated running
 
-Для Studio требуется отдельная trusted copy с `apps/desktop/dev/live.mjs`, экспортами `ready`, `follow`, `serve` и pinned `apps/desktop/node_modules/esbuild/package.json`. SHA-256 набора runtime (`live.mjs`, `native.mjs`, `client.js`, `client-core.mjs`, esbuild package и package-lock при наличии) и optional EXE закрепляются в identity сессии; их изменение во время активной сессии блокирует запуск. Файлы Studio этим PR не редактируются.
+Для Studio требуется отдельная trusted copy с `apps/desktop/dev/live.mjs`, экспортами `ready`, `follow`, `serve`, literal `dbm-dev-contract-v2` и pinned `apps/desktop/node_modules/esbuild/package.json`. SHA-256 набора runtime (`live.mjs`, `native.mjs`, `client.js`, `client-core.mjs`, esbuild package и package-lock при наличии) и optional EXE закрепляются в identity сессии; их изменение во время активной сессии блокирует запуск. Файлы Studio этим PR не редактируются.
 
-Builder публикует реальный каталог `<session>/source` и атомарно меняет `<session>/ready.json` через `updating → ready`; symlink на monitored worktree не используется. `studio-transaction.json` связывает previous/target SHA, previous marker, backup, staging и publication count. Recovery завершает только полностью проверенную publication либо восстанавливает previous source, сохраняя pending/recovered каталоги.
+Builder переиспользует существующий clean `<session>/worktrees/<sha>` и атомарно пишет `ready.json` через `updating → ready` с:
+
+- `contract: "dbm-dev-contract-v2"`;
+- `sourcePath: "worktrees/<40-lowercase-sha>"`;
+- `kind`: `frontend`, `native`, `runtime` или `metadata`;
+- не более 50 validated `changedPaths`.
+
+Last-good source не заменяется staging/backup цепочкой. Recovery завершает чистый worktree publication из marker/session record, сохраняет pending и не удаляет пользовательские файлы. V1 fixtures сохраняют прежний `source`/transaction behavior; новый A1 runtime использует v2.
 
 Классификация Studio разделяет:
 
-- `frontend` — checked source publication, после которой A1 выполняет esbuild/HMR без Rust Core;
+- `frontend` — ready worktree publication, после которой A1 выполняет esbuild/HMR без Rust Core;
 - `metadata` — ready generation не меняется, esbuild не запускается;
-- `studio-runtime-pending` и `studio-native-pending` — last-good source остаётся опубликованным, новая revision не объявляется running.
+- `studio-native-pending` — A1 получает адресный native worktree и выполняет targeted build/safe restart;
+- `studio-runtime-pending` — Runtime/Shader остаётся fail-closed pending и не публикуется как buildable native.
 
-Это component-level addressed build: frontend publication versus native pending. Per-file Studio compilation Builder не заявляет; frontend bundle строит A1 esbuild.
+Публикация меняет `published_sha` и `publication_count`, но не `running_sha` и не `last_good_sha`. Это component-level addressed build; per-file Rust recompilation Builder не заявляет, frontend bundle строит A1 esbuild.
 
-Supervisor запускает Node из trusted Studio copy, а не из monitored source. Loopback URL обязан иметь random 32-lowercase-hex prefix. `appdata` должен быть ordinary direct child сессии; symlink/reparse point отклоняется. На Windows owned process tree помещается в Job Object. После unexpected exit возможны не более трёх retry через 2 секунды; счётчик попыток сбрасывается после 30 секунд stable running. Secret-like output redacted, capability URL показывается только в локальном snapshot и не записывается в journal.
+A1 атомарно пишет `running.json` mode `0600` с `schema: "dbm-dev-running-v1"`, contract v2, `sourceSha`, `readySha`, monotonic `generation`, `revision`, `state` и `kind`. Frontend running требует `bundleSha256` и `cssSha256` после успешного esbuild digest. Native running требует contained `artifactPath`, verified `artifactSha256` и fresh native lifecycle. Pending содержит sanitized `error` и не подтверждает running.
 
-### Native Studio: текущий blocker интерфейса
+Builder независимо проверяет schema, exact/stale SHA, generation, digests, artifact containment и native/frontend input digest. Frontend status не закрывает pending native; native status не закрывает изменившийся frontend. Invalid status fail-closed и не меняет last-good. Ошибка записи A1 status не очищает `restartRequired`.
 
-Optional native EXE требует явный `dbm-dev-contract-v2`. На проверенном A1 HEAD `a978ebdc5d9827112af44a37c59c648b6b20473f` (#576) в `live.mjs` этого маркера нет. В A1 уже добавлены targeted build, artifact SHA-256, last-good, reparse/endpoint checks, но `ready.json` подтверждает только публикацию source. Атомарного running-status handoff, связывающего source SHA + artifact SHA-256 + lifecycle generation, пока нет.
+Supervisor запускает Node из trusted Studio copy, а не из monitored worktree. Loopback URL обязан иметь random 32-lowercase-hex prefix. `appdata` должен быть ordinary direct child сессии; symlink/reparse point отклоняется. На Windows owned process tree помещается в Job Object. После unexpected exit возможны не более трёх retry через 2 секунды; счётчик попыток сбрасывается после 30 секунд stable running. Secret-like output redacted, capability URL показывается только в локальном snapshot и не записывается в journal.
 
-Поэтому Builder:
-
-- не перезапускает старый EXE как будто он содержит новые Core changes;
-- не вычисляет running SHA из publication или человекочитаемого лога;
-- сохраняет native/runtime revision pending и last-good source;
-- отклоняет native launch до согласованного contract v2.
-
-Сверка интерфейса опубликована в [drmLLMstudio#575, comment 8283224378](https://github.com/dreamkinRU/drmLLMstudio/issues/575#issuecomment-8283224378). Native Studio Core delivery и физический automatic restart не заявлены выполненными.
+Интерфейс зафиксирован в [drmLLMstudio#575](https://github.com/dreamkinRU/drmLLMstudio/issues/575) и общем `TEAM_PROTOCOL.md`. Реальный A1↔Builder cross-process watch, native build и physical automatic restart остаются **NOT_RUN**, несмотря на source/mock PASS.
 
 ## Проверки и границы
 
@@ -115,7 +116,7 @@ python -B tests/dev/test_live.py -v
 Production compile check:
 
 ```bash
-CARGO_HTTP_CAINFO=/tmp/sandbox-proxy/sandbox-proxy-ca-bundle.crt \
+CARGO_HTTP_CAINFO=/path/to/trusted-ca-bundle.crt \
 RC_x86_64_pc_windows_msvc=/usr/bin/llvm-rc-19 \
 cargo check --target x86_64-pc-windows-msvc --locked \
   --manifest-path portable-next/Cargo.toml
