@@ -1,8 +1,8 @@
 # TEAM_PROTOCOL — drmLLMstudio + drmBuildManager
 
-Общий обязательный протокол пакетов A1–A4. Файл намеренно byte-identical в обоих репозиториях. GitHub является авторитетным источником текущего SHA, PR, review и checks; этот документ не назначает новые права и не заменяет независимое ревью.
+Общий обязательный протокол разработки DEV → RC → Stable. Файл намеренно byte-identical в обоих репозиториях. GitHub является авторитетным источником текущего SHA, PR, review и checks; этот документ не назначает новые права и не заменяет независимое ревью.
 
-## 1. Пакеты и порядок интеграции
+## 1. История пакетов A1–A4
 
 | Пакет | Studio | Builder | Назначение |
 |---|---|---|---|
@@ -11,12 +11,12 @@
 | A3 Release/CI | PR #577 | PR #111 | Immutable RC, complete frozen aggregate review, protected identities, CAS и rollback |
 | A4 QA | PR #578 | PR #110 | Адресные regressions, evidence classes, acceptance matrix и этот протокол |
 
-Порядок: сначала пара A1+A2, затем A3 в обоих репозиториях, затем A4 с матрицей на фактических HEAD. После каждого merge проверять интегрированный `develop`, а не только отдельный PR. Squash/rebase, меняющий reviewed HEAD, требует нового полного review. Нельзя интегрировать только половину интерфейса A1/A2 и считать Live DEV завершённым.
+Порядок A1–A4 относится только к завершённому этапу. Новые независимые задачи выполняются параллельно в изолированных ветках. Связанные интерфейсы проверяются совместно.
 
 ## 2. Запись, подписи и границы
 
-- Работать в существующих PR/ветках in place. Новые замещающие PR не создавать.
-- Каждый commit подписывать штатно; после push проверять GitHub `verified=true`. Локальное отсутствие `allowedSignersFile` не отключает подпись и не заменяет авторитетную GitHub-проверку.
+- Активную задачу продолжать в её PR; для новой задачи создавать отдельную ветку и PR.
+- Штатная подпись предпочтительна. Для промежуточных feature/DEV-коммитов отсутствие подписи само по себе не блокирует Draft PR, если правила GitHub это допускают. Обязательные подписи защищённых веток и RC/Stable, проверка происхождения и запрет обхода hooks сохраняются. Signing Gateway не разрабатывается.
 - CAS `force=false`: только normal fast-forward push. Force-push, history rewrite, обход hooks и self-approval запрещены.
 - Сохранять `main`, Stable, Shader Freeze, пользовательские данные, рабочие копии и кэши. Не выполнять clean/GC и не stage generated `portable-next/target/` или `portable-next/gen/`.
 - Тяжёлый CI, самоприёмка, публикация Preview/Stable и реальный release publish этим протоколом не разрешаются.
@@ -64,7 +64,7 @@ Verifier повторно получает release, manifest bytes, commits, tre
 
 ## 5. Доказательства и QA — A4
 
-Каждый результат привязывается к exact `head_sha` и `base_sha` и содержит command, exit code, startedAt/durationMs, artifacts SHA-256 и raw evidence link.
+Для обычного DEV достаточно scope, exact HEAD/base, целевой проверки и краткого результата. Полный набор доказательств (command, exit code, startedAt/durationMs, artifacts SHA-256 и raw evidence link) обязателен для RC и применимых security gates.
 
 - **REAL:** фактически выполненный source inspection, static или targeted test на указанном SHA; не равен продуктовой/физической приёмке.
 - **SYNTHETIC:** fixture/mocks; явно не продуктовый тест и не исправляет чужой PR.
@@ -77,6 +77,10 @@ R1 остаётся **BLOCKED**. Lокальные source/mock результа�
 
 ## 6. Независимое ревью и интеграция
 
-Author handoff содержит exact HEAD/base, diff, commands, durations, PASS/FAIL/BLOCKED/NOT_RUN, остаточные риски и ссылки на raw evidence. Это **не** independent approval. Merge в `develop` разрешён только после независимого review фактического HEAD и применимых acceptance gates; разрешение владельца на merge не является physical/release acceptance.
+DEV handoff содержит scope, exact HEAD/base, целевые проверки, результат и существенные риски. Это не independent approval. Merge в develop требует независимого review фактического изменения и применимых gates; разрешение владельца на merge не является physical/release acceptance.
 
-После независимого approval интегрировать в порядке разделе 1, сохраняя reviewed HEAD родителем merge commit. Проверить integrated SHA, полный diff от accepted Stable, status/protected paths и отсутствие неreviewed changes. При расхождении остановить интеграцию и повторить review. Данный протокол не публикует Stable и не закрывает физические gates.
+После независимого approval интегрировать с проверкой exact HEAD, integrated SHA, изменённых путей и применимых checks. Полное накопительное ревью от Stable проводится при подготовке RC, а не после каждого DEV merge. При расхождении проверять затронутый delta. Stable и физические gates не изменяются.
+
+## 7. Автономная работа
+
+Team Lead и агенты самостоятельно выполняют доступные шаги в утверждённом scope, не запрашивают повторных разрешений и не останавливают независимые задачи из-за локального блокера. Внешние агенты работают в отдельных чатах со штатным GitHub-подключением; issue/PR не запускает чат автоматически. Обычный DEV использует минимальные адресные проверки; расширенная приёмка только по команде «Готовим релиз», кроме обязательных security gates. При конфликте с историческими требованиями к обычному DEV применяется этот протокол; защищённые ветки, release gates и требования безопасности не ослабляются.
