@@ -1103,8 +1103,10 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     let out_log = log.try_clone().map_err(|e| e.to_string())?;
     let err_log = log.try_clone().map_err(|e| e.to_string())?;
     let out = std::thread::spawn(move || -> std::io::Result<()> { let mut reader = BufReader::new(stdout); let mut log = out_log; let mut bytes = Vec::new(); loop { bytes.clear(); let read = reader.read_until(b'\n', &mut bytes)?; if read == 0 { break; } log.write_all(&bytes)?; } log.flush() });
-    let err = std::thread::spawn(move || -> std::io::Result<()> { let mut reader = BufReader::new(stderr); let mut log = err_log; let mut bytes = Vec::new(); loop { bytes.clear(); let read = reader.read_until(b'\n', &mut bytes)?; if read == 0 { break; } log.write_all(&bytes)?; } log.flush() });
+    let (progress_tx, progress_rx) = std::sync::mpsc::sync_channel::<String>(128);
+    let err = std::thread::spawn(move || -> std::io::Result<()> { let mut reader = BufReader::new(stderr); let mut log = err_log; let mut bytes = Vec::new(); loop { bytes.clear(); let read = reader.read_until(b'\n', &mut bytes)?; if read == 0 { break; } log.write_all(&bytes)?; let line = String::from_utf8_lossy(&bytes); let line = line.trim(); if line.starts_with("Compiling ") || line.starts_with("Finished ") || line.starts_with("error:") { let _ = progress_tx.try_send(line.chars().take(500).collect()); } } log.flush() });
     let status = loop {
+        for line in progress_rx.try_iter().take(128) { record(app, inner, session, generation, "build", line, None); }
         if cancel.load(Ordering::Relaxed) { let _ = child.kill(); let _ = child.wait(); break Err("Core build остановлен пользователем".to_string()); }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -1118,6 +1120,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     drop(_owned_job);
     let out_result = out.join().map_err(|_| "Core stdout reader panicked".to_string())?;
     let err_result = err.join().map_err(|_| "Core stderr reader panicked".to_string())?;
+    for line in progress_rx.try_iter() { record(app, inner, session, generation, "build", line, None); }
     let status = status?;
     out_result.map_err(|e| format!("Журнал Core stdout: {e}"))?;
     err_result.map_err(|e| format!("Журнал Core stderr: {e}"))?;
