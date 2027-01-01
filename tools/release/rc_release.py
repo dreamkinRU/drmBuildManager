@@ -223,6 +223,9 @@ def evaluate_run(
     require(isinstance(head_repository, dict) and head_repository.get("full_name") == repo, "Run repository mismatch")
     actor = run.get("actor") or {}
     require(isinstance(actor, dict) and actor.get("login") == owner, "Run owner mismatch")
+    trigger = run.get("triggering_actor") or {}
+    require(isinstance(trigger, dict) and trigger.get("login") == owner, "Run triggering actor mismatch")
+    require(run.get("head_branch") == "develop", "Run must be dispatched on develop")
     require(bool(gates) and len(gates) == len(set(gates)), "Invalid gate list")
     matching_jobs = [job for job in jobs if str(job.get("name", "")) == job_prefix or str(job.get("name", "")).startswith(job_prefix + " (")]
     require(matching_jobs, f"Required job missing: {job_prefix}")
@@ -466,6 +469,18 @@ def verify_baseline_manifest(path: Path, tag: str, version: str, records: list[d
     return None
 
 
+def same_release(left: object, right: object) -> bool:
+    """Скачивание во время проверки меняет только статистику, не состав выпуска."""
+    def snapshot(value: dict) -> dict:
+        if not isinstance(value.get("assets"), list):
+            return value
+        assets = [{k: v for k, v in item.items() if k != "download_count"}
+                  if isinstance(item, dict) else item for item in value["assets"]]
+        return {**value, "assets": assets}
+
+    return isinstance(left, dict) and isinstance(right, dict) and snapshot(left) == snapshot(right)
+
+
 def create_plan(args: argparse.Namespace) -> dict[str, object]:
     require(args.candidate_root.is_dir() and not args.candidate_root.is_symlink(), "Candidate root must be a regular directory")
     require(args.baseline_root.is_dir() and not args.baseline_root.is_symlink(), "Baseline root must be a regular directory")
@@ -474,7 +489,7 @@ def create_plan(args: argparse.Namespace) -> dict[str, object]:
     baseline = args.baseline_root.resolve()
     before = read_json(args.baseline_before)
     after = read_json(args.baseline_after)
-    require(isinstance(before, dict) and before == after, "Stable baseline changed during dry-run")
+    require(isinstance(before, dict) and same_release(before, after), "Stable baseline changed during dry-run")
     require(before.get("id") == args.baseline_id, "Stable baseline ID mismatch")
     require(before.get("draft") is False and before.get("prerelease") is False, "Stable baseline is not published Stable")
     require(before.get("tag_name") == args.baseline_tag, "Stable baseline tag mismatch")
@@ -1013,7 +1028,7 @@ class GhReleaseTransport:
 
     def edit_release(self, tag: str, release_id: int, expected: dict[str, object], title: str, notes: str, draft: bool, prerelease: bool, latest: bool | None) -> dict[str, object]:
         current = self.get_release(tag)
-        require(current.get("id") == release_id and current == expected, "Release CAS mismatch before edit")
+        require(current.get("id") == release_id and same_release(current, expected), "Release CAS mismatch before edit")
         command = ["gh", "release", "edit", release_tag(tag), "--repo", self.repo, "--title", title, "--notes", notes, f"--draft={str(draft).lower()}", f"--prerelease={str(prerelease).lower()}"]
         if latest is not None:
             command.append("--latest" if latest else "--latest=false")
@@ -1022,7 +1037,7 @@ class GhReleaseTransport:
 
     def delete_release(self, tag: str, release_id: int, expected: dict[str, object]) -> None:
         current = self.get_release(tag)
-        require(current.get("id") == release_id and current == expected, "Release CAS mismatch before delete")
+        require(current.get("id") == release_id and same_release(current, expected), "Release CAS mismatch before delete")
         run_mutation(["gh", "release", "delete", release_tag(tag), "--repo", self.repo, "--yes"], mutation=True)
 
 
@@ -1070,7 +1085,7 @@ def publish_release(args: argparse.Namespace, transport: GhReleaseTransport, git
     write_json(args.physical_proof_output, physical)
     before = read_json(args.baseline_before)
     after = read_json(args.baseline_after)
-    require(isinstance(before, dict) and before == after, "Stable baseline changed during preflight")
+    require(isinstance(before, dict) and same_release(before, after), "Stable baseline changed during preflight")
     require(before.get("id") == args.baseline_id and before.get("draft") is False and before.get("prerelease") is False, "Stable baseline identity mismatch")
     require(before.get("tag_name") == args.baseline_tag, "Stable baseline tag mismatch")
     baseline_target = before.get("target_commitish")
@@ -1087,7 +1102,7 @@ def publish_release(args: argparse.Namespace, transport: GhReleaseTransport, git
     require(review.get("baseline_sha") == args.baseline_sha and review.get("cycle_id") == args.cycle_id, "Review proof baseline/cycle mismatch")
     require(version_tuple(args.version) >= version_tuple(args.baseline_version), "Stable downgrade forbidden")
     current_baseline = transport.get_release(args.baseline_tag)
-    require(current_baseline == before, "Stable baseline CAS mismatch")
+    require(same_release(current_baseline, before), "Stable baseline CAS mismatch")
     title = f"{args.project} Stable v{args.version}"
     notes = f"Accepted source: {source_sha}. Zero rebuild. RC: {args.cycle_id}."
     target_tag = f"v{args.version}" if args.mode == "create" else args.baseline_tag
@@ -1130,7 +1145,7 @@ def publish_release(args: argparse.Namespace, transport: GhReleaseTransport, git
             mutation_started = True
         else:
             target = transport.get_release(target_tag)
-            require(target == before, "Stable CAS changed before first asset mutation")
+            require(same_release(target, before), "Stable CAS changed before first asset mutation")
             for record in payload:
                 name = str(record["path"])
                 expected = release_asset(target, name)
@@ -1164,7 +1179,7 @@ def publish_release(args: argparse.Namespace, transport: GhReleaseTransport, git
                         require(current_asset is not None and current_asset["digest"] == f"sha256:{record['sha256']}" and current_asset["bytes"] == record["bytes"], "Refusing to delete a concurrently changed asset")
                     transport.delete_release(target_tag, int(existing["id"]), existing)
                     baseline_now = transport.get_release(args.baseline_tag)
-                    require(baseline_now == before, "Refusing to roll back a concurrent baseline change")
+                    require(same_release(baseline_now, before), "Refusing to roll back a concurrent baseline change")
                     transport.edit_release(args.baseline_tag, int(baseline_now["id"]), baseline_now, str(before.get("name") or ""), str(before.get("body") or ""), bool(before.get("draft")), bool(before.get("prerelease")), True)
                 require(transport.get_release_optional(target_tag) is None, "Target rollback delete failed")
             else:

@@ -101,6 +101,13 @@ concurrency:
 jobs:
   publish:
     name: Stable / protected RC publication with CAS and rollback
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/develop' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      inputs.release_command == 'Готовим релиз' &&
+      inputs.source_sha == github.sha
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -133,7 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify owner command and Stable route
@@ -151,7 +158,7 @@ jobs:
             --workflow .github/workflows/rc-candidate.yml \
             --source-sha "$DRM_SOURCE_SHA" \
             --owner "$GITHUB_REPOSITORY_OWNER" \
-            --job rc \
+            --job 'RC / verify once and package immutable artifact' \
             --step 'Verify owner command and RC route' \
             --step 'Verify independent complete frozen aggregate review' \
             --step 'Create immutable RC manifest' \
