@@ -57,17 +57,20 @@ const DBMDevRuntime = (() => {
     const parsed = new window.DOMParser().parseFromString(bundle.html, 'text/html');
     if (!parsed.head || !parsed.body) throw new Error('DEV HTML не содержит head/body');
     for (const script of parsed.querySelectorAll('script')) script.remove();
-    for (const link of parsed.querySelectorAll('link[rel="stylesheet"]')) {
-      if ((link.getAttribute('href') || '').split('?')[0] === 'style.css') link.remove();
+    // Keep the embedded stylesheet as a fallback under strict CSP.
+    if (!parsed.querySelector('link[rel="stylesheet"][href="style.css"]')) {
+      const link = parsed.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'style.css';
+      parsed.head.appendChild(link);
     }
+    const sheet = new window.CSSStyleSheet();
+    sheet.replaceSync(bundle.css);
     document.title = parsed.title;
     document.head.innerHTML = parsed.head.innerHTML;
     document.body.innerHTML = parsed.body.innerHTML;
     document.documentElement.lang = parsed.documentElement.lang || 'ru';
-    const style = document.createElement('style');
-    style.id = 'dbmDevRuntimeStyle';
-    style.textContent = bundle.css;
-    document.head.appendChild(style);
+    document.adoptedStyleSheets = [sheet];
     await window.__TAURI__.core.invoke('dev_frontend_javascript', { expectedSha: bundle.sha });
     window.__DBM_DEV_RUNTIME_SHA__ = bundle.sha;
     writeStorage(window, lastGoodKey, JSON.stringify(bundle));
@@ -89,8 +92,8 @@ const DBMDevRuntime = (() => {
         return;
       } catch {}
     }
-    loadEmbedded(window);
-    banner(window, 'DEV bundle отклонён; загружен embedded last-good Builder.\n' + message);
+    writeStorage(window, pendingKey, null);
+    window.location.replace(window.location.pathname);
   }
 
   async function start(window) {
