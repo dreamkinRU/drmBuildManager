@@ -7,6 +7,8 @@ const bytes = readFileSync(scriptUrl);
 const source = bytes.toString("utf8");
 const documentation = readFileSync(new URL("../../docs/qa/DEV_RC_ACCEPTANCE.md", import.meta.url), "utf8");
 const review = readFileSync(new URL("../../docs/qa/DEV_RC_REVIEW.md", import.meta.url), "utf8");
+const protocol = readFileSync(new URL("../../TEAM_PROTOCOL.md", import.meta.url), "utf8");
+const agents = readFileSync(new URL("../../AGENTS.md", import.meta.url), "utf8");
 
 const gateIds = [
   "baseline-speed",
@@ -310,8 +312,23 @@ test("REVIEW содержит machine-readable ownership и текущую се�
   assert.match(review, /46743314d9e85f3c8330440e166225f6cd8be4e3/);
 });
 
+test("TEAM_PROTOCOL связывает six PR, Live DEV v2, frozen aggregate и independent integration", () => {
+  for (const marker of ["PR #576", "PR #112", "PR #577", "PR #111", "PR #578", "PR #110"]) {
+    assert.ok(protocol.includes(marker), marker);
+  }
+  assert.match(protocol, /dbm-dev-contract-v2/);
+  assert.match(protocol, /dbm-dev-running-v1/);
+  assert.match(protocol, /drm\.rc-review\.v1/);
+  assert.match(protocol, /baseline_manifest_sha256/);
+  assert.match(protocol, /unreviewed earlier parent/);
+  assert.match(protocol, /protected repository `vars`/);
+  assert.match(protocol, /Author handoff[\s\S]+не\*\* independent approval/);
+  assert.match(protocol, /R1 остаётся \*\*BLOCKED\*\*/);
+  assert.match(agents, /\[TEAM_PROTOCOL\]\(TEAM_PROTOCOL\.md\)/);
+});
+
 test("В исходниках и отчётах нет sandbox-путей или токенов", () => {
-  const combined = source + "\n" + documentation + "\n" + review;
+  const combined = source + "\n" + documentation + "\n" + review + "\n" + protocol + "\n" + agents;
   assert.doesNotMatch(combined, /\/workspace/);
   assert.doesNotMatch(combined, /ghp_[A-Za-z0-9]/);
   assert.doesNotMatch(combined, /GITHUB_TOKEN/);
