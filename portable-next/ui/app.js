@@ -392,7 +392,7 @@ function render(){renderVersions();
  renderAppUpdate();
  syncProfileSelectors();
  $('projectProfileHint').textContent=profileError|| (ready?'Профиль совместим с текущим SHA.':'Проверка профиля…');
- const updateDisabled=!active||busy||building||updating||appUpdating||appRunning||remoteWorkspace!==active?.workspace||!remoteTarget||remoteTarget.sha===active?.sha;
+ const updateDisabled=!active||sourceFolder(active)!==active.workspace||busy||building||updating||appUpdating||appRunning||remoteWorkspace!==active?.workspace||!remoteTarget||(remoteTarget.sha===active?.sha&&(!remoteTarget.ref?.startsWith('refs/remotes/origin/')||matchingUpstream(active,remoteTarget)));
  const temporary=active&&sourceFolder(active)!==active.workspace;
  $('returnSource').hidden=!temporary;$('returnSource').disabled=busy||building||updating||appUpdating||appRunning;
  $('openCopy').hidden=!active||temporary||!remoteTarget||remoteWorkspace!==active?.workspace||remoteTarget.sha===active?.sha||(!active.dirty&&matchingUpstream(active,remoteTarget));
@@ -490,13 +490,16 @@ async function updateVersion(mode='inPlace'){
  lock(true);try{if(!await refreshGitSnapshot())return;}finally{lock(false);}
  const workspace=active.workspace,expectedSha=active.sha,dirty=active.dirty;
  const separate=mode==='separate';
+ const targetBranch=checked.ref?.startsWith('refs/remotes/origin/')?checked.ref.slice('refs/remotes/origin/'.length):'';
+ const switching=!separate&&!matchingUpstream(active,checked)&&!!targetBranch&&targetBranch!=='HEAD';
  if(sourceFolder(active)!==active.workspace){hint('Это временная копия. Вернитесь к исходному проекту.');return;}
- if(!separate&&!matchingUpstream(active,checked)){hint('Текущая ветка сохранена. Для другой ревизии явно откройте отдельную копию.');return;}
+ if(!separate&&!matchingUpstream(active,checked)&&!switching){hint('Текущая ветка сохранена. Для тега или иной ревизии явно откройте отдельную копию.');return;}
+ if(switching&&dirty){hint('Для смены ветки сохраните локальные изменения. Исходная папка не изменена.');return;}
  updating=true;lock(true);
  try{
   const target=await invoke('resolve_project_revision',{workspace,target:checked.sha});
   if(target!==checked.sha)throw Error('Целевая ревизия изменилась. Проверьте новые ревизии ещё раз.');
-  if(target===expectedSha){await refreshProfiles(selectedProfile);log('Git update: already at '+target);hint('Уже установлена актуальная версия '+target.slice(0,12)+'.');return;}
+  if(target===expectedSha&&!switching){await refreshProfiles(selectedProfile);log('Git update: already at '+target);hint('Уже установлена актуальная версия '+target.slice(0,12)+'.');return;}
   if(dirty&&!separate){
    const matches=await invoke('check_staged_update',{workspace,expectedSha,target,targetRef:checked.ref});
    if(!matches){
@@ -506,14 +509,14 @@ async function updateVersion(mode='inPlace'){
    }
    log('Git: добавленные локальные файлы уже совпадают с целевой ревизией; доступно безопасное обновление на месте.');
   }
-  const action=separate?'Временно открыть отдельную чистую рабочую копию в Builder':'Обновить текущую папку и ветку (только fast-forward)';
-  const preservation=separate?'Исходная папка '+displayPath(workspace)+' останется без изменений. При перезапуске откроется исходный проект.':'Папка и ветка останутся прежними.'+(dirty?' Добавленные файлы уже совпадают с целевой ревизией и будут приняты Git без потери содержимого.':'');
+  const action=separate?'Временно открыть отдельную чистую рабочую копию в Builder':switching?'Переключить ветку '+active.branch+' → '+targetBranch+' в текущей папке':'Обновить текущую папку и ветку (только fast-forward)';
+  const preservation=separate?'Исходная папка '+displayPath(workspace)+' останется без изменений. При перезапуске откроется исходный проект.':switching?'Путь '+displayPath(workspace)+' останется прежним. Исходная ветка и её коммиты сохраняются. Целевая ветка обновляется только fast-forward.':'Папка и ветка останутся прежними.'+(dirty?' Добавленные файлы уже совпадают с целевой ревизией и будут приняты Git без потери содержимого.':'');
   const compatible=availableProfiles.some(p=>p.sourceSha?.toLowerCase()===target.toLowerCase());
   if(!window.confirm(action+' с '+expectedSha.slice(0,12)+' на '+target+formatRevisionVersion(checked.version)+'? '+preservation+(compatible?'':' Для этой ревизии пока нет профиля сборки; исходники можно обновить, но сборка будет заблокирована.')))return;
   const preferred=selectedProfile;
-  const updated=await invoke('update_project',{workspace,expectedSha,expectedDirty:dirty,allowWorktree:separate,target,targetRef:checked.ref,confirmed:true});
+  const updated=await invoke('update_project',{workspace,expectedSha,expectedDirty:dirty,allowWorktree:separate,switchBranch:switching,target,targetRef:checked.ref,confirmed:true});
   if(updated.sha!==target||updated.dirty||updated.origin!==active.origin)throw Error('Обновлённая копия не соответствует подтверждённому проекту и SHA.');
-  if(!separate){requireWorkspace(updated,workspace);if(updated.branch!==active.branch)throw Error('Обновление изменило ветку.');}
+  if(!separate){requireWorkspace(updated,workspace);if(updated.branch!==(switching?targetBranch:active.branch))throw Error('Обновление изменило ветку не по подтверждённому выбору.');}
   else if(sameWorkspace(updated.workspace,workspace))throw Error('Отдельная копия совпала с исходной папкой.');
   profiles=await invoke('list_projects');await showUpdatedWorkspace(updated,preferred);
   log('Git update: '+expectedSha+' -> '+updated.sha+' · '+updated.workspace);

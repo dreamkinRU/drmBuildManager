@@ -5,6 +5,7 @@ use tauri::{Emitter,Manager};
 mod app_update;
 mod build_graph;
 mod studio;
+mod profile_recovery;
 mod window_probe;
 mod npm_watchdog;
 #[cfg(windows)]
@@ -561,6 +562,56 @@ fn update_clean_checkout(root:&Path,branch:&str,current_sha:&str,resolved:&str,t
     git(root,&["-c","core.hooksPath=/dev/null","merge","--ff-only","--no-edit","--no-overwrite-ignore",resolved])?;
     Ok(())
 }
+// Явно выбранная удалённая ветка: исходная ветка сохраняет свой SHA.
+// Существующая целевая ветка обновляется только fast-forward.
+fn switch_clean_checkout(root:&Path,resolved:&str,target_ref:&str)->Result<String,String>{
+    let branch=target_ref.strip_prefix("refs/remotes/origin/").filter(|v|!v.is_empty()&&*v!="HEAD"&&!v.starts_with('-')).ok_or("Выберите удалённую ветку origin")?;
+    let local_ref=format!("refs/heads/{branch}");
+    git(root,&["check-ref-format",&local_ref])?;
+    if resolve_revision(root,target_ref,false)?!=resolved{return Err("Проверенная ссылка изменилась".into())}
+    if inspect(root.to_string_lossy().into_owned())?.dirty||!git(root,&["status","--porcelain","--untracked-files=all"])?.is_empty(){return Err("Переключение возможно только в чистой рабочей папке".into())}
+    if let Ok(local_sha)=git(root,&["show-ref","--verify","--hash",&local_ref]){
+        git(root,&["merge-base","--is-ancestor",&local_sha,resolved]).map_err(|_|"Целевая локальная ветка содержит собственные коммиты. Переключение отменено.")?;
+        git(root,&["-c","core.hooksPath=/dev/null","switch","--no-guess","--no-overwrite-ignore",branch])?;
+        update_clean_checkout(root,branch,&local_sha,resolved,Some(target_ref))?;
+    }else{
+        git(root,&["-c","core.hooksPath=/dev/null","switch","--no-guess","--no-overwrite-ignore","-c",branch,resolved])?;
+        git(root,&["branch",&format!("--set-upstream-to={target_ref}"),branch])?;
+    }
+    Ok(branch.to_owned())
+}
+#[test]
+fn explicit_branch_switch_preserves_original_and_rejects_diverged_target(){
+    let root=std::env::temp_dir().join(format!("dbm-switch-{}",std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    git(&root,&["init","-b","main"]).unwrap();
+    git(&root,&["config","user.name","Fixture"]).unwrap();
+    git(&root,&["config","user.email","fixture@example.invalid"]).unwrap();
+    git(&root,&["remote","add","origin","https://example.invalid/repo.git"]).unwrap();
+    std::fs::write(root.join("file"),"old").unwrap();
+    git(&root,&["add","."]).unwrap();
+    git(&root,&["commit","-m","old"]).unwrap();
+    let old=git(&root,&["rev-parse","HEAD"]).unwrap();
+    git(&root,&["switch","-c","future"]).unwrap();
+    std::fs::write(root.join("file"),"new").unwrap();
+    git(&root,&["commit","-am","new"]).unwrap();
+    let latest=git(&root,&["rev-parse","HEAD"]).unwrap();
+    git(&root,&["update-ref","refs/remotes/origin/main",&latest]).unwrap();
+    git(&root,&["switch","-c","vibe/voice",&old]).unwrap();
+    assert_eq!(switch_clean_checkout(&root,&latest,"refs/remotes/origin/main").unwrap(),"main");
+    assert_eq!(git(&root,&["rev-parse","HEAD"]).unwrap(),latest);
+    assert_eq!(git(&root,&["rev-parse","refs/heads/vibe/voice"]).unwrap(),old);
+    git(&root,&["switch","vibe/voice"]).unwrap();
+    std::fs::write(root.join("untracked"),"local").unwrap();
+    assert!(switch_clean_checkout(&root,&latest,"refs/remotes/origin/main").is_err());
+    assert_eq!(git(&root,&["rev-parse","HEAD"]).unwrap(),old);
+    std::fs::remove_file(root.join("untracked")).unwrap();
+    git(&root,&["update-ref","refs/remotes/origin/main",&old]).unwrap();
+    assert!(switch_clean_checkout(&root,&old,"refs/remotes/origin/main").is_err());
+    assert_eq!(git(&root,&["rev-parse","HEAD"]).unwrap(),old);
+    assert_eq!(git(&root,&["rev-parse","refs/heads/main"]).unwrap(),latest);
+    std::fs::remove_dir_all(root).unwrap();
+}
 #[test]
 fn revision_version_and_clean_branch_update_are_commit_bound(){
     let root=std::env::temp_dir().join(format!("dbm-revision-identity-{}",std::process::id()));
@@ -651,7 +702,7 @@ fn staged_already_in_upstream_can_fast_forward_without_worktree(){
     std::fs::remove_dir_all(root).unwrap();
 }
 #[tauri::command]
-async fn update_project(workspace:String,expected_sha:String,target:String,confirmed:bool,expected_dirty:Option<bool>,target_ref:Option<String>,allow_worktree:Option<bool>,state:tauri::State<'_,AppState>)->Result<Project,String>{
+async fn update_project(workspace:String,expected_sha:String,target:String,confirmed:bool,expected_dirty:Option<bool>,target_ref:Option<String>,allow_worktree:Option<bool>,switch_branch:Option<bool>,state:tauri::State<'_,AppState>)->Result<Project,String>{
     if !confirmed{return Err("Требуется подтверждение обновления".into())}
     let shared=state.0.clone();
     tauri::async_runtime::spawn_blocking(move||{
@@ -664,6 +715,8 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         let parent=config_file("worktrees")?;
         if managed_workspace(root,&parent){return Err("Это служебная копия. Вернитесь к исходному проекту для обновления.".into())}
         let separate=allow_worktree==Some(true);
+        let switching=switch_branch==Some(true);
+        if switching&&(separate||p.dirty){return Err("Смена ветки разрешена только в чистой исходной папке".into())}
         let is_sha=revision_is_sha(&target)?;
         if !is_sha{git(root,&["fetch","origin"])?;}
         let resolved=resolve_revision(root,&target,is_sha)?;
@@ -677,6 +730,7 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
         if current.dirty && !separate && !staged_additions_match_target(root,&current.origin,&resolved)?{
             return Err(format!("Есть локальные изменения, не совпадающие с целевой ревизией (первые 10 путей): {}",current.changed_paths.join("; ")))
         }
+        let mut expected_branch=p.branch.clone();
         let updated=if separate {
             // Never stash, reset, clean or switch a checkout containing local work.
             std::fs::create_dir_all(&parent).map_err(|e|e.to_string())?;
@@ -703,12 +757,14 @@ async fn update_project(workspace:String,expected_sha:String,target:String,confi
             if created.sha!=resolved||created.dirty{return Err("Отдельная рабочая копия не прошла проверку".into())}
             created
         }else{
-            update_clean_checkout(root,&p.branch,&p.sha,&resolved,target_ref.as_deref())?;
+            if switching{
+                expected_branch=switch_clean_checkout(root,&resolved,target_ref.as_deref().ok_or("Не указана удалённая ветка")?)?;
+            }else{update_clean_checkout(root,&p.branch,&p.sha,&resolved,target_ref.as_deref())?;}
             inspect(p.workspace.clone())?
         };
         if updated.sha!=resolved||updated.dirty{return Err("Результат не соответствует подтверждённому SHA или рабочая копия изменена.".into())}
         if !separate {
-            if !same_workspace(Path::new(&updated.workspace),root)||updated.branch!=p.branch{return Err("Обновление изменило путь или ветку рабочей папки".into())}
+            if !same_workspace(Path::new(&updated.workspace),root)||updated.branch!=expected_branch{return Err("Обновление изменило путь или ветку рабочей папки".into())}
             let _registry=PROJECTS_LOCK.lock().map_err(|e|e.to_string())?;
             let mut list=read_project_entries()?;
             if let Some(entry)=list.iter_mut().find(|v|same_workspace(Path::new(&v.workspace),root)){*entry=updated.clone();}
@@ -1042,9 +1098,7 @@ fn profile_folder()->Result<PathBuf,String>{
  let folder=config_file("profiles")?;
  let historical=folder.join("drmllmstudio-historical");
  std::fs::create_dir_all(&historical).map_err(|e|e.to_string())?;
- let path=historical.join("profile.json");
- let bytes=include_bytes!("../../profiles/drmllmstudio-historical/profile.json");
- if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
+ profile_recovery::install(&folder,"drmllmstudio-historical","profile.json",include_bytes!("../../profiles/drmllmstudio-historical/profile.json"))?;
  let modular=folder.join("drmllmstudio-modular-745");
  std::fs::create_dir_all(&modular).map_err(|e|e.to_string())?;
  for (name,bytes) in [
@@ -1052,9 +1106,7 @@ fn profile_folder()->Result<PathBuf,String>{
  ("acquire_release.py",include_bytes!("../../tools/modular/acquire_release.py").as_slice()),
  ("import_release.py",include_bytes!("../../tools/modular/import_release.py").as_slice()),
  ("studio-preview-745.json",include_bytes!("../../tools/modular/studio-preview-745.json").as_slice())] {
- let path=modular.join(name);
- if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
- if std::fs::read(&path).map_err(|e|e.to_string())? != bytes {return Err(format!("Модульный профиль повреждён: {name}"))}
+ profile_recovery::install(&folder,"drmllmstudio-modular-745",name,bytes)?;
  }
  let local=folder.join("drmllmstudio-modular-local");
  std::fs::create_dir_all(&local).map_err(|e|e.to_string())?;
@@ -1062,9 +1114,7 @@ fn profile_folder()->Result<PathBuf,String>{
  ("profile.json",include_bytes!("../../profiles/drmllmstudio-modular-local/profile.json").as_slice()),
  ("materialize.py",include_bytes!("../../tools/modular/materialize.py").as_slice()),
  ("studio-preview-745.json",include_bytes!("../../tools/modular/studio-preview-745.json").as_slice())] {
- let path=local.join(name);
- if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
- if std::fs::read(&path).map_err(|e|e.to_string())? != bytes {return Err(format!("Локальный модульный профиль повреждён: {name}"))}
+ profile_recovery::install(&folder,"drmllmstudio-modular-local",name,bytes)?;
  }
  // Independent profile for the current accepted Studio source, never overwrite
  // the older release-pinned profile during Git synchronization.
@@ -1074,9 +1124,7 @@ fn profile_folder()->Result<PathBuf,String>{
  ("profile.json",include_bytes!("../../profiles/drmllmstudio-stable-038/profile.json").as_slice()),
  ("stable_runtime_038.py",include_bytes!("../../tools/modular/stable_runtime_038.py").as_slice()),
  ("studio-stable-038.json",include_bytes!("../../tools/modular/studio-stable-038.json").as_slice())] {
- let path=stable.join(name);
- if !path.exists(){match std::fs::OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut file)=>{std::io::Write::write_all(&mut file,bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.to_string())}}
- if std::fs::read(&path).map_err(|e|e.to_string())?!=bytes{return Err(format!("Профиль Studio v0.1.38 повреждён: {name}"))}
+ profile_recovery::install(&folder,"drmllmstudio-stable-038",name,bytes)?;
  }
  studio::install(&folder)?;
  Ok(folder)

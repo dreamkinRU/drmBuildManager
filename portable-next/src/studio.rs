@@ -340,24 +340,14 @@ pub(crate) fn profile_name(id:&str)->String{
 }
 
 pub(crate) fn install(folder:&Path)->Result<(),String>{
-    use std::{fs,io::Write};
     let mut kits=vec![
         (ID,vec![("profile.json",PROFILE),("studio-stable-037.json",PIN),("stable_runtime.py",SCRIPT)]),
         (ID_038,vec![("profile.json",PROFILE_038),("studio-stable-038.json",PIN_038),("stable_runtime_038.py",SCRIPT_038),("stable_runtime_038_v2.py",SCRIPT_038_V2)])];
     let local=LOCAL_038.iter().map(|(id,sha)|local_profile(sha).map(|data|(*id,data))).collect::<Result<Vec<_>,String>>()?;
     for (id,data) in &local{kits.push((*id,vec![("profile.json",data.as_slice())]));}
     for (id,kit) in kits {
-        let dir=folder.join(id);
-        fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
         for (name,data) in kit {
-            let path=dir.join(name);
-            if !path.exists(){
-                let mut file=fs::OpenOptions::new().create_new(true).write(true).open(&path).map_err(|e|e.to_string())?;
-                file.write_all(data).and_then(|_|file.sync_all()).map_err(|e|e.to_string())?;
-            }
-            if path.is_symlink() || fs::read(&path).map_err(|e|e.to_string())?!=data {
-                return Err(format!("Повреждён комплект {id} — {name}"))
-            }
+            super::profile_recovery::install(folder,id,name,data)?;
         }
     }
     persist_release_profile(folder,KNOWN_RELEASE_042_SHA,KNOWN_RELEASE_042_TAG)?;
@@ -767,4 +757,32 @@ fn worker_key_ignores_job_limit_but_tracks_compiler_flags() {
     };
     assert_eq!(inputs("1", "/O2"), inputs("4", "/O2"));
     assert_ne!(inputs("1", "/O2"), inputs("1", "/Od"));
+}
+
+#[test]
+fn existing_studio_kit_upgrade_restores_embedded_runtime(){
+    let root=std::env::temp_dir().join(format!("dbm-existing-studio-kit-{}",std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    install(&root).unwrap();
+    let dir=root.join(ID_038);
+    let path=dir.join("stable_runtime_038_v2.py");
+    // Fast CI имеет полную историю: используем реальный скрипт установленного Preview 0.1.41.
+    let old=std::process::Command::new("git").current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["show","c44f54e852918aa2d525cb08bddd7b2274f6d90c:tools/modular/stable_runtime_038_v2.py"]).output().unwrap();
+    let previous=if old.status.success(){old.stdout}else{
+        assert_ne!(std::env::var("CI").as_deref(),Ok("true"),"Previous installed runtime not available");
+        b"previous local runtime".to_vec()
+    };
+    assert_ne!(previous,SCRIPT_038_V2);
+    std::fs::write(&path,&previous).unwrap();
+    let custom=root.join("custom-profile");std::fs::create_dir(&custom).unwrap();
+    std::fs::write(custom.join("profile.json"),b"custom").unwrap();
+    install(&root).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(),SCRIPT_038_V2);
+    let backups=std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
+        .filter(|e|e.file_name().to_string_lossy().starts_with(".dbm-backup-")).collect::<Vec<_>>();
+    assert_eq!(backups.len(),1);
+    assert_eq!(std::fs::read(backups[0].path().join("stable_runtime_038_v2.py")).unwrap(),previous);
+    assert_eq!(std::fs::read(custom.join("profile.json")).unwrap(),b"custom");
+    std::fs::remove_dir_all(root).unwrap();
 }

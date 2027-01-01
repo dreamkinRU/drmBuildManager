@@ -32,7 +32,7 @@ function harness({current=project, confirm=false, startError, inspectError, upda
           case 'resolve_project_revision': if(resolveWait)await resolveWait;if(resolveError)throw Error(resolveError);return args.target;
           case 'check_build_remote_main': throw Error('Network calls forbidden in local build');
           case 'start_build': if(startError)throw Error(startError);return;
-          case 'update_project': if(updateError)throw Error(updateError);if(updateReply)return {...updateReply};current={...current,sha:args.target,workspace:args.allowWorktree?'G:\\worktrees\\studio':current.workspace,branch:args.allowWorktree?'HEAD':current.branch,version:args.target===latestSha?'0.1.38':current.version,dirty:false};return {...current};
+          case 'update_project': if(updateError)throw Error(updateError);if(updateReply)return {...updateReply};current={...current,sha:args.target,workspace:args.allowWorktree?'G:\\worktrees\\studio':current.workspace,branch:args.allowWorktree?'HEAD':args.switchBranch?args.targetRef.replace('refs/remotes/origin/',''):current.branch,version:args.target===latestSha?'0.1.38':current.version,dirty:false};return {...current};
           case 'git_revisions': return ['refs/remotes/origin/main'];
           case 'sync_release_profile': return 'fixture';
           case 'latest_remote_revision': return {ref:'refs/remotes/origin/main',sha:'b'.repeat(40),date:'2026-12-28T15:00:00Z',version:'0.1.38'};
@@ -427,3 +427,22 @@ test('Launch uses exactly displayed SHA and rejects newly dirty or changed sourc
  assert.equal(moved.calls.some(c=>c.name==='launch_existing'),false);
  assert.equal(moved.get('topLaunch').disabled,true);
 });
+
+ test('Явное переключение чистой папки на origin/main сохраняет путь',async()=>{
+ const initial={...project,branch:'vibe/voice'};
+ const h=harness({current:initial,confirm:true});h.seed();
+ await h.run('syncSources()');await h.get('updateProject').onclick();
+ const call=h.calls.find(c=>c.name==='update_project');
+ assert.equal(call.args.switchBranch,true);
+ assert.equal(call.args.allowWorktree,false);
+ assert.equal(h.run('active.workspace'),initial.workspace);
+ assert.equal(h.run('active.branch'),'main');
+ assert.match(h.confirmations[0],/Переключить ветку/);
+ });
+ test('Отмена переключения и грязная папка не вызывают Git update',async()=>{
+ for(const dirty of [false,true]){
+  const h=harness({current:{...project,branch:'vibe/voice',dirty},confirm:dirty});h.seed();
+  await h.run('syncSources()');await h.get('updateProject').onclick();
+  assert.equal(h.calls.some(c=>c.name==='update_project'),false);
+ }
+ });
