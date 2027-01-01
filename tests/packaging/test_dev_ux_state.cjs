@@ -287,3 +287,17 @@ test('Экспорт не передаёт поля интерфейса и по
  assert.match(h.get('devReport').textContent,/report.json/);
  assert.equal(h.get('devExport').disabled,false);
 });
+
+test('Панель показывает время Cargo отдельно и сохраняет раскрытую ревизию',()=>{
+ const h=harness(async()=>{});
+ h.get('devPerformance').open=true;
+ assert.equal(h.run('captureDevUiState().performanceOpen'),true);
+ const row={sha,timestamp:1000,cargo:{compiled:1},stages:[{stage:'cargo.warm',durationMs:801,status:'ok'}]};
+ h.run('renderDevHistory('+JSON.stringify([row])+')');
+ const host=h.get('devRuns');
+ host.children[0].open=true;host.scrollTop=64;
+ h.run('renderDevHistory('+JSON.stringify([{...row,sha:nextSha,cargo:{compiled:0}},row])+')');
+ assert.equal(host.children[1].open,true);
+ assert.equal(host.scrollTop,64);
+ assert.match(h.get('devStats').textContent,/Последняя сборка Cargo · 801 мс · a{12}/);
+});
