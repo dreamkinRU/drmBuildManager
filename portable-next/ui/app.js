@@ -2,6 +2,105 @@ const $=id=>document.getElementById(id);
 const invoke=(name,args)=>window.__TAURI__.core.invoke(name,args);
 let devSnapshot=null,devBusy=false,devOperationMs=null,devPoll=0,devCssSha='',devStyleSheet=null,devBundleSha='',devReloadPending=false;
 const devSeenEvents=new Set();
+const DEV_UI_STATE_KEY='dbm.dev.ui-state.v1';
+const DEV_JOURNAL_KEY='dbm.dev.journal.v1';
+const DEV_POLL_MESSAGE_KEY='dbm.dev.last-poll-message.v1';
+function devStorageGet(key){try{return window.sessionStorage.getItem(key);}catch{return null;}}
+function devStorageSet(key,value){try{if(value===null)window.sessionStorage.removeItem(key);else window.sessionStorage.setItem(key,value);}catch{}}
+function captureDevUiState(){
+ const scrollOf=id=>{const el=$(id);return el?Math.round(el.scrollTop||0):0;};
+ const openOf=id=>{const el=$(id);return el?!!el.open:false;};
+ return {
+  schema:1,
+  savedAt:Date.now(),
+  devActive:devActive(),
+  devBranch:$('devBranch')?.value||'develop',
+  devNativeExe:$('devNativeExe')?.value||'',
+  workspace:$('workspace')?.value||'',
+  activeWorkspace:active?.workspace||'',
+  selectedProfile,
+  projectSearch:$('projectSearch')?.value||'',
+  revisionChoice:$('revisionChoice')?.value||'',
+  remoteTarget,
+  remoteWorkspace,
+  advancedVersionsOpen:openOf('advancedVersions'),
+  revisionHistoryOpen:openOf('revisionHistory'),
+  localChangesOpen:openOf('localChanges'),
+  devChangesOpen:openOf('devChanges'),
+  viewOverviewHidden:$('view-overview')?.hidden??false,
+  viewProjectsHidden:$('view-projects')?.hidden??false,
+  scrollDetails:scrollOf('details'),
+  scrollOverviewEvents:scrollOf('overviewEvents'),
+  scrollBuildLiveLog:scrollOf('buildLiveLog'),
+  scrollDevEvents:scrollOf('devEvents'),
+  scrollPage:Math.round(document.scrollingElement?.scrollTop||document.documentElement?.scrollTop||0),
+  journalEntries:journalEntries.slice(-200),
+  lastResult,
+  buildStartedAt,
+  buildFinishedAt,
+  building,
+  stepTimings:stepTimings.slice(-40),
+  buildCacheEvidence:{...buildCacheEvidence},
+  devOperationMs
+ };
+}
+function persistDevUiState(){
+ if(!devActive()&&!devSnapshot?.active)return;
+ const state=captureDevUiState();
+ devStorageSet(DEV_UI_STATE_KEY,JSON.stringify(state));
+ devStorageSet(DEV_JOURNAL_KEY,JSON.stringify(journalEntries.slice(-200)));
+}
+function readPersistedDevUiState(){
+ const raw=devStorageGet(DEV_UI_STATE_KEY);
+ if(!raw)return null;
+ try{
+  const state=JSON.parse(raw);
+  if(!state||state.schema!==1)return null;
+  return state;
+ }catch{return null;}
+}
+function clearPersistedDevUiState(){
+ devStorageSet(DEV_UI_STATE_KEY,null);
+}
+function restoreDevUiState(state){
+ if(!state||state.schema!==1)return;
+ if(state.devBranch&&$('devBranch'))$('devBranch').value=state.devBranch;
+ if(state.devNativeExe&&$('devNativeExe'))$('devNativeExe').value=state.devNativeExe;
+ if(state.workspace&&$('workspace'))$('workspace').value=state.workspace;
+ if(state.projectSearch&&$('projectSearch'))$('projectSearch').value=state.projectSearch;
+ if(state.advancedVersionsOpen!==undefined&&$('advancedVersions'))$('advancedVersions').open=state.advancedVersionsOpen;
+ if(state.revisionHistoryOpen!==undefined&&$('revisionHistory'))$('revisionHistory').open=state.revisionHistoryOpen;
+ if(state.localChangesOpen!==undefined&&$('localChanges'))$('localChanges').open=state.localChangesOpen;
+ if(state.devChangesOpen!==undefined&&$('devChanges'))$('devChanges').open=state.devChangesOpen;
+ if(Array.isArray(state.journalEntries)&&state.journalEntries.length){
+  for(const entry of state.journalEntries){
+   if(!journalEntries.some(existing=>existing.time===entry.time&&existing.message===entry.message)){
+    journalEntries.push(entry);
+   }
+  }
+  if(journalEntries.length>300)journalEntries.splice(0,journalEntries.length-300);
+  renderJournalEntries();
+ }
+ if(state.lastResult&&typeof state.lastResult==='string')lastResult=state.lastResult;
+ if(Number.isFinite(state.buildStartedAt))buildStartedAt=state.buildStartedAt;
+ if(Number.isFinite(state.buildFinishedAt))buildFinishedAt=state.buildFinishedAt;
+ if(Array.isArray(state.stepTimings))stepTimings=state.stepTimings.slice(-40);
+ if(state.buildCacheEvidence&&typeof state.buildCacheEvidence==='object')buildCacheEvidence={cached:state.buildCacheEvidence.cached||0,skipped:state.buildCacheEvidence.skipped||0};
+ if(Number.isFinite(state.devOperationMs))devOperationMs=state.devOperationMs;
+ if(state.remoteTarget&&typeof state.remoteTarget==='object'){remoteTarget=state.remoteTarget;remoteWorkspace=state.remoteWorkspace||'';}
+ requestAnimationFrame(()=>{
+  const scrollTo=(id,top)=>{const el=$(id);if(el&&Number.isFinite(top))el.scrollTop=top;};
+  scrollTo('details',state.scrollDetails);
+  scrollTo('overviewEvents',state.scrollOverviewEvents);
+  scrollTo('buildLiveLog',state.scrollBuildLiveLog);
+  scrollTo('devEvents',state.scrollDevEvents);
+  if(Number.isFinite(state.scrollPage)){
+   try{document.scrollingElement?.scrollTo?.({top:state.scrollPage});}catch{
+    if(document.documentElement)document.documentElement.scrollTop=state.scrollPage;
+   }
+  }
+ });
+}
 let remoteTarget=null,remoteWorkspace='',appRunning=false,releaseAvailable=false,settingsWrite=Promise.resolve();
 let clickStarted=0,measurement=null;
 let buildCacheEvidence={cached:0,skipped:0};const recentBuildOutcomes=[];
@@ -92,7 +191,24 @@ async function selectBuilder(){
   await show(project);await refreshFolders();navigate('projects');
  }catch(e){hint(String(e));log(String(e));}finally{lock(false);}
 }
-function log(message,eventTime=null){message=readableLogPaths(cleanCompilerOutput(message));if(!message)return;const line='['+(eventTime==null?stamp():new Date(eventTime*1000).toLocaleTimeString('ru-RU'))+'] '+message;const el=$('details');el.textContent=(el.textContent+'\n'+line).trim().slice(-90000);el.scrollTop=el.scrollHeight;const overview=$('overviewEvents');overview.textContent=el.textContent.split('\n').join('\n')||'Ожидание событий';overview.scrollTop=overview.scrollHeight;const live=$('buildLiveLog');live.textContent=(live.textContent+'\n'+line).trim().slice(-45000);live.scrollTop=live.scrollHeight;}
+const journalEntries=[];
+function renderJournalEntries(){
+ const text=journalEntries.map(entry=>entry.line).join('\n');
+ const el=$('details');if(el){el.textContent=text.slice(-90000);el.scrollTop=el.scrollHeight;}
+ const overview=$('overviewEvents');if(overview){overview.textContent=text||'Ожидание событий';overview.scrollTop=overview.scrollHeight;}
+ const live=$('buildLiveLog');if(live){live.textContent=text.slice(-45000);live.scrollTop=live.scrollHeight;}
+}
+function log(message,eventTime=null){
+ message=readableLogPaths(cleanCompilerOutput(message));
+ if(!message)return;
+ const line='['+(eventTime==null?stamp():new Date(eventTime*1000).toLocaleTimeString('ru-RU'))+'] '+message;
+ const entry={time:eventTime==null?Date.now():eventTime*1000,message,line};
+ const last=journalEntries[journalEntries.length-1];
+ if(last&&last.message===message&&eventTime==null)return;
+ journalEntries.push(entry);
+ if(journalEntries.length>300)journalEntries.splice(0,journalEntries.length-300);
+ renderJournalEntries();
+}
 function refreshBuildClock(){if(building&&buildStartedAt){const seconds=Math.floor((Date.now()-buildStartedAt)/1000);$('buildElapsed').textContent=Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else if(buildStartedAt){const seconds=Math.floor(((buildFinishedAt||Date.now())-buildStartedAt)/1000);$('buildElapsed').textContent=Math.floor(seconds/60)+' мин '+String(seconds%60).padStart(2,'0')+' сек';}else $('buildElapsed').textContent='—';}
 setInterval(refreshBuildClock,1000);
 function hint(message){$('hint').textContent=message;}
@@ -308,21 +424,57 @@ function isStudioOrigin(origin){
  const normalized=String(origin||'').trim().replace(/\/+$/,'').replace(/\.git$/i,'').replace(/\/+$/,'').toLowerCase();
  return ['https://github.com/dreamkinru/drmllmstudio','http://github.com/dreamkinru/drmllmstudio','ssh://git@github.com/dreamkinru/drmllmstudio','git@github.com:dreamkinru/drmllmstudio'].includes(normalized);
 }
+const DEV_PHASE_LABELS=Object.freeze({
+ stable:'Стабильный режим',
+ starting:'Запуск DEV',
+ updating:'Обнаружены изменения · загрузка',
+ building:'Компиляция',
+ restarting:'Ожидание безопасного перезапуска',
+ ready:'Актуально',
+ pending:'Ожидание',
+ failed:'Ошибка',
+ stopped:'Остановлен'
+});
+function devPhaseLabel(phase){return DEV_PHASE_LABELS[phase]||phase||'—';}
+function devLastCheckText(snap){
+ if(!snap?.operation)return '';
+ const match=String(snap.operation).match(/UNIX (\d+)/);
+ if(!match)return '';
+ return 'Последняя проверка GitHub: '+new Date(Number(match[1])*1000).toLocaleTimeString('ru-RU');
+}
+function renderDevCompact(snap,enabled){
+ const bar=$('devCompactBar');
+ if(!bar)return;
+ bar.hidden=!enabled;
+ if(!enabled)return;
+ const phase=snap?.phase||'stable';
+ bar.dataset.state=phase;
+ $('devCompactState').textContent=devPhaseLabel(phase);
+ $('devCompactSha').textContent=snap?.sha?snap.sha.slice(0,12):'—';
+ $('devCompactBranch').textContent=snap?.branch||'—';
+ const check=devLastCheckText(snap);
+ $('devCompactCheck').textContent=check||'';
+ $('devCompactCheck').hidden=!check;
+}
 function renderDev(){
  const snap=devSnapshot,enabled=devActive();
  $('devPanel').dataset.state=snap?.phase||'stable';
  document.documentElement.dataset.devMode=enabled?(snap.mode||'dev'):'stable';
  $('devModeBadge').textContent=enabled?(snap.canReturnStable?'DEV':'DEV · Stable host'):'Stable';
+ $('devModeBadge').dataset.state=snap?.phase||'stable';
  $('devToggle').textContent=devBusy?'DEV…':enabled?(snap.canReturnStable?'Вернуться к Stable':'Остановить DEV'):'DEV';
  $('devToggle').disabled=devBusy||building||updating||appUpdating||appRunning||(!enabled&&!active);
  $('devSwitch').hidden=!enabled;$('devSwitch').disabled=devBusy||!enabled||$('devBranch').value.trim()===(snap?.branch||'');
  $('devBranch').disabled=devBusy;
- $('devState').textContent=snap?((snap.project?snap.project+' · ':'')+(snap.phase||'—')):'Stable';
+ $('devState').textContent=snap?((snap.project?snap.project+' · ':'')+devPhaseLabel(snap.phase)):'Stable';
  const studio=isStudioOrigin(active?.origin);$('devNativeRow').hidden=!studio;$('devNativeExe').disabled=devBusy||enabled||!studio;
  $('devRevision').textContent=snap?.sha?(snap.sha+'\nRunning: '+(snap.runningSha||'—')+(snap.project==='drmLLMstudio'?'\nPublished: '+(snap.publishedSha||'—'):'')):'—';
  $('devVersion').textContent=snap?.sha?(formatCommitDate(snap.commitDate)+formatRevisionVersion(snap.version)):'—';
  $('devClassification').textContent=snap?(snap.classification+(snap.cacheHit?' · Core cache hit':' · кэш не использован')+' · compilations: '+(snap.compileCount??0)+' · publications: '+(snap.publicationCount??0)):'—';
  $('devOperation').textContent=(snap?.operation||'DEV не запущен. Stable и его данные не изменяются.').replace(/UNIX (\d+)/g,(_,seconds)=>new Date(Number(seconds)*1000).toLocaleTimeString('ru-RU'));
+ const lastCheck=devLastCheckText(snap);
+ $('devLastCheck').textContent=lastCheck;
+ $('devLastCheck').hidden=!lastCheck;
  $('devActions').textContent=(snap?.actions||[]).join('\n');
  $('devDuration').textContent=snap?.lastDurationMs!=null?'Последняя операция: '+snap.lastDurationMs+' мс':'';
  if(devOperationMs!=null)$('devDuration').textContent+=(snap?.lastDurationMs!=null?' · ':'')+'Отклик команды DEV: '+devOperationMs+' мс · цель ≤1000 мс, не физическая приёмка';
@@ -330,6 +482,7 @@ function renderDev(){
  $('devRecovery').hidden=!snap?.recovery;$('devRecovery').textContent=snap?.recovery||'';
  $('devChanges').hidden=!snap?.changedPaths?.length;displayRows('devChangeRows',snap?.changedPaths||[]);
  $('devEvents').textContent=(snap?.events||[]).slice(-20).map(event=>'['+new Date(event.timestamp*1000).toLocaleTimeString('ru-RU')+'] '+event.kind+' · '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':'')).join('\n')||'События DEV появятся после запуска.';
+ renderDevCompact(snap,enabled);
 }
 async function applyDevCss(snap){
  if(!snap.canReturnStable||snap.phase!=='ready'||snap.classification!=='frontend-css'||!snap.sha||devCssSha===snap.sha)return;
@@ -345,6 +498,7 @@ async function applyDevCss(snap){
 }
 async function requestDevBundle(snap){
  if(!snap.canReturnStable||snap.phase!=='ready'||!['frontend-js','frontend-html'].includes(snap.classification)||!snap.sha||window.__DBM_DEV_RUNTIME_SHA__===snap.sha||devBundleSha===snap.sha||devReloadPending||window.__DBM_DEV_FAILED_SHA__===snap.sha)return;
+ if(building||busy||updating||appUpdating||appRunning)return;
  devBundleSha=snap.sha;
  try{
   const bundle=await invoke('dev_frontend_bundle',{expectedSha:snap.sha});
@@ -352,9 +506,27 @@ async function requestDevBundle(snap){
   if(typeof DBMDevRuntime==='undefined')throw Error('DEV runtime недоступен');
   DBMDevRuntime.validateBundle(bundle,snap.sha);
   window.sessionStorage.setItem(DBMDevRuntime.pendingKey,JSON.stringify(bundle));
+  persistDevUiState();
   devReloadPending=true;log('Builder DEV: JS/HTML bundle проверен; frontend reload без Rust · '+snap.sha.slice(0,12));
   window.location.assign('?dev='+snap.sha);
  }catch(error){devBundleSha='';devReloadPending=false;if(devSnapshot)devSnapshot.recovery=String(error);log('DEV bundle не применён: '+String(error));renderDev();}
+}
+let devUpdateNoticeTimer=0;
+function showDevUpdateNotice(snap,previousSha){
+ const notice=$('devUpdateNotice');
+ if(!notice)return;
+ const changed=(snap.changedPaths||[]).slice(0,10);
+ const classification=snap.classification||'изменения';
+ notice.textContent='Обновление DEV · '+devPhaseLabel(snap.phase)+' · '+String(snap.sha||'').slice(0,12)+(previousSha&&previousSha!==snap.sha?' (было '+String(previousSha).slice(0,12)+')':'')+(changed.length?'\nИзменённые компоненты:\n'+changed.join('\n'):'');
+ notice.hidden=false;
+ clearTimeout(devUpdateNoticeTimer);
+ devUpdateNoticeTimer=setTimeout(()=>{notice.hidden=true;},8000);
+}
+function isRepetitivePollMessage(message){
+ const text=String(message||'');
+ if(/^Отслеживание GitHub · интервал \d+ с · последняя проверка UNIX \d+$/.test(text))return true;
+ if(/^GitHub poll: no change/.test(text))return true;
+ return false;
 }
 async function pollDev(){
  if(devBusy)return;
@@ -362,10 +534,16 @@ async function pollDev(){
  try{
   const snap=await invoke('dev_status');
   if(request!==devPoll)return;
+  const previousSha=previous?.sha||'';
   devSnapshot=snap;renderDev();
+  if(snap?.sha&&snap.sha!==previousSha&&previous&&snap.phase!=='stable'&&snap.phase!=='starting'){
+   showDevUpdateNotice(snap,previousSha);
+  }
   for(const event of (snap.events||[])){
    const key=[event.timestamp,event.kind,event.message].join('|');if(devSeenEvents.has(key))continue;
-   devSeenEvents.add(key);if(!previous)continue;log('DEV '+event.kind+': '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':''),event.timestamp);
+   devSeenEvents.add(key);if(!previous)continue;
+   if(isRepetitivePollMessage(event.message))continue;
+   log('DEV '+event.kind+': '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':''),event.timestamp);
   }
   await applyDevCss(snap);
   await requestDevBundle(snap);
@@ -656,13 +834,14 @@ $('repoTrigger').onclick=()=>{const panel=$('repoOptions');panel.hidden=!panel.h
 
 $('runBuild').onclick=()=>buildWithUpdate(true);$('showLogs').onclick=()=>navigate('journal');
 $('openResult').onclick=async()=>{if(!active)return;try{const path=await invoke('output_location',{workspace:active.workspace,profileId:selectedProfile});await invoke('open_output',{path});}catch(e){log(String(e));navigate('journal');}};
-$('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('details').textContent);}catch(e){log('Ошибка копирования: '+e);}};
-$('clear').onclick=()=>{$('details').textContent='';$('overviewEvents').textContent='';$('buildLiveLog').textContent='';};
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(journalEntries.map(entry=>entry.line).join('\n'));}catch(e){log('Ошибка копирования: '+e);}};
+$('clear').onclick=()=>{journalEntries.length=0;renderJournalEntries();};
 $('browseOutput').onclick=chooseOutput;$('saveSettings').onclick=saveSettings;
 $('theme').onchange=()=>{settings.theme=$('theme').value;applyTheme();};
 async function init(){
  lock(true);
  try{
+  const persistedState=readPersistedDevUiState();
   const loaded=await Promise.allSettled([invoke('list_projects'),invoke('load_settings'),invoke('runtime_info'),invoke('build_state'),invoke('app_version')]);
   if(loaded[0].status==='fulfilled')profiles=loaded[0].value;else log('Проекты: '+loaded[0].reason);
   if(loaded[1].status==='fulfilled')settings=loaded[1].value;else log('Настройки: '+loaded[1].reason);
@@ -671,6 +850,7 @@ async function init(){
   if(loaded[4].status==='fulfilled')$('footerVersion').textContent='v'+loaded[4].value;try{const seconds=await invoke('app_build_timestamp');if(seconds)$('footerVersion').textContent+=' · '+formatCommitDate(Number(seconds)*1000);}catch{}
   $('theme').value=settings.theme;$('output').value=settings.outputDirectory;$('closeOnSuccess').checked=settings.closeOnSuccess;$('nativeJobs').value=String(settings.nativeJobs||0);$('productionBuild').checked=!!settings.productionBuild;$('previewUpdates').checked=!!settings.previewUpdates;
   applyTheme();if(typeof window.innerWidth==='number'&&!settings.nativeJobs)await persistSettings({nativeJobs:2});syncInlineControls();await refreshFolders();
+  if(persistedState)restoreDevUiState(persistedState);
   const listen=window.__TAURI__.event?.listen;
   if(listen)await listen('builder-event',async({payload:e})=>{
    log(e.message);
@@ -690,9 +870,20 @@ async function init(){
    if(e.kind==='done'||e.kind==='error'){building=false;buildFinishedAt=Date.now();stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();if(e.kind==='error'){outputInfo=null;outputRequest++;outputError='Последняя сборка завершилась ошибкой';await reconcileBuildError();}else refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;if(e.kind==='done')$('overviewProgress').style.width='100%';navigate('build');recordBuildOutcome(lastResult);render();void refreshPersistedBuildHistory();}
   });
   render();navigate('overview');if(profiles.length&&!building){
-   const last=remembered('dbm.lastWorkspace.v1');
+   const persistedWorkspace=persistedState?.activeWorkspace||'';
+   const last=persistedWorkspace||remembered('dbm.lastWorkspace.v1');
    const restored=last==='@none'?null:last?profiles.find(p=>sameWorkspace(p.workspace,last)):profiles[0];
-   if(restored){lock(false);await loadProject(restored.workspace);navigate('overview');}
+   if(restored){lock(false);await loadProject(restored.workspace);navigate('overview');
+    if(persistedState?.selectedProfile){
+     const profileExists=availableProfiles.some(p=>p.id===persistedState.selectedProfile);
+     if(profileExists){selectedProfile=persistedState.selectedProfile;syncProfileSelectors();render();}
+    }
+    if(persistedState?.revisionChoice&&$('revisionChoice')){
+     const option=[...$('revisionChoice').options].find(o=>o.value===persistedState.revisionChoice);
+     if(option)$('revisionChoice').value=persistedState.revisionChoice;
+    }
+    clearPersistedDevUiState();
+   }
    else if(last!=='@none')hint('Последний выбранный проект недоступен. Выберите исходную папку явно.');
   }
   if(loaded[0].status==='fulfilled'&&loaded[1].status==='fulfilled'&&loaded[4].status==='fulfilled')await invoke('update_boot_ready');
