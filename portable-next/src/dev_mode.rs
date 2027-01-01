@@ -1405,11 +1405,14 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         Ok((finished,counts))
     });
     let mut next_probe = started + POLL_INTERVAL;
+    let (mut queue_polls,mut queued_revisions)=(0u32,0u32);
     let status = loop {
         for line in progress_rx.try_iter().take(128) { record(app, inner, session, generation, "build", line, None); }
         if std::time::Instant::now() >= next_probe {
             let probe_started = std::time::Instant::now();
             let queued = queue_remote_revision(app, inner, session, generation, &revision.sha, cancel);
+            queue_polls+=1;
+            if matches!(&queued,Ok(true)) { queued_revisions+=1; }
             next_probe = std::time::Instant::now() + POLL_INTERVAL;
             record_stage(inner, generation, "git.queue", &revision.sha, if queued.is_ok() { "ok" } else { "error" }, probe_started, None);
             if let Err(error) = queued {
@@ -1428,7 +1431,8 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     #[cfg(windows)]
     drop(_owned_job);
     let out_result = out.join().map_err(|_| "Core stdout reader panicked".to_string())?;
-    let err_result = err.join().map_err(|_| "Core stderr reader panicked".to_string())?;
+    let mut err_result = err.join().map_err(|_| "Core stderr reader panicked".to_string())?;
+    if let Ok((_,counts))=&mut err_result {counts.set_queue(queue_polls,queued_revisions);}
     for line in progress_rx.try_iter() { record(app, inner, session, generation, "build", line, None); }
     // stderr closes with Cargo even while the worker is waiting on a Git poll.
     let cargo_ms=err_result.as_ref().map(|(end,_)|end.duration_since(cargo_start)).unwrap_or_else(|_|cargo_start.elapsed()).as_millis() as u64;

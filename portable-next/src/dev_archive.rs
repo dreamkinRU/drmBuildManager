@@ -78,11 +78,23 @@ pub(crate) struct Update {
 #[derive(Serialize,Deserialize,Clone,Debug,Default)]
 #[serde(rename_all="camelCase")]
 pub(crate) struct CargoCounts {
+    #[serde(default)]
+    queue_polls: u32,
+    #[serde(default)]
+    queued_revisions: u32,
+    #[serde(default)]
+    coalesced_revisions: u32,
     compiled: u32,
     warning_lines: u32,
     error_lines: u32,
 }
 impl CargoCounts {
+    pub(crate) fn set_queue(&mut self, polls:u32, accepted:u32) {
+        self.queue_polls=polls;
+        self.queued_revisions=accepted;
+        self.coalesced_revisions=accepted.saturating_sub(1);
+    }
+
     pub(crate) fn observe(&mut self, line:&str) {
         if line.starts_with("Compiling ") { self.compiled+=1; }
         if line.starts_with("warning:") || line.starts_with("warning[") { self.warning_lines+=1; }
@@ -183,7 +195,18 @@ mod tests {
     fn only_diagnostic_counts_survive() {
         let mut counts=CargoCounts::default();
         for line in ["Compiling private-package","warning: my-secret","error[E0401]: private-path"] {counts.observe(line);}
-        assert_eq!(json!(counts),json!({"compiled":1,"warningLines":1,"errorLines":1}));
+        counts.set_queue(5,2);
+        assert_eq!(json!(counts),json!({"compiled":1,"warningLines":1,"errorLines":1,
+            "queuePolls":5,"queuedRevisions":2,"coalescedRevisions":1}));
+    }
+    #[test]
+    fn old_counts_and_single_offer_have_no_replacements() {
+        let mut counts: CargoCounts=serde_json::from_value(json!({"compiled":1,"warningLines":0,"errorLines":0})).unwrap();
+        assert_eq!(counts.queue_polls,0);
+        counts.set_queue(3,1);
+        assert_eq!(counts.coalesced_revisions,0);
+        counts.set_queue(3,0);
+        assert_eq!(counts.coalesced_revisions,0);
     }
     #[test]
     fn bounded_and_filtered() {
