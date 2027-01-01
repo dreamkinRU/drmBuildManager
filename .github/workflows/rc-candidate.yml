@@ -1,0 +1,135 @@
+name: RC immutable candidate
+on:
+  workflow_dispatch:
+    inputs:
+      release_command:
+        description: 'Точная команда владельца: Готовим релиз'
+        required: true
+        type: string
+      cycle_id:
+        description: 'Уникальный идентификатор цикла RC'
+        required: true
+        type: string
+      source_sha:
+        description: 'Полный SHA кандидата Fast и Production'
+        required: true
+        type: string
+      version:
+        description: 'Версия кандидата x.y.z'
+        required: true
+        type: string
+      fast_run_id:
+        description: 'Успешный manual run portable-next.yml того же SHA'
+        required: true
+        type: string
+      production_run_id:
+        description: 'Успешный manual run studio-production.yml того же SHA'
+        required: true
+        type: string
+      production_artifact_id:
+        description: 'Точный ID builder-preview-update-SHA из Production run'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rc-builder-${{ inputs.cycle_id }}
+  cancel-in-progress: false
+
+jobs:
+  rc:
+    name: RC / verify once and package immutable artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DRM_SOURCE_SHA: ${{ inputs.source_sha }}
+      DRM_CYCLE_ID: ${{ inputs.cycle_id }}
+      DRM_VERSION: ${{ inputs.version }}
+      DRM_FAST_RUN_ID: ${{ inputs.fast_run_id }}
+      DRM_PRODUCTION_RUN_ID: ${{ inputs.production_run_id }}
+      DRM_PRODUCTION_ARTIFACT_ID: ${{ inputs.production_artifact_id }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify owner command and RC route
+        env:
+          DRM_ACTOR: ${{ github.actor }}
+          DRM_OWNER: ${{ github.repository_owner }}
+          DRM_REF: ${{ github.ref }}
+          DRM_RELEASE_COMMAND: ${{ inputs.release_command }}
+        run: python tools/release/rc_release.py authorize --actor "$DRM_ACTOR" --owner "$DRM_OWNER" --ref "$DRM_REF" --release-command "$DRM_RELEASE_COMMAND" --stage rc
+      - name: Resolve candidate tree and recipe identities
+        id: identity
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$DRM_SOURCE_SHA"
+          test "$(git rev-parse "${DRM_SOURCE_SHA}^{commit}")" = "$DRM_SOURCE_SHA"
+          echo "tree=$(git rev-parse "${DRM_SOURCE_SHA}^{tree}")" >> "$GITHUB_OUTPUT"
+          echo "recipe=$(git rev-parse "${DRM_SOURCE_SHA}:.github/workflows/studio-production.yml")" >> "$GITHUB_OUTPUT"
+          echo "environment=$(git rev-parse "${DRM_SOURCE_SHA}:.github/actions/dbm-cache/action.yml")" >> "$GITHUB_OUTPUT"
+      - name: Verify Fast and native gates
+        run: |
+          python tools/release/rc_release.py verify-run \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$DRM_FAST_RUN_ID" \
+            --workflow .github/workflows/portable-next.yml \
+            --source-sha "$DRM_SOURCE_SHA" \
+            --owner "$GITHUB_REPOSITORY_OWNER" \
+            --job fast \
+            --step 'Verify Builder before packaging' \
+            --step 'Test native build engine and process supervisor' \
+            --step 'Capture real GUI build, launch, event log and filled native window' \
+            --gate fast \
+            --gate native \
+            --output fast-proof.json
+      - name: Verify Production and profile gates
+        run: |
+          python tools/release/rc_release.py verify-run \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$DRM_PRODUCTION_RUN_ID" \
+            --workflow .github/workflows/studio-production.yml \
+            --source-sha "$DRM_SOURCE_SHA" \
+            --owner "$GITHUB_REPOSITORY_OWNER" \
+            --job portable \
+            --step 'Verify five sequential production acceptance gates' \
+            --step 'Native GUI import and launch Studio Preview 745' \
+            --gate production \
+            --gate profile \
+            --artifact "$DRM_PRODUCTION_ARTIFACT_ID:builder-preview-update-${DRM_SOURCE_SHA}" \
+            --output production-proof.json
+      - name: Download the single accepted Production artifact
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.production_run_id }}
+          artifact-id: ${{ inputs.production_artifact_id }}
+          path: rc-input
+      - name: Create immutable RC manifest
+        run: |
+          set -euo pipefail
+          python tools/release/rc_release.py manifest \
+            --root rc-input \
+            --project drmBuildManager \
+            --cycle-id "$DRM_CYCLE_ID" \
+            --source-sha "$DRM_SOURCE_SHA" \
+            --tree-sha "${{ steps.identity.outputs.tree }}" \
+            --version "$DRM_VERSION" \
+            --recipe .github/workflows/studio-production.yml \
+            --recipe-sha "${{ steps.identity.outputs.recipe }}" \
+            --environment-recipe .github/actions/dbm-cache/action.yml \
+            --environment-recipe-sha "${{ steps.identity.outputs.environment }}" \
+            --proof fast-proof.json \
+            --proof production-proof.json | tee rc-manifest-result.json
+          cat rc-manifest-result.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload immutable RC artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: rc-${{ inputs.cycle_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: rc-input/
+          if-no-files-found: error
+          retention-days: 30

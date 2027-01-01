@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("rc_release", ROOT / "tools" / "release" / "rc_release.py")
+assert SPEC and SPEC.loader
+rc = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(rc)
+
+REPO = "dreamkinRU/drmBuildManager"
+OWNER = "dreamkinRU"
+SOURCE = "a" * 40
+DISPATCH = "b" * 40
+TREE = "c" * 40
+RECIPE = "d" * 40
+ENVIRONMENT = "e" * 40
+DIGEST = "sha256:" + "1" * 64
+
+
+def write_json(path: Path, value: object) -> None:
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def proof(source: str, gates: list[str]) -> dict[str, object]:
+    return {
+        "status": "PASS",
+        "source_sha": source,
+        "gates": gates,
+        "run": {"id": 10, "attempt": 1, "workflow": "production"},
+        "jobs": [],
+        "artifacts": [],
+    }
+
+
+def manifest_args(root: Path, proofs: list[Path], version: str = "0.2.0") -> argparse.Namespace:
+    return argparse.Namespace(
+        root=root,
+        project="drmBuildManager",
+        cycle_id="cycle-1",
+        source_sha=SOURCE,
+        tree_sha=TREE,
+        version=version,
+        recipe=".github/workflows/studio-production.yml",
+        recipe_sha=RECIPE,
+        environment_recipe=".github/actions/dbm-cache/action.yml",
+        environment_recipe_sha=ENVIRONMENT,
+        proof=[str(path) for path in proofs],
+    )
+
+
+def plan_args(candidate: Path, baseline: Path, before: Path, after: Path, output: Path, manifest_sha: str, baseline_sha: str, baseline_version: str = "0.1.0") -> argparse.Namespace:
+    return argparse.Namespace(
+        candidate_root=candidate,
+        project="drmBuildManager",
+        cycle_id="cycle-1",
+        source_sha=SOURCE,
+        version="0.2.0",
+        manifest_sha256=manifest_sha,
+        baseline_root=baseline,
+        baseline_before=before,
+        baseline_after=after,
+        baseline_id=99,
+        baseline_tag="latest",
+        baseline_version=baseline_version,
+        baseline_manifest="update.json",
+        baseline_manifest_sha256=baseline_sha,
+        output=output,
+    )
+
+
+class RouteTests(unittest.TestCase):
+    def test_changed_scope_routes(self):
+        self.assertEqual(rc.classify_paths(["docs/DEV_RC_STABLE.md"])["route"], "docs")
+        self.assertEqual(rc.classify_paths([".github/workflows/rc-candidate.yml", "tools/release/rc_release.py"])["route"], "ci")
+        self.assertEqual(rc.classify_paths(["portable-next/src/app.rs"])["route"], "product")
+        mixed = rc.classify_paths(["docs/DEV_RC_STABLE.md", "portable-next/src/app.rs"])
+        self.assertEqual(mixed["route"], "mixed")
+        self.assertTrue(mixed["heavy_required"])
+
+    def test_owner_command_and_stage_are_exact(self):
+        rc.authorize(OWNER, OWNER, "refs/heads/feature/dev-rc", rc.RELEASE_COMMAND, "rc")
+        rc.authorize(OWNER, OWNER, "refs/heads/develop", rc.RELEASE_COMMAND, "stable")
+        for actor, ref, command, stage in (
+            ("other", "refs/heads/develop", rc.RELEASE_COMMAND, "rc"),
+            (OWNER, "refs/heads/main", rc.RELEASE_COMMAND, "rc"),
+            (OWNER, "refs/heads/main", rc.RELEASE_COMMAND, "stable"),
+            (OWNER, "refs/heads/develop", "ready", "rc"),
+        ):
+            with self.subTest(actor=actor, ref=ref, command=command, stage=stage), self.assertRaises(rc.ReleaseError):
+                rc.authorize(actor, OWNER, ref, command, stage)
+
+    def test_unsafe_paths_are_rejected(self):
+        for value in ("../outside", "/absolute", "C:/outside", "dir\\outside"):
+            with self.subTest(value=value), self.assertRaises(rc.ReleaseError):
+                rc.safe_path(value)
+
+
+class ProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.run = {
+            "id": 11,
+            "run_attempt": 1,
+            "html_url": "https://example.invalid/run/11",
+            "status": "completed",
+            "conclusion": "success",
+            "event": "workflow_dispatch",
+            "head_sha": SOURCE,
+            "path": ".github/workflows/portable-next.yml@main",
+            "head_repository": {"full_name": REPO},
+            "actor": {"login": OWNER},
+        }
+        self.jobs = [{
+            "id": 21,
+            "name": "fast",
+            "conclusion": "success",
+            "labels": ["windows-latest"],
+            "runner_name": "runner-1",
+            "steps": [{"name": "Workspace tests", "conclusion": "success", "number": 4}],
+        }]
+        self.artifacts = [{
+            "id": 31,
+            "name": "builder-preview-update-" + SOURCE,
+            "expired": False,
+            "size_in_bytes": 10,
+            "digest": DIGEST,
+            "workflow_run": {"id": 11, "head_sha": SOURCE},
+        }]
+
+    def evaluate(self, expected_digests: list[str] | None = None):
+        return rc.evaluate_run(
+            self.run,
+            self.jobs,
+            self.artifacts,
+            ".github/workflows/portable-next.yml",
+            SOURCE,
+            OWNER,
+            REPO,
+            "fast",
+            ["Workspace tests"],
+            ["fast", "native"],
+            [(31, "builder-preview-update-" + SOURCE)],
+            expected_digests or [],
+        )
+
+    def test_exact_manual_run_and_artifact_pass(self):
+        result = self.evaluate([DIGEST])
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["artifacts"][0]["digest"], DIGEST)
+
+    def test_wrong_sha_event_actor_step_and_digest_fail_closed(self):
+        self.run["head_sha"] = DISPATCH
+        with self.assertRaises(rc.ReleaseError):
+            self.evaluate()
+        self.run["head_sha"] = SOURCE
+        self.run["event"] = "push"
+        with self.assertRaises(rc.ReleaseError):
+            self.evaluate()
+        self.run["event"] = "workflow_dispatch"
+        self.jobs[0]["steps"][0]["conclusion"] = "skipped"
+        with self.assertRaises(rc.ReleaseError):
+            self.evaluate()
+        self.jobs[0]["steps"][0]["conclusion"] = "success"
+        with self.assertRaises(rc.ReleaseError):
+            self.evaluate(["sha256:" + "2" * 64])
+
+    def test_every_matching_matrix_job_must_pass(self):
+        self.jobs.append({
+            "id": 22,
+            "name": "fast (secondary)",
+            "conclusion": "skipped",
+            "steps": [{"name": "Workspace tests", "conclusion": "success", "number": 4}],
+        })
+        with self.assertRaises(rc.ReleaseError):
+            self.evaluate()
+
+
+class ManifestTests(unittest.TestCase):
+    def make_candidate(self, root: Path, version: str = "0.2.0") -> str:
+        payload = root / "candidate"
+        payload.mkdir()
+        (payload / "drmbuildmanager.exe").write_bytes(b"candidate-exe")
+        write_json(payload / "update.json", {"version": version, "sourceSha": SOURCE})
+        fast = root / "fast.json"
+        production = root / "production.json"
+        write_json(fast, proof(SOURCE, ["fast", "native"]))
+        write_json(production, proof(SOURCE, ["production", "profile"]))
+        result = rc.create_manifest(manifest_args(payload, [fast, production], version))
+        return result["manifest_sha256"]
+
+    def test_manifest_roundtrip_and_tamper_detection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest_sha = self.make_candidate(root)
+            candidate = root / "candidate"
+            manifest = rc.verify_manifest(candidate, manifest_sha, "drmBuildManager", "cycle-1", SOURCE, "0.2.0")
+            self.assertEqual(manifest["channel"], "RC")
+            self.assertEqual(manifest["compilation"], "EXACTLY_ONCE_IN_PRODUCTION")
+            (candidate / "drmbuildmanager.exe").write_bytes(b"tampered")
+            with self.assertRaises(rc.ReleaseError):
+                rc.verify_manifest(candidate, manifest_sha, "drmBuildManager", "cycle-1", SOURCE, "0.2.0")
+
+    def test_extra_file_and_missing_gate_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest_sha = self.make_candidate(root)
+            candidate = root / "candidate"
+            (candidate / "extra.dll").write_bytes(b"extra")
+            with self.assertRaises(rc.ReleaseError):
+                rc.verify_manifest(candidate, manifest_sha, "drmBuildManager", "cycle-1", SOURCE, "0.2.0")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = root / "candidate"
+            payload.mkdir()
+            (payload / "app.exe").write_bytes(b"app")
+            incomplete = root / "incomplete.json"
+            write_json(incomplete, proof(SOURCE, ["fast"]))
+            with self.assertRaises(rc.ReleaseError):
+                rc.create_manifest(manifest_args(payload, [incomplete]))
+
+    def test_symlink_artifact_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = root / "payload"
+            payload.mkdir()
+            (payload / "app.exe").write_bytes(b"app")
+            link = root / "link"
+            link.symlink_to(payload, target_is_directory=True)
+            fast = root / "fast.json"
+            production = root / "production.json"
+            write_json(fast, proof(SOURCE, ["fast", "native"]))
+            write_json(production, proof(SOURCE, ["production", "profile"]))
+            with self.assertRaises(rc.ReleaseError):
+                rc.create_manifest(manifest_args(link, [fast, production]))
+
+    def test_stable_plan_preserves_hashes_and_rolls_back_without_network(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest_sha = self.make_candidate(root)
+            baseline = root / "baseline"
+            baseline.mkdir()
+            (baseline / "drmbuildmanager.exe").write_bytes(b"baseline-exe")
+            write_json(baseline / "update.json", {"version": "0.1.0"})
+            baseline_sha = rc.digest(baseline / "update.json")
+            metadata = {"id": 99, "draft": False, "prerelease": False, "tag_name": "latest"}
+            before = root / "before.json"
+            after = root / "after.json"
+            write_json(before, metadata)
+            write_json(after, metadata)
+            output = root / "plan.json"
+            plan = rc.create_plan(plan_args(root / "candidate", baseline, before, after, output, manifest_sha, baseline_sha))
+            self.assertEqual(plan["status"], "DRY_RUN_PASS")
+            self.assertTrue(plan["zero_rebuild"])
+            self.assertTrue(plan["same_sha256"])
+            self.assertEqual(plan["network_writes"], 0)
+            self.assertEqual(plan["publication"], "NOT_RUN_DRY_RUN_ONLY")
+            self.assertEqual(plan["rollback"]["status"], "PASS")
+            candidate_hash = hashlib.sha256((root / "candidate" / "drmbuildmanager.exe").read_bytes()).hexdigest()
+            self.assertEqual(plan["candidate_sha256"]["drmbuildmanager.exe"], candidate_hash)
+            write_json(after, dict(metadata, id=100))
+            with self.assertRaises(rc.ReleaseError):
+                rc.create_plan(plan_args(root / "candidate", baseline, before, after, output, manifest_sha, baseline_sha))
+
+    def test_stable_downgrade_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest_sha = self.make_candidate(root)
+            baseline = root / "baseline"
+            baseline.mkdir()
+            (baseline / "drmbuildmanager.exe").write_bytes(b"baseline-exe")
+            write_json(baseline / "update.json", {"version": "0.3.0"})
+            baseline_sha = rc.digest(baseline / "update.json")
+            metadata = {"id": 99, "draft": False, "prerelease": False, "tag_name": "latest"}
+            before = root / "before.json"
+            after = root / "after.json"
+            write_json(before, metadata)
+            write_json(after, metadata)
+            with self.assertRaises(rc.ReleaseError):
+                rc.create_plan(plan_args(root / "candidate", baseline, before, after, root / "plan.json", manifest_sha, baseline_sha, "0.3.0"))
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_dev_is_cheap_and_cancels_superseded_pr_checks(self):
+        text = (ROOT / ".github" / "workflows" / "dev-candidate.yml").read_text(encoding="utf-8")
+        self.assertIn("- develop", text)
+        self.assertIn("- 'feature/**'", text)
+        self.assertIn("cancel-in-progress: true", text)
+        self.assertIn("dev-check", text)
+        for forbidden in ("cargo build", "cargo test", "cargo nextest", "npm ci", "gh release create"):
+            self.assertNotIn(forbidden, text)
+
+    def test_rc_reuses_one_production_artifact_and_stable_never_publishes(self):
+        candidate = (ROOT / ".github" / "workflows" / "rc-candidate.yml").read_text(encoding="utf-8")
+        stable = (ROOT / ".github" / "workflows" / "stable-promotion.yml").read_text(encoding="utf-8")
+        self.assertEqual(candidate.count("actions/download-artifact@"), 1)
+        self.assertIn("Create immutable RC manifest", candidate)
+        self.assertIn("--gate fast", candidate)
+        self.assertIn("--gate native", candidate)
+        self.assertIn("--gate production", candidate)
+        self.assertIn("--gate profile", candidate)
+        for text in (candidate, stable):
+            self.assertIn("workflow_dispatch:", text)
+            self.assertIn("release_command:", text)
+            for forbidden in ("cargo build", "cargo test", "npm ci", "gh release create", "gh release edit", "gh release upload", "contents: write"):
+                self.assertNotIn(forbidden, text)
+        self.assertIn("--expected-artifact-digest", stable)
+        self.assertIn("rc_release.py plan", stable)
+        self.assertIn("baseline-after.json", stable)
+
+    def test_legacy_mutation_routes_and_broad_compiled_fallbacks_are_disabled(self):
+        protected = (ROOT / ".github" / "workflows" / "protected-preview.yml").read_text(encoding="utf-8")
+        self.assertIn("if: false && inputs.operation == 'publish'", protected)
+        self.assertIn("if: false && inputs.operation == 'recover'", protected)
+        production = (ROOT / ".github" / "workflows" / "studio-production.yml").read_text(encoding="utf-8")
+        self.assertNotIn("studio-compiled-compact-vulkan-v6-", production)
+        self.assertIn("cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}", production)
+        modular = (ROOT / ".github" / "workflows" / "local-modular.yml").read_text(encoding="utf-8")
+        self.assertNotIn("components-${{ steps.studio.outputs.prefix }}", modular)
+
+
+if __name__ == "__main__":
+    unittest.main()
