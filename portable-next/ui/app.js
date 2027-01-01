@@ -361,9 +361,9 @@ async function pollDev(){
   const snap=await invoke('dev_status');
   if(request!==devPoll)return;
   devSnapshot=snap;renderDev();
-  for(const event of (snap.events||[]).slice(previous?-20:-5)){
+  for(const event of (snap.events||[])){
    const key=[event.timestamp,event.kind,event.message].join('|');if(devSeenEvents.has(key))continue;
-   devSeenEvents.add(key);log('DEV '+event.kind+': '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':''));
+   devSeenEvents.add(key);if(!previous)continue;log('DEV '+event.kind+': '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':''));
   }
   await applyDevCss(snap);
   await requestDevBundle(snap);
@@ -714,7 +714,7 @@ async function refreshProfiles(preferredProfile=''){
   const all=await invoke('list_build_profiles',{workspace});if(active!==snapshot||request!==profileRequest)return;
   availableProfiles=all;selectedProfile=all.find(p=>p.compatible&&p.id===preferredProfile)?.id||all.find(p=>p.compatible&&!p.id.startsWith('drmllmstudio-history')&&p.id!=='drmllmstudio-historical')?.id||'';
   const resolutionIssue=all.find(p=>p.resolutionError);
-  profileError=selectedProfile?'':resolutionIssue?.resolutionError||(all.length?('Нет профиля для локального SHA '+active.sha.slice(0,12)+'. Исторические профили не меняют исходники. Нажмите «Проверить новые ревизии» для получения проверенного профиля Studio.'):'Профили не найдены рядом с EXE.');
+  profileError=selectedProfile?'':resolutionIssue?.resolutionError||(all.length?('Нет профиля для локального SHA '+active.sha.slice(0,12)+'. Исторические профили не меняют исходники. '+(isStudioOrigin(active.origin)?'Нажмите «Проверить новые ревизии» для получения проверенного профиля Studio.':'Для Live DEV используйте кнопку DEV.')):'Профили не найдены рядом с EXE.');
  }catch(e){if(active===snapshot&&request===profileRequest){availableProfiles=[];selectedProfile='';profileError=String(e);log('Профили: '+profileError);}else return;}
  render();
  if(selectedProfile){hint('Профиль совместим с SHA '+active.sha.slice(0,12)+'.');await refreshOutput();}
