@@ -1,6 +1,7 @@
 name: Studio production acceptance
 on:
   pull_request:
+    branches-ignore: [develop, 'feature/**']
     types: [labeled, synchronize, reopened]
   workflow_dispatch:
     inputs:

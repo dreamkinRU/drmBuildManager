@@ -1,6 +1,7 @@
 name: Local modular graph acceptance
 on:
   pull_request:
+    branches-ignore: [develop, 'feature/**']
     paths:
       - 'profiles/drmllmstudio-modular-local/**'
       - 'profiles/drmllmstudio-stable-037/**'

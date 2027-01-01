@@ -1,5 +1,13 @@
 # drmBuildManager — Product First
 
+## DEV → RC → Stable · 1 января 2027
+
+[Общий план и задачи двух групп](docs/DEV_RC_STABLE.md) · [Запуск DEV](docs/DEV_LIVE.md)
+
+Первый этап даёт локальное получение develop и feature/* в отдельную папку, просмотр разметки Builder и запуск интерфейса Studio. Следующие задачи — встроить управление в Builder и перевести Stable Promotion на проверенный RC без промежуточного публичного выпуска.
+
+Сведения о Preview ниже относятся к прежнему процессу. История и файлы опубликованных версий сохраняются.
+
 ## Build & Cache Intelligence · 31.12.2026
 
 01.01.2027: Legacy opt-in принят на HEAD 55d8f903 ([Production PASS](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53034402171), gates 5/5). Новый кандидат уточняет компонентные зависимости, защищает receipts при Production и собирает сопоставимую статистику sccache; его Windows CI и физическая приёмка ещё не пройдены. См. подробный план.

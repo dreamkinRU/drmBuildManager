@@ -1,6 +1,7 @@
 name: Native compiler cache probe
 on:
   pull_request:
+    branches-ignore: [develop, 'feature/**']
     paths:
       - '.github/workflows/native-compiler-cache.yml'
       - 'tools/performance/native_compiler_cache.py'

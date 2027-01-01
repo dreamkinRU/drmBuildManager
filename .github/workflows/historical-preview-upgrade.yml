@@ -1,6 +1,7 @@
 name: Historical Builder Preview upgrade
 on:
   pull_request:
+    branches-ignore: [develop, 'feature/**']
     types: [synchronize, opened, reopened]
     paths:
       - '.github/workflows/historical-preview-upgrade.yml'

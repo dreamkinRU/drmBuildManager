@@ -1,6 +1,7 @@
 name: Builder fast checks and regression
 on:
   pull_request:
+    branches-ignore: [develop, 'feature/**']
     paths:
       - 'portable-next/**'
       - 'profiles/**'
