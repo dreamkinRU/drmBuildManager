@@ -301,3 +301,13 @@ test('Панель показывает время Cargo отдельно и с�
  assert.equal(host.scrollTop,64);
  assert.match(h.get('devStats').textContent,/Последняя сборка Cargo · 801 мс · a{12}/);
 });
+
+test('Очередь относится к конкретной сборке. Старые записи не имитируют замеры',()=>{
+ const h=harness(async()=>{});
+ const row={sha,timestamp:1000,cargo:{compiled:1,warningLines:0,errorLines:0},stages:[{stage:'cargo.warm',durationMs:801,status:'ok'}]};
+ const newer={...row,sha:nextSha,cargo:{...row.cargo,queuePolls:4,queuedRevisions:2,coalescedRevisions:1}};
+ h.run('renderDevHistory('+JSON.stringify([newer,row])+')');
+ const [measured,legacy]=h.get('devRuns').children;
+ assert.match(measured.children[2].textContent,/Опросов во время сборки 4 · новых ревизий в очереди 2 · заменено более свежими 1/);
+ assert.equal(legacy.children.some(c=>c.className==='dev-queue-result'),false);
+});
