@@ -322,7 +322,7 @@ function renderDev(){
  $('devRevision').textContent=snap?.sha?(snap.sha+'\nRunning: '+(snap.runningSha||'—')+(snap.project==='drmLLMstudio'?'\nPublished: '+(snap.publishedSha||'—'):'')):'—';
  $('devVersion').textContent=snap?.sha?(formatCommitDate(snap.commitDate)+formatRevisionVersion(snap.version)):'—';
  $('devClassification').textContent=snap?(snap.classification+(snap.cacheHit?' · Core cache hit':' · кэш не использован')+' · compilations: '+(snap.compileCount??0)+' · publications: '+(snap.publicationCount??0)):'—';
- $('devOperation').textContent=snap?.operation||'DEV не запущен. Stable и его данные не изменяются.';
+ $('devOperation').textContent=(snap?.operation||'DEV не запущен. Stable и его данные не изменяются.').replace(/UNIX (\d+)/g,(_,seconds)=>new Date(Number(seconds)*1000).toLocaleTimeString('ru-RU'));
  $('devActions').textContent=(snap?.actions||[]).join('\n');
  $('devDuration').textContent=snap?.lastDurationMs!=null?'Последняя операция: '+snap.lastDurationMs+' мс':'';
  if(devOperationMs!=null)$('devDuration').textContent+=(snap?.lastDurationMs!=null?' · ':'')+'Отклик команды DEV: '+devOperationMs+' мс · цель ≤1000 мс, не физическая приёмка';
