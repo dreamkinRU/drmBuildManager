@@ -59,6 +59,7 @@ function renderDevHistory(rows){
   const details=document.createElement('details'),label=document.createElement('summary');
   details.dataset.sha=row.sha;details.open=expanded.has(row.sha);
   const error=row.stages.find(s=>s.status==='error');
+  details.dataset.result=error?'error':'ok';
   const cargo=row.stages.find(s=>s.stage==='cargo.warm'||s.stage==='cargo.cold');
   const total=row.stages.find(s=>s.stage==='revision.total');
   const hit=row.stages.some(s=>s.stage.startsWith('cache.')&&s.cacheHit&&s.status==='ok');
@@ -70,6 +71,12 @@ function renderDevHistory(rows){
    const el=document.createElement('div');
    el.textContent='Компиляций '+row.cargo.compiled+' · строк предупреждений '+row.cargo.warningLines+' · строк ошибок '+row.cargo.errorLines;
    details.append(el);
+   if(row.cargo.queuePolls>0){
+    const queue=document.createElement('div');
+    queue.className='dev-queue-result';
+    queue.textContent='Опросов во время сборки '+row.cargo.queuePolls+' · новых ревизий в очереди '+row.cargo.queuedRevisions+' · заменено более свежими '+row.cargo.coalescedRevisions;
+    details.append(queue);
+   }
   }
   for(const s of row.stages){
    const el=document.createElement('div');
