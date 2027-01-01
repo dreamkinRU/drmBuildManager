@@ -66,13 +66,20 @@ const DBMDevRuntime = (() => {
     }
     const sheet = new window.CSSStyleSheet();
     sheet.replaceSync(bundle.css);
+    if (!sheet.cssRules.length) throw new Error('DEV CSS не содержит применимых правил');
     document.title = parsed.title;
     document.head.innerHTML = parsed.head.innerHTML;
     document.body.innerHTML = parsed.body.innerHTML;
     document.documentElement.lang = parsed.documentElement.lang || 'ru';
     document.adoptedStyleSheets = [sheet];
-    await window.__TAURI__.core.invoke('dev_frontend_javascript', { expectedSha: bundle.sha });
+    // The injected app can start polling before the native call resolves.
     window.__DBM_DEV_RUNTIME_SHA__ = bundle.sha;
+    try {
+      await window.__TAURI__.core.invoke('dev_frontend_javascript', { expectedSha: bundle.sha });
+    } catch (error) {
+      delete window.__DBM_DEV_RUNTIME_SHA__;
+      throw error;
+    }
     writeStorage(window, lastGoodKey, JSON.stringify(bundle));
     writeStorage(window, pendingKey, null);
     return bundle;
@@ -93,13 +100,19 @@ const DBMDevRuntime = (() => {
       } catch {}
     }
     writeStorage(window, pendingKey, null);
-    window.location.replace(window.location.pathname);
+    const suffix = /^[a-f0-9]{40}$/.test(requested) ? '?devFailed=' + requested : '';
+    window.location.replace(window.location.pathname + suffix + window.location.hash);
   }
 
   async function start(window) {
     const expectedSha = new URLSearchParams(window.location.search).get('dev');
     if (!expectedSha) {
+      const failed = new URLSearchParams(window.location.search).get('devFailed');
+      if (/^[a-f0-9]{40}$/.test(failed)) window.__DBM_DEV_FAILED_SHA__ = failed;
       loadEmbedded(window);
+      if (window.__DBM_DEV_FAILED_SHA__) {
+        banner(window, 'Не удалось применить DEV ' + failed.slice(0, 12) + '. Загружен встроенный интерфейс Builder.');
+      }
       return;
     }
     try {
