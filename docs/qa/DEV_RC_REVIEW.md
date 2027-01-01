@@ -1,5 +1,27 @@
 # REVIEW — DEV-RC A4 QA и производительность
 
+## Проверка интеграции 1 января 2027 года
+
+| Пакет | Проверенный SHA ветки | Включён в develop |
+|---|---|---|
+| Studio A1 | `54dfb82a67917f68f8dba8f61632a6d651e23007` | [#576 · 7e9afa7](https://github.com/dreamkinRU/drmLLMstudio/commit/7e9afa7c33e5d5862f632be526ddc351c0d2b1d0) |
+| Builder A2 | `2200d3fcbc65362a952d07ea5bc469c2bbc5fe2e` | [#112 · 26a4549](https://github.com/dreamkinRU/drmBuildManager/commit/26a454906c8fa153b8b36943ca611c66e24b6622) |
+| Studio A3 | `cc1a6567f8bbc8beb44565d4e5689f8c6b663ddd` | [#577 · f33a6a4](https://github.com/dreamkinRU/drmLLMstudio/commit/f33a6a4ecb4d58124465013857780e457d334fa4) |
+| Builder A3 | `b77199c74e870d4b47fe87e1df433a2cacc41abd` | [#111 · 8a3a9b2](https://github.com/dreamkinRU/drmBuildManager/commit/8a3a9b2cef44db143f6b44e40588a546b86266a9) |
+
+GitHub подтвердил подписи и родителей всех четырёх слияний. Проверены [Studio DEV](https://github.com/dreamkinRU/drmLLMstudio/actions/runs/53166536401) и [Builder DEV](https://github.com/dreamkinRU/drmBuildManager/actions/runs/53166455273).
+
+- Studio прошла 44 проверки Node и 5 изолированных тестов Rust для окна DEV. Builder прошёл 64 проверки Node.
+- Временный стенд Linux выполнил 8 проверок Rust с фрагментами модулей Builder, локальным Git и тестовым окружением вместо Tauri. В межпроцессном тесте Builder запустил настоящий сервер Studio и esbuild. Три последовательные ревизии интерфейса дали разные хеши и совпадающие SHA в статусе. Изменение README сохранило счётчик публикаций равным трём. Сборок Core не было.
+- Тесты Python прошли в Studio (45, включая область изменений и кэш) и Builder (32). Сверены имена заданий и шагов всех шести сценариев RC и Stable. Внешние операции с выпусками проверены на имитациях.
+- Обе копии QA прошли `-SelfTest -Repeat 1` в PowerShell 7.4.19 на Linux. Отдельно проверены отказы при записи в DEV, Stable, каталог сессии, явно защищённый каталог и исходный checkout при подмене аргументов корней.
+- Windows 10, Windows PowerShell 5.1, WebView2, настоящий нативный перезапуск, Vulkan и RX 7800 XT остаются `NOT_RUN`. R1 остаётся **BLOCKED**. Релизный цикл не запускался.
+
+## Историческая передача от A4 до интеграции
+
+Далее сохранены исходные доказательства и ограничения на момент передачи. Для текущих ревизий используются результаты выше.
+
+
 - **Статус:** AUTHOR HANDOFF; QA packet и продуктовые targeted regressions обновлены. Независимое ревью, physical acceptance, merge и publish не выполнены.
 - **Issue:** `dreamkinRU/drmBuildManager#109`.
 - **Сессии:** исходная `WORKER-A4-34de59d4`; продолжение `WORKER-A4-QA-20270101T140155Z` ([WORKING](https://github.com/dreamkinRU/drmBuildManager/issues/109#issuecomment-8282688005)).
@@ -9,7 +31,7 @@
 - **Новый Head SHA:** публикуется после signed commit во внешнем PR/issue REVIEW; самоссылающийся SHA здесь не подставляется.
 - **Область A4:** `tools/qa/drm-acceptance.ps1`, `tools/qa/drm-acceptance.static.test.mjs`, `docs/qa/DEV_RC_ACCEPTANCE.md`, `docs/qa/DEV_RC_REVIEW.md`, `TEAM_PROTOCOL.md`, `AGENTS.md` в каждом репозитории. Продуктовые исправления A1–A3 находятся в их собственных PR, не в A4.
 
-## Актуальные продуктовые HEAD
+## Продуктовые HEAD на момент передачи
 
 | Package | Repository / PR | Signed HEAD | GitHub signature |
 |---|---|---|---|
