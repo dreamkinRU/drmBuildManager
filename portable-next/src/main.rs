@@ -5,6 +5,7 @@ use tauri::{Emitter,Manager};
 mod app_update;
 mod build_graph;
 mod dev_mode;
+mod dev_performance;
 mod studio;
 mod profile_recovery;
 mod window_probe;
@@ -198,9 +199,12 @@ struct BuildEvent { kind:String, message:String, step:usize }
 #[derive(Default)]
 struct JobState { running:bool, cancel:bool, updating:bool }
 struct AppState(Arc<Mutex<JobState>>);
+static DEV_ACTIVATION_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn dev_activation_pending()->bool{DEV_ACTIVATION_GUARD.load(std::sync::atomic::Ordering::SeqCst)}
 static LAUNCHED_APP: Mutex<Option<std::process::Child>> = Mutex::new(None);
 fn launch_tracked_app(exe:&Path)->Result<(),String>{
     let mut slot=LAUNCHED_APP.lock().map_err(|e|e.to_string())?;
+    if dev_activation_pending(){return Err("Завершите переключение DEV перед запуском приложения".into())}
     if let Some(child)=slot.as_mut(){
         if child.try_wait().map_err(|e|e.to_string())?.is_none(){return Err("Приложение уже запущено Builder".into())}
     }
@@ -3457,6 +3461,7 @@ fn execute_profile(root:&Path,build:&BuildProfile,state:Arc<Mutex<JobState>>,ear
 async fn start_build(app:tauri::AppHandle,state:tauri::State<'_,AppState>,dev:tauri::State<'_,dev_mode::DevState>,workspace:String,profile_id:String,launch:bool,expected_sha:String)->Result<(),String>{
     {
         let mut job=state.0.lock().map_err(|e|e.to_string())?;
+        if dev_activation_pending(){return Err("Завершите переключение DEV перед новой сборкой".into())}
         if dev.active(){return Err("Stable-сборка недоступна пока активен изолированный DEV".into())}
         if job.running||job.updating||launched_app_running()?{return Err("Сборка, обновление или запущенное приложение уже выполняется".into())}
         job.running=true;job.cancel=false;
@@ -3557,6 +3562,7 @@ async fn launch_existing(workspace:String,profile_id:String,expected_sha:String,
  let shared=state.0.clone();
  tauri::async_runtime::spawn_blocking(move||{
   let guard=shared.lock().map_err(|e|e.to_string())?;
+  if dev_activation_pending(){return Err("Завершите переключение DEV перед запуском приложения".into())}
   if guard.running||guard.updating{return Err("Сборка или обновление приложения выполняется".into())}
   let project=inspect(workspace.clone())?;
   if !expected_sha.eq_ignore_ascii_case(&project.sha){return Err("Ревизия изменилась после выбора запуска. Проверьте проект.".into())}
