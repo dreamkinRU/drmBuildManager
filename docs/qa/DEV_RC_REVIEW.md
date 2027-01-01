@@ -13,12 +13,12 @@
 
 | Package | Repository / PR | Signed HEAD | GitHub signature |
 |---|---|---|---|
-| A1 Studio Live DEV | `dreamkinRU/drmLLMstudio#576` | `5a6e2d436d4a8b8457cdb3a18b0e145be2dd4347` | `verified=true`, `reason=valid` |
-| A2 Builder Live DEV | `dreamkinRU/drmBuildManager#112` | `d569325732262808f13f63a104c92b6e698882c2` | `verified=true`, `reason=valid` |
-| A3 Builder release/CI | `dreamkinRU/drmBuildManager#111` | `5134fa710cee9bd69bca8101854b28cd235eca6d` | `verified=true`, `reason=valid` |
-| A3 Studio release/CI | `dreamkinRU/drmLLMstudio#577` | `c3a4b0aa6dd6671ab8e05c39bf7b14c0553c606d` | `verified=true`, `reason=valid` |
+| A1 Studio Live DEV | `dreamkinRU/drmLLMstudio#576` | `39e6e9f324d1f088134b1bbf27bb3d1832f56b9a` | `verified=true`, `reason=valid` |
+| A2 Builder Live DEV | `dreamkinRU/drmBuildManager#112` | `abe90a60c9472ec03e3e114d263c89ded9e3496e` | `verified=true`, `reason=valid` |
+| A3 Builder release/CI | `dreamkinRU/drmBuildManager#111` | `68f2162615fd421ab48737966f604e2564007503` | `verified=true`, `reason=valid` |
+| A3 Studio release/CI | `dreamkinRU/drmLLMstudio#577` | `cf66dda01a34fbaaafbdc5542afbba67667b8d0c` | `verified=true`, `reason=valid` |
 
-Все четыре push были normal fast-forward в существующие PR-ветки. A4 HEAD фиксируются отдельно после собственного signed push.
+Все обновления четырёх PR-веток были normal fast-forward в существующие PR-ветки. A4 HEAD фиксируются отдельно после собственного signed push.
 
 ## Прочитанные решения Team Lead
 
@@ -43,14 +43,14 @@
 
 | Проверка | Результат и duration | Граница |
 |---|---|---|
-| A1 `node --test apps/desktop/dev/*.test.mjs` | REAL PASS 41/41, TAP duration 674.755 ms | Node source/mock; не Windows/WebView2 |
-| A2 supplemental `cargo test --locked dev_mode::tests` | REAL PASS 20/20, test 30.34 s, elapsed 32.577 s | supplemental harness; не полный Linux crate и не physical GUI |
-| A2 Windows MSVC `cargo check --locked` | REAL PASS, Cargo 2.68 s, elapsed 2.753 s | check только; link/run NOT_RUN |
-| A3 Builder `python -m unittest tests.packaging.test_rc_publication tests.packaging.test_rc_release` | REAL PASS 30/30, wall 1.051 s | offline mocks; trusted API NOT_RUN |
-| A3 Studio `python -m unittest tools.engineering.test_rc_publication tools.engineering.test_rc_release` | REAL PASS 24/24, wall 1.002 s | offline mocks; trusted API NOT_RUN |
+| A1 `node --test apps/desktop/dev/*.test.mjs` | REAL PASS 41/41, TAP duration 785.432 ms | Node source/mock; не Windows/WebView2 |
+| A2 supplemental `cargo test --locked dev_mode::tests` | REAL PASS 20/20, test 31.51 s | supplemental harness; не полный Linux crate и не physical GUI |
+| A2 Windows MSVC `cargo check --locked` | REAL PASS, Cargo 0.58 s, elapsed 0.640 s | check только; link/run NOT_RUN |
+| A3 Builder `python -m unittest tests.packaging.test_rc_publication tests.packaging.test_rc_release` | REAL PASS 30/30, wall 1.234 s | offline mocks; trusted API NOT_RUN |
+| A3 Studio `python -m unittest tools.engineering.test_rc_publication tools.engineering.test_rc_release` | REAL PASS 24/24, wall 1.239 s | offline mocks; trusted API NOT_RUN |
 | A3 workflow YAML parse | REAL PASS в обоих репозиториях | Не execution GitHub Actions |
 | Common `rc_release.py` | REAL PASS byte-identical, `cmp` | Builder/Studio common implementation |
-| A4 `node --test tools/qa/drm-acceptance.static.test.mjs` | REAL PASS 24/24: Builder TAP 151.722 ms / elapsed 0.282 s; Studio TAP 146.675 ms / elapsed 0.247 s | Static contracts; не PowerShell dynamic |
+| A4 `node --test tools/qa/drm-acceptance.static.test.mjs` | REAL PASS 24/24 в обоих репозиториях; duration exact A4 HEAD фиксируется во внешнем REVIEW | Static contracts; не PowerShell dynamic |
 
 А2 v2 test явно проверяет `publication_count` отдельно от `running_sha`/`last_good_sha`, stale frontend/native status, artifact SHA-256, recovery и `compile_count == 0` для Studio publication. Это не счётчик реальной A1 native compilation; она остаётся отдельной операцией с собственным duration.
 
