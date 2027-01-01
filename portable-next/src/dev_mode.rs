@@ -988,8 +988,8 @@ fn identity_digest(inputs: &BTreeMap<String, String>, target: &str, toolchain_sh
 
 fn core_key(_session: &Session, revision: &Revision) -> Result<CoreIdentity, String> {
     let tree = git(&revision.workspace, &["rev-parse", "HEAD^{tree}"])?;
-    let rustc = tool_output("rustc", &["-vV"])?;
-    let cargo = tool_output("cargo", &["--version"])?;
+    let rustc = tool_output("rustc", &["+1.100.1", "-vV"])?;
+    let cargo = tool_output("cargo", &["+1.100.1", "--version"])?;
     let host = rustc.lines().find_map(|line| line.strip_prefix("host: ")).ok_or("rustc host отсутствует")?.to_string();
     let target = std::env::var("CARGO_BUILD_TARGET").unwrap_or(host);
     let mut toolchain = format!("{rustc}\n{cargo}\ntarget={target}\nos={}\narch={}", std::env::consts::OS, std::env::consts::ARCH);
@@ -1055,9 +1055,9 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let manifest = revision.workspace.join("portable-next/Cargo.toml");
     let mut command = Command::new("cargo");
-    command.args(["build", "--release", "--locked", "--manifest-path"]).arg(&manifest)
-        .current_dir(&revision.workspace)
-        .env("CARGO_TARGET_DIR", &target)
+    command.args(["+1.100.1", "build", "--release", "--locked", "--manifest-path"]).arg(git_path_argument(&manifest)?)
+        .current_dir(git_path_argument(&revision.workspace)?)
+        .env("CARGO_TARGET_DIR", git_path_argument(&target)?)
         .env("CARGO_TERM_COLOR", "never")
         .env("DBM_CONFIG_DIR", session.data())
         .env("DBM_DEV_BUILD", "1")
