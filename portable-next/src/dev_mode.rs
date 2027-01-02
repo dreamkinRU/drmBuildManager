@@ -4132,12 +4132,12 @@ mod tests {
         let child = spawn_studio(&session).unwrap();
         let pid = child.child.id();
         let mut runtime = StudioRuntime { child: Some(child), restart_at: None, attempts: 0 };
-        for _ in 0..150 {
+        for _ in 0..50 {
             service_studio(&app, &inner, &mut session, 0, &cancel, &mut runtime).unwrap();
             if inner.lock().unwrap().snapshot.endpoint_url.is_some() { break; }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let endpoint = inner.lock().unwrap().snapshot.endpoint_url.clone().unwrap_or_else(|| panic!("Studio endpoint не получен; журнал: {}", std::fs::read_to_string(session.logs().join("dev.jsonl")).unwrap_or_default()));
+        let endpoint = inner.lock().unwrap().snapshot.endpoint_url.clone().unwrap();
         assert!(endpoint.starts_with("http://127.0.0.1:"));
         let journal = std::fs::read_to_string(session.logs().join("dev.jsonl")).unwrap();
         assert!(!journal.contains("http://127.0.0.1"), "capability URL leaked into journal");
@@ -4855,10 +4855,10 @@ mod tests {
 
         std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
         let css_b = commit_fixture(&remote, "css-b");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel, std::time::Instant::now()).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel).unwrap());
         std::fs::write(remote.join("portable-next/ui/app.js"), "console.log('js-c');").unwrap();
         let js_c = commit_fixture(&remote, "js-c");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel, std::time::Instant::now()).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel).unwrap());
         assert_eq!(session.queue.pending_sha(), Some(js_c.as_str()));
         assert_eq!(session.queue.coalesced_count(), 1);
 
