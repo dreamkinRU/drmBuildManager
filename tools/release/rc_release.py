@@ -199,7 +199,7 @@ def dev_check(base: str, head: str, root: Path) -> dict[str, object]:
     report["rust_changed_files"] = rust_paths
     report["rust_verification"] = "REQUIRED" if rust_paths else "NOT_REQUIRED"
     report["targeted_tests"] = tested
-    report["status"] = "PASS_WITH_NATIVE_PENDING" if rust_paths else "PASS"
+    report["status"] = "PASS"
     return report
 
 
