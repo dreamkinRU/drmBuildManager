@@ -2904,6 +2904,10 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
                 hit
             }
             None => {
+                if !session.native_dev && session.running_sha.is_some() {
+                    session.building_sha = None;
+                    return Err("Восстановление DEV: совместимый проверенный Core отсутствует; автоматическая компиляция запрещена".into());
+                }
                 let build_started = std::time::Instant::now();
                 let built = run_core_build(app, inner, session, generation, &revision, &target_identity, cancel);
                 record_stage(inner, generation, "cargo.build", &revision.sha, if built.is_ok() { "ok" } else { "error" }, build_started, Some(false));
