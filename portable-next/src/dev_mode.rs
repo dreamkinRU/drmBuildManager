@@ -1744,7 +1744,11 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     let status = status?;
     out_result.map_err(|e| format!("Журнал Core stdout: {e}"))?;
     err_result.map_err(|e| format!("Журнал Core stderr: {e}"))?;
-    if !status.success() { return Err(format!("Core build завершился с ошибкой. Журнал: {}", log_path.display())); }
+    if !status.success() {
+        #[cfg(test)]
+        eprintln!("Core fixture failure: {status}\n{}", std::fs::read_to_string(&log_path).unwrap_or_default());
+        return Err(format!("Core build завершился с ошибкой. Журнал: {}", log_path.display()));
+    }
     clean_worktree(session, &revision.workspace, &revision.sha)?;
     clean_worktree_in(session, &build_workspace, &revision.sha, &build_workspace.parent().ok_or("Нет каталога build worktree")?)?;
     let verified_identity = core_key(session, &build_revision)?;
@@ -4416,7 +4420,7 @@ mod tests {
             executable: candidate_path,
         };
         session.prepared_core = Some(candidate.prepared());
-        let ready_path = session.logs().join("health-metrics-valid.ready");
+        let ready_path = session.logs().join("dev-health-metrics-valid.ready");
         let spawned_path = ready_path.clone();
         let outcome = restart_dev_with_spawn(&app, &inner, &mut session, 0, &candidate, &cancel, move |_| {
             Ok((health_child("valid", &spawned_path), spawned_path.clone()))
