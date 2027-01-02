@@ -301,3 +301,28 @@ test('Explicit saved DEV recovery requests cache-only mode',async()=>{
  assert.equal(h.calls[1].args.cacheOnly,true);
  assert.equal(h.calls[1].args.branch,'feature/recovery');
 });
+
+test('DEV performance panel labels measured restart stages and falls back for future stage IDs',()=>{
+  const h=harness(async name=>{throw Error('Unexpected invoke: '+name);});
+  const rows=[{
+    sha, timestamp:1798850000,
+    stages:[
+      {stage:'restart.verify.initial',durationMs:80,status:'ok'},
+      {stage:'restart.checkpoint',durationMs:900,status:'ok'},
+      {stage:'restart.verify.final',durationMs:70,status:'ok'},
+      {stage:'restart.health',durationMs:1800,status:'error'},
+      {stage:'restart.future-stage',durationMs:3,status:'ok'},
+    ],
+  }];
+  h.run('renderDevHistory('+JSON.stringify(rows)+')');
+  const summary=h.get('devRuns').children[0].children[0].textContent;
+  assert.match(summary,/Ошибка · Запуск EXE и подтверждение готовности/);
+  assert.match(summary,/Дольше всего · Запуск EXE и подтверждение готовности/);
+  const items=h.get('devRuns').children[0].children.map(x=>x.textContent).join(' | ');
+  assert.match(items,/Начальная проверка кандидата · 80 мс/);
+  assert.match(items,/Сохранение состояния перед перезапуском · 900 мс/);
+  assert.match(items,/Финальная проверка кандидата · 70 мс/);
+  assert.match(items,/Запуск EXE и подтверждение готовности · 1,8 с/);
+  assert.match(items,/restart.future-stage · 3 мс/);
+  assert.doesNotMatch(items,/undefined/);
+});
