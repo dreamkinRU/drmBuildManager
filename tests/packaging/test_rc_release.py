@@ -92,7 +92,9 @@ class RouteTests(unittest.TestCase):
         self.assertIn('report["rust_changed_files"]', source)
         self.assertIn('report["rust_verification"]', source)
         self.assertIn('"REQUIRED" if rust_paths else "NOT_REQUIRED"', source)
-        self.assertIn('p.startswith("portable-next/src/") and p.endswith(".rs")', source)
+        self.assertIn('p.startswith("portable-next/")', source)
+        self.assertIn('p.endswith(".rs")', source)
+        self.assertIn('{"Cargo.toml", "Cargo.lock"}', source)
 
     def test_owner_command_and_stage_are_exact(self):
         rc.authorize(OWNER, OWNER, "refs/heads/develop", rc.RELEASE_COMMAND, "rc")
