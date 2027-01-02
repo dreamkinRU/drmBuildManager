@@ -35,3 +35,11 @@ jobs:
           set -euo pipefail
           python tools/release/rc_release.py dev-check --base "$DRM_BASE_SHA" --head "$DRM_HEAD_SHA" --output dev-report.json | tee dev-report.stdout.json
           cat dev-report.json >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          import json, os
+          with open("dev-report.json", encoding="utf-8") as stream:
+              report = json.load(stream)
+          if report.get("rust_verification") == "REQUIRED":
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+                  stream.write("\n**Rust native verification: REQUIRED / NOT_RUN by minimal checks.**\n")
+          PY
