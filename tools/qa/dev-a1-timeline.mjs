@@ -42,10 +42,9 @@ export function analyzeDevA1Timeline(log) {
     if (!match) { ignored++; continue; }
     const clock = seconds(match[1]);
     if (clock === null) { ignored++; continue; }
-    if (lastSecond !== null && clock < lastSecond - 43200) dayOffset += 86400;
-    if (lastSecond !== null && clock < lastSecond && dayOffset === 0) {
-      ignored++;
-      continue;
+    if (lastSecond !== null && clock < lastSecond) {
+      if (lastSecond - clock > 43200) dayOffset += 86400;
+      else { ignored++; continue; } // out-of-order within the same day
     }
     lastSecond = clock;
     const at = dayOffset + clock;
