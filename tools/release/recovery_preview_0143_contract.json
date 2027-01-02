@@ -1,0 +1,93 @@
+{
+  "source": "81db104f183dc048655e0711960a9629e73acbfb",
+  "main": "2c241de4033568fad526ad89686fb58d43ae8bfc",
+  "builderTree": "8524e1c565a9227e64bcfe411db3b3d06744af6d",
+  "version": "0.1.43",
+  "acceptedPr": 153,
+  "fast": {
+    "run": 53294963367,
+    "artifact": 18465090965,
+    "name": "builder-release-exe-8524e1c565a9227e64bcfe411db3b3d06744af6d",
+    "archiveSha256": "f56868f35c79eb1432fbe535ee00cc29821eb78a3286db186fd307945a1adf8d"
+  },
+  "production": {
+    "run": 53297497261,
+    "artifact": 18466295893,
+    "name": "builder-preview-update-81db104f183dc048655e0711960a9629e73acbfb",
+    "archiveSha256": "a14171ee6e6e9a07d325eebb38c747dee1694dbc824faad2b92e356687c52647"
+  },
+  "candidateHashes": {
+    "drmbuildmanager.exe": "3f4ece3a89c2dbfe71822de7cf3faa2518c3bed07501cf211011594f9faa5d0a",
+    "profile-drmbuildmanager.json": "f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda",
+    "profile-drmllmstudio.json": "6223f31204a651bf1f92e835176e95ce6c83fd61c21a621a3669869161b2e60d",
+    "update.json": "0c8113577b7c94cf2293de0fe943d5fae3d3c8a4fc174e1bf8e3c8a1926b2e83"
+  },
+  "exeBytes": 10655744,
+  "previousDeliveryRun": 53132841528,
+  "channels": {
+    "preview": {
+      "meta": {
+        "id": 491240609,
+        "tag_name": "preview",
+        "target_commitish": "3acf7ecad0e62ec7bb2e31bf0b01337871ab6aeb",
+        "name": "drmBuildManager Preview v0.1.42",
+        "body": "Preview v0.1.42. Source SHA: 2c241de4033568fad526ad89686fb58d43ae8bfc. Accepted Fast: 53128918120. Zero rebuild. Physical acceptance pending. Protected delivery run 53132841528 attempt 1.",
+        "updated_at": "2027-01-01T11:37:30Z",
+        "draft": false,
+        "prerelease": true
+      },
+      "assets": {
+        "drmbuildmanager.exe": {
+          "id": 983423324,
+          "sha256": "9e132bca8f08ba01ba2e510efbc4e51c5fc5419260465d30f1668ac441607b4a"
+        },
+        "profile-drmbuildmanager.json": {
+          "id": 953892717,
+          "sha256": "f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda"
+        },
+        "profile-drmllmstudio.json": {
+          "id": 953892708,
+          "sha256": "6223f31204a651bf1f92e835176e95ce6c83fd61c21a621a3669869161b2e60d"
+        },
+        "update.json": {
+          "id": 983423458,
+          "sha256": "0acde5ccbedc75cb08bc7af6903b0c70e80530cf8340ecda01523d47d2e54fa5"
+        }
+      },
+      "version": "0.1.42",
+      "source": "2c241de4033568fad526ad89686fb58d43ae8bfc"
+    },
+    "stable": {
+      "meta": {
+        "id": 489324751,
+        "tag_name": "latest",
+        "target_commitish": "b4ad2c839ef4c41fb99625547f15a510fc2fb49d",
+        "name": "drmBuildManager Stable v0.1.38",
+        "body": "Accepted source: f8847d4cb8218007b994b905838743c4a1f6ff1c. Zero rebuild. Protected Preview run 52755673478. protected-stable-v1:52785683505:1:ebeb21f0da9fe95f493f2265f0560946fdc20b5deb754cb438de0f53401d5f5a",
+        "updated_at": "2026-12-30T15:59:11Z",
+        "draft": false,
+        "prerelease": false
+      },
+      "assets": {
+        "drmbuildmanager.exe": {
+          "id": 972609128,
+          "sha256": "d8253202ddad6f7c3cdb515cf7bbc64179c0626ab56d2c624cf010e025e485e8"
+        },
+        "profile-drmbuildmanager.json": {
+          "id": 953115025,
+          "sha256": "f11e7d65ba306ef9fffe45bb61310525c5a3c787e1ef82e874b88960a5f0aeda"
+        },
+        "profile-drmllmstudio.json": {
+          "id": 953115142,
+          "sha256": "6223f31204a651bf1f92e835176e95ce6c83fd61c21a621a3669869161b2e60d"
+        },
+        "update.json": {
+          "id": 972611012,
+          "sha256": "13d930d5c0936514a4cf75c4bd72edf59fb8746e6596ddb7e44628b4d32e1b94"
+        }
+      },
+      "version": "0.1.38",
+      "source": "f8847d4cb8218007b994b905838743c4a1f6ff1c"
+    }
+  }
+}

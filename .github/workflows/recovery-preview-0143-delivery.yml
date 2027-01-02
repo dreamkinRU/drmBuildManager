@@ -1,0 +1,126 @@
+name: Preview 0.1.43 one-shot protected recovery delivery
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - '.github/workflows/recovery-preview-0143-delivery.yml'
+      - 'tools/release/recovery_preview_0143_delivery.py'
+      - 'tests/packaging/test_recovery_preview_0143_delivery.py'
+      - 'docs/recovery-preview-0143-delivery.md'
+
+# Serialize with ordinary Protected Preview, including any interrupted run.
+concurrency:
+  group: drm-protected-preview
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'dreamkinRU/drmBuildManager' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feature/recovery-preview-0143-delivery' &&
+      github.event.pull_request.draft &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.run_attempt == 1 &&
+      github.event.action != 'labeled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Offline delivery transaction regressions
+        run: python tests/packaging/test_recovery_preview_0143_delivery.py
+      - name: Read-only transaction plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/release/recovery_preview_0143_delivery.py plan --output "$RUNNER_TEMP/recovery-delivery-0143"
+      - name: Upload plan receipt
+        uses: actions/upload-artifact@v6
+        with:
+          name: recovery-preview-0143-transaction-plan
+          path: ${{ runner.temp }}/recovery-delivery-0143/delivery-evidence/plan.json
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: >-
+      github.repository == 'dreamkinRU/drmBuildManager' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feature/recovery-preview-0143-delivery' &&
+      !github.event.pull_request.draft &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.run_attempt == 1 &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'publish-recovery-preview-0143'
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+      - name: One authorized transaction, rollback on failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/release/recovery_preview_0143_delivery.py publish --output "$env:RUNNER_TEMP/recovery-delivery-0143"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: recovery-preview-0143-publication-evidence
+          path: ${{ runner.temp }}/recovery-delivery-0143/delivery-evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+  recover:
+    if: >-
+      github.repository == 'dreamkinRU/drmBuildManager' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feature/recovery-preview-0143-delivery' &&
+      !github.event.pull_request.draft &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.run_attempt == 1 &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'recover-recovery-preview-0143'
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Recover only exact failed transaction
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/release/recovery_preview_0143_delivery.py recover --output "$RUNNER_TEMP/recovery-delivery-0143"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: recovery-preview-0143-rollback-evidence
+          path: ${{ runner.temp }}/recovery-delivery-0143/delivery-evidence/
+          if-no-files-found: warn
+          retention-days: 30
