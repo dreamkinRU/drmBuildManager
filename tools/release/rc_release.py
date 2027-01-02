@@ -180,6 +180,19 @@ def dev_check(base: str, head: str, root: Path) -> dict[str, object]:
             )
             require(result.returncode == 0, f"Targeted test failed for {relative}:\n{result.stdout}\n{result.stderr}")
             tested.append(relative)
+    # DEV UI changes must execute their cheap Node regressions, not only syntax checks.
+    ui_tests = set()
+    if any(p.startswith("portable-next/ui/") or p == "tools/release/rc_release.py" for p in paths):
+        ui_tests.update(("tests/packaging/test_dev_mode_ui.cjs",
+                         "tests/packaging/test_dev_runtime.cjs",
+                         "tests/packaging/test_dev_ux_state.cjs"))
+    ui_tests.update(p for p in paths if p.startswith("tests/packaging/test_dev_") and p.endswith(".cjs"))
+    for relative in sorted(ui_tests):
+        path = inside(root, relative)
+        require(path.is_file(), f"Required DEV UI regression missing: {relative}")
+        result = subprocess.run(["node", "--test", str(path)], cwd=root, text=True, capture_output=True)
+        require(result.returncode == 0, f"Targeted test failed for {relative}:\n{result.stdout}\n{result.stderr}")
+        tested.append(relative)
     report["targeted_tests"] = tested
     report["status"] = "PASS"
     return report
