@@ -1657,6 +1657,8 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         .current_dir(git_path_argument(&build_workspace)?)
         .env("CARGO_TARGET_DIR", git_path_argument(&target)?)
         .env("CARGO_INCREMENTAL", "1")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env("CARGO_TERM_COLOR", "never")
         .env("DBM_CONFIG_DIR", session.data())
         .env("DBM_DEV_BUILD", "1")
@@ -4212,7 +4214,10 @@ mod tests {
             if inner.lock().unwrap().snapshot.endpoint_url.is_some() { break; }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let endpoint = inner.lock().unwrap().snapshot.endpoint_url.clone().unwrap();
+        let endpoint = inner.lock().unwrap().snapshot.endpoint_url.clone().unwrap_or_else(|| {
+            let recent = app.events.lock().unwrap().iter().rev().take(12).map(|event| format!("{event:?}")).collect::<Vec<_>>().join("\n");
+            panic!("Studio fixture endpoint missing; recent events:\n{recent}");
+        });
         assert!(endpoint.starts_with("http://127.0.0.1:"));
         let journal = std::fs::read_to_string(session.logs().join("dev.jsonl")).unwrap();
         assert!(!journal.contains("http://127.0.0.1"), "capability URL leaked into journal");
