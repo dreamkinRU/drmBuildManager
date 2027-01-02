@@ -193,6 +193,11 @@ def dev_check(base: str, head: str, root: Path) -> dict[str, object]:
         result = subprocess.run(["node", "--test", str(path)], cwd=root, text=True, capture_output=True)
         require(result.returncode == 0, f"Targeted test failed for {relative}:\n{result.stdout}\n{result.stderr}")
         tested.append(relative)
+    # Native Rust scope is a separate, explicit verification gate.
+    # A cheap Linux scope check is not a Windows/MSVC compilation.
+    rust_paths = sorted(p for p in paths if p.startswith("portable-next/src/") and p.endswith(".rs"))
+    report["rust_changed_files"] = rust_paths
+    report["rust_verification"] = "REQUIRED" if rust_paths else "NOT_REQUIRED"
     report["targeted_tests"] = tested
     report["status"] = "PASS"
     return report
