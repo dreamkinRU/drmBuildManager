@@ -1,5 +1,7 @@
 # Live DEV performance v2
 
+Актуальное продолжение A3 по выбору linker, изоляции кэша и воспроизводимому Rust-benchmark: [Rust performance A3](rust-performance-a3.md). Физические Windows-замеры и целевые 3–5 с в нём остаются **NOT_RUN/NOT_MEASURED**.
+
 ## Область и статус доказательств
 
 Пакет меняет оркестрацию Builder Live DEV в `portable-next/src/dev_mode.rs`, добавляет независимые примитивы очереди, failure guard, restart gate и монотонные метрики в `portable-next/src/dev_performance.rs`, а также явный `build-override` для профиля `live-dev`.

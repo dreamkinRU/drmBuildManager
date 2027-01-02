@@ -448,6 +448,32 @@ struct CoreReceipt {
     duration_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CoreLinkerPreference {
+    Auto,
+    Default,
+    RustLld,
+}
+
+#[derive(Clone, Debug)]
+enum CoreLinker {
+    Default,
+    RustLld { executable: PathBuf, version: String },
+}
+
+impl CoreLinker {
+    fn is_rust_lld(&self) -> bool {
+        matches!(self, Self::RustLld { .. })
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Default => "cargo-default",
+            Self::RustLld { .. } => "rust-lld",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CoreIdentity {
     key: String,
@@ -456,6 +482,7 @@ struct CoreIdentity {
     target: String,
     toolchain_sha256: String,
     frontend_inputs: BTreeMap<String, String>,
+    linker: CoreLinker,
 }
 
 fn now() -> u64 {
@@ -1396,6 +1423,90 @@ fn toolchain_environment(vars: impl IntoIterator<Item = (std::ffi::OsString, std
     values
 }
 
+fn core_linker_preference() -> Result<CoreLinkerPreference, String> {
+    let Some(value) = std::env::var_os("DBM_DEV_LINKER") else { return Ok(CoreLinkerPreference::Default) };
+    match value.to_str() {
+        Some("auto") => Ok(CoreLinkerPreference::Default),
+        Some("default") => Ok(CoreLinkerPreference::Default),
+        Some("rust-lld") => Ok(CoreLinkerPreference::RustLld),
+        _ => Err("DBM_DEV_LINKER должен быть auto, default или rust-lld".into()),
+    }
+}
+
+fn target_env_key(target: &str, suffix: &str) -> String {
+    format!("CARGO_TARGET_{}_{}", target.to_ascii_uppercase().replace('-', "_"), suffix)
+}
+
+fn has_explicit_linker(revision: &Revision, target: &str) -> Result<bool, String> {
+    for name in [target_env_key(target, "LINKER"), target_env_key(target, "RUSTFLAGS")] {
+        if std::env::var_os(&name).is_some() { return Ok(true); }
+    }
+    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"] {
+        if std::env::var_os(name).is_some() { return Ok(true); }
+    }
+    for config in [revision.workspace.join(".cargo/config.toml"), revision.workspace.join("portable-next/.cargo/config.toml")] {
+        if config.exists() {
+            let source = std::fs::read_to_string(config).map_err(|e| e.to_string())?.to_ascii_lowercase();
+            if source.contains("linker") || source.contains("rustflags") { return Ok(true); }
+        }
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
+        std::env::var_os("USERPROFILE").map(|value| PathBuf::from(value).join(".cargo"))
+    }).or_else(|| {
+        std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".cargo"))
+    });
+    if let Some(cargo_home) = cargo_home {
+        for config in [cargo_home.join("config.toml"), cargo_home.join("config")] {
+            if config.exists() {
+                let source = std::fs::read_to_string(config).map_err(|e| e.to_string())?.to_ascii_lowercase();
+                if source.contains("linker") || source.contains("rustflags") { return Ok(true); }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn probe_rust_lld(target: &str) -> Result<(PathBuf, String), String> {
+    let sysroot = PathBuf::from(tool_output("rustc", &["+1.100.1", "--print", "sysroot"])?);
+    let executable = sysroot.join("lib").join("rustlib").join(target).join("bin").join("rust-lld.exe");
+    if !executable.is_file() { return Err("rust-lld.exe отсутствует в pinned toolchain".into()); }
+    let sysroot = sysroot.canonicalize().map_err(|e| e.to_string())?;
+    let executable = executable.canonicalize().map_err(|e| e.to_string())?;
+    if !executable.starts_with(&sysroot) { return Err("rust-lld.exe находится вне pinned toolchain".into()); }
+    let program = executable.to_str().ok_or("Некорректный путь rust-lld.exe")?;
+    let version = tool_output(program, &["-flavor", "link", "--version"])?;
+    if !version.to_ascii_uppercase().contains("LLD") { return Err("rust-lld.exe вернул некорректную версию".into()); }
+    Ok((executable, version))
+}
+
+fn select_core_linker(revision: &Revision, target: &str, preference: CoreLinkerPreference) -> Result<CoreLinker, String> {
+    if preference == CoreLinkerPreference::Default { return Ok(CoreLinker::Default); }
+    if has_explicit_linker(revision, target)? {
+        if preference == CoreLinkerPreference::RustLld {
+            return Err("Явный rust-lld конфликтует с существующей конфигурацией linker/RUSTFLAGS".into());
+        }
+        return Ok(CoreLinker::Default);
+    }
+    #[cfg(not(windows))]
+    {
+        if preference == CoreLinkerPreference::RustLld { return Err("rust-lld доступен только для Windows MSVC DEV".into()); }
+        return Ok(CoreLinker::Default);
+    }
+    #[cfg(windows)]
+    {
+        if target != "x86_64-pc-windows-msvc" {
+            if preference == CoreLinkerPreference::RustLld { return Err("rust-lld поддержан только для x86_64-pc-windows-msvc".into()); }
+            return Ok(CoreLinker::Default);
+        }
+        match probe_rust_lld(target) {
+            Ok((executable, version)) => Ok(CoreLinker::RustLld { executable, version }),
+            Err(error) if preference == CoreLinkerPreference::RustLld => Err(error),
+            Err(_) => Ok(CoreLinker::Default),
+        }
+    }
+}
+
 fn core_key(_session: &Session, revision: &Revision) -> Result<CoreIdentity, String> {
     let tree = match &revision.tree_sha {
         Some(tree) => tree.clone(),
@@ -1405,9 +1516,13 @@ fn core_key(_session: &Session, revision: &Revision) -> Result<CoreIdentity, Str
     let cargo = tool_output("cargo", &["+1.100.1", "--version"])?;
     let host = rustc.lines().find_map(|line| line.strip_prefix("host: ")).ok_or("rustc host отсутствует")?.to_string();
     let target = std::env::var("CARGO_BUILD_TARGET").unwrap_or(host);
+    let linker = select_core_linker(revision, &target, core_linker_preference()?)?;
     let mut toolchain = format!("{rustc}\n{cargo}\ntarget={target}\nos={}\narch={}", std::env::consts::OS, std::env::consts::ARCH);
     for (name, value) in toolchain_environment(std::env::vars_os()) {
         toolchain.push_str(&format!("\n{name}={value}"));
+    }
+    if let CoreLinker::RustLld { executable, version } = &linker {
+        toolchain.push_str(&format!("\nDBM_DEV_LINKER=rust-lld\nlinker={}\nversion={version}\nflavor=lld-link", executable.display()));
     }
     let toolchain_sha256 = build_graph::digest(toolchain.as_bytes());
     let inputs = core_inputs(revision)?;
@@ -1418,7 +1533,7 @@ fn core_key(_session: &Session, revision: &Revision) -> Result<CoreIdentity, Str
         let digest = inputs.get(&path).cloned().ok_or_else(|| format!("Frontend input отсутствует: {path}"))?;
         Ok((name.to_string(), digest))
     }).collect::<Result<BTreeMap<_, _>, String>>()?;
-    Ok(CoreIdentity { key, native_key, tree, target, toolchain_sha256, frontend_inputs })
+    Ok(CoreIdentity { key, native_key, tree, target, toolchain_sha256, frontend_inputs, linker })
 }
 
 fn verified_paths(session: &Session, key: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -1483,7 +1598,7 @@ fn existing_core(session: &Session, revision: &Revision, identity: &CoreIdentity
 fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, identity: &CoreIdentity, cancel: &AtomicBool) -> Result<CoreCacheHit, String> {
     let started = std::time::Instant::now();
     let (receipt_path, verified_exe) = verified_paths(session, &identity.native_key)?;
-    let target = session.root.join("t");
+    let target = match &identity.linker { CoreLinker::Default => session.root.join("t"), CoreLinker::RustLld { .. } => session.root.join("t-rust-lld") };
     let target_reused = target.is_dir() && std::fs::read_dir(&target).is_ok_and(|mut entries| entries.next().is_some());
     let (build_workspace, _) = prepare_build_workspace(session, revision)?;
     session.target_reused = Some(target_reused);
@@ -1502,11 +1617,15 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         .env("DBM_CONFIG_DIR", session.data())
         .env("DBM_DEV_BUILD", "1")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let CoreLinker::RustLld { executable, .. } = &identity.linker {
+        command.env(target_env_key(&identity.target, "LINKER"), git_path_argument(executable)?)
+            .env("CARGO_ENCODED_RUSTFLAGS", "-Clinker-flavor=lld-link");
+    }
     session.phase = "building".into();
     session.building_sha = Some(revision.sha.clone());
     session.prepared_core = None;
     session.restart_deferred_reason = None;
-    session.operation = "Core: cargo build --profile live-dev --locked · incremental=1 · stable worktree".into();
+    session.operation = format!("Core: cargo build --profile live-dev --locked · incremental=1 · linker={} · stable worktree", identity.linker.name());
     session.compile_count = session.compile_count.saturating_add(1);
     session.save()?;
     publish(inner, session, generation);
