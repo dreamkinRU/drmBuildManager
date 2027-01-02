@@ -235,3 +235,29 @@ test('Concurrent CSS polls share one request and discard a stale session',async(
   assert.equal(calls,2);
   assert.equal(h.context.document.adoptedStyleSheets.length,1);
 });
+
+test('Saved DEV discovery selects a branch without starting a build or session',async()=>{
+ const h=harness(async name=>{
+  assert.equal(name,'dev_saved_sessions');
+  return [{id:'builder',project:'drmBuildManager',branch:'feature/recovery',runningSha:sha,phase:'ready'},
+          {id:'studio',project:'drmLLMstudio',branch:'feature/other',runningSha:nextSha,phase:'ready'}];
+ });
+ await h.run('showSavedDevSessions()');
+ const list=h.get('devSavedList');
+ assert.equal(list.children.length,1);
+ assert.match(list.children[0].textContent,/feature\/recovery/);
+ list.children[0].onclick();
+ assert.equal(h.get('devBranch').value,'feature/recovery');
+ assert.deepEqual(h.calls.map(x=>x.name),['dev_saved_sessions']);
+});
+test('Saved DEV selection is rejected after the project changes',async()=>{
+ const h=harness(async name=>{
+  assert.equal(name,'dev_saved_sessions');
+  return [{id:'builder',project:'drmBuildManager',branch:'feature/recovery',runningSha:sha,phase:'ready'}];
+ });
+ await h.run('showSavedDevSessions()');
+ h.run("active={...active,workspace:'other'}");
+ h.get('devSavedList').children[0].onclick();
+ assert.equal(h.get('devBranch').value,'develop');
+ assert.deepEqual(h.calls.map(x=>x.name),['dev_saved_sessions']);
+});
