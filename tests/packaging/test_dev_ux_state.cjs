@@ -337,3 +337,20 @@ test('Замер JS относится к загруженному интерф�
  await h.run('pollDev()');
  assert.deepEqual(h.calls.filter(c=>c.name==='dev_ui_metric').map(c=>[c.args.stage,c.args.sha]),[['ui.bundle',nextSha],['ui.restore',sha]]);
 });
+
+test('boot restores checkpoint workspace outside registry without selection action',async()=>{
+ const h=harness(async(name,args)=>{assert.equal(name,'inspect_project');assert.equal(args.workspace,project.workspace);return project;});
+ h.run('profiles=[];active=null;globalThis.restoredProject=null;show=async(p,id)=>{globalThis.restoredProject={p,id}}');
+ await h.run('restoreBootProject('+JSON.stringify({activeWorkspace:project.workspace,selectedProfile:'fast'})+')');
+ assert.equal(h.run('restoredProject.p.workspace'),project.workspace);
+ assert.equal(h.run('restoredProject.id'),'fast');
+ assert.equal(h.calls.length,1);
+});
+test('boot preserves explicitly empty selection and does not restore while building',async()=>{
+ const h=harness(async()=>{throw Error('unexpected invoke');});
+ h.run('profiles='+JSON.stringify([project])+';active=null');
+ await h.run('restoreBootProject({activeWorkspace:""})');
+ h.run('building=true');
+ await h.run('restoreBootProject('+JSON.stringify({activeWorkspace:project.workspace})+')');
+ assert.equal(h.calls.length,0);
+});
