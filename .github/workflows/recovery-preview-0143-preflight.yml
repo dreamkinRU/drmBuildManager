@@ -1,0 +1,52 @@
+name: Preview 0.1.43 recovery read-only preflight
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/recovery-preview-0143-preflight.yml'
+      - 'tools/release/recovery_preview_0143*'
+      - 'tests/packaging/test_recovery_preview_0143.py'
+      - 'docs/recovery-preview-0143-preflight.md'
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+concurrency:
+  group: recovery-preview-0143-read-only
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'dreamkinRU/drmBuildManager' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feature/recovery-preview-0143-preflight' &&
+      github.event.pull_request.draft &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Addressed offline regression
+        run: python tests/packaging/test_recovery_preview_0143.py
+      - name: Verify live refs, artifacts and channel snapshots (GET only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python tools/release/recovery_preview_0143.py --output "$RUNNER_TEMP/recovery-preview-0143"
+      - name: Preserve verification evidence (not a publish authorization)
+        uses: actions/upload-artifact@v6
+        with:
+          name: recovery-preview-0143-read-only-evidence
+          path: ${{ runner.temp }}/recovery-preview-0143/
+          if-no-files-found: error
+          retention-days: 30
