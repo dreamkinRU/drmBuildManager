@@ -992,6 +992,23 @@ $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(journalEntri
 $('clear').onclick=()=>{journalEntries.length=0;renderJournalEntries();};
 $('browseOutput').onclick=chooseOutput;$('saveSettings').onclick=saveSettings;
 $('theme').onchange=()=>{settings.theme=$('theme').value;applyTheme();};
+async function restoreBootProject(persistedState){
+ if(!building){
+   const persistedWorkspace=persistedState?.activeWorkspace;
+   const last=typeof persistedWorkspace==='string'?(persistedWorkspace||'@none'):remembered('dbm.lastWorkspace.v1');
+   const restored=last==='@none'?null:last?profiles.find(p=>sameWorkspace(p.workspace,last)):profiles[0];
+   // Restore by read-only inspection, not by a user action blocked in Live DEV.
+   const workspace=restored?.workspace||(persistedWorkspace&&last!=='@none'?persistedWorkspace:'');
+   if(workspace){
+    try{
+     const project=await invoke('inspect_project',{workspace});
+     requireWorkspace(project,workspace);
+     await show(project,persistedState?.selectedProfile||remembered(profileKey(project)));
+    }catch(error){hint('Последний выбранный проект недоступен. Выберите исходную папку явно.');log('Восстановление проекта: '+String(error));}
+   }
+   else if(last&&last!=='@none')hint('Последний выбранный проект недоступен. Выберите исходную папку явно.');
+  }
+}
 async function init(){
  lock(true);
  try{
@@ -1029,21 +1046,7 @@ async function init(){
     if(e.kind==='info'&&e.step===0&&building){$('buildCurrentOperation').textContent=e.message;}
    if(e.kind==='done'||e.kind==='error'){building=false;buildFinishedAt=Date.now();stopRequested=false;lastResult=e.kind==='done'?'Готово':'Ошибка';refreshBuildClock();if(e.kind==='error'){outputInfo=null;outputRequest++;outputError='Последняя сборка завершилась ошибкой';await reconcileBuildError();}else refreshOutput();$('buildSummary').textContent=e.kind==='done'?'Успешно':'Ошибка';$('buildCurrentOperation').textContent=e.kind==='done'?'Сборка и запуск завершены.':e.message;if(e.kind==='done')$('overviewProgress').style.width='100%';navigate('build');recordBuildOutcome(lastResult);render();void refreshPersistedBuildHistory();}
   });
-  render();navigate('overview');if(!building){
-   const persistedWorkspace=persistedState?.activeWorkspace;
-   const last=typeof persistedWorkspace==='string'?(persistedWorkspace||'@none'):remembered('dbm.lastWorkspace.v1');
-   const restored=last==='@none'?null:last?profiles.find(p=>sameWorkspace(p.workspace,last)):profiles[0];
-   // Restore by read-only inspection, not by a user action blocked in Live DEV.
-   const workspace=restored?.workspace||(persistedWorkspace&&last!=='@none'?persistedWorkspace:'');
-   if(workspace){
-    try{
-     const project=await invoke('inspect_project',{workspace});
-     requireWorkspace(project,workspace);
-     await show(project,persistedState?.selectedProfile||remembered(profileKey(project)));
-    }catch(error){hint('Последний выбранный проект недоступен. Выберите исходную папку явно.');log('Восстановление проекта: '+String(error));}
-   }
-   else if(last&&last!=='@none')hint('Последний выбранный проект недоступен. Выберите исходную папку явно.');
-  }
+  render();navigate('overview');await restoreBootProject(persistedState);
   // Restore scroll positions and drafts only after project rendering has finished.
   if(persistedState){
    restoreDevUiState(persistedState);
