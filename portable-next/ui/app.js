@@ -511,8 +511,22 @@ async function refreshEnvironmentDoctor(){
   const copyReport=document.createElement('button');
   copyReport.type='button';copyReport.className='secondary';copyReport.textContent='Копировать диагностический JSON';copyReport.disabled=true;
   identity.append(copyReport);
+  const provenanceButton=document.createElement('button'),provenanceDetail=document.createElement('small');
+  provenanceButton.type='button';provenanceButton.className='secondary';provenanceButton.textContent='Сверить с Stable / Preview';provenanceButton.disabled=true;
+  identity.append(provenanceButton,provenanceDetail);
   void invoke('builder_self_diagnostics').then(info=>{
    copyReport.disabled=false;
+   provenanceButton.disabled=false;
+   provenanceButton.onclick=async()=>{
+    provenanceButton.disabled=true;provenanceDetail.textContent='Проверяем публичные манифесты…';
+    try{
+     const result=await invoke('builder_public_provenance');
+     info.publicProvenance=result;
+     const matches=result.matches.map(x=>x.channel+' '+x.version+' · '+x.sourceSha);
+     provenanceDetail.textContent=[matches.length?'Совпадение EXE: '+matches.join('; '):'Совпадений с доступными манифестами нет',result.unavailable.length?'Недоступны: '+result.unavailable.join(', '):''].filter(Boolean).join(' · ');
+    }catch(error){delete info.publicProvenance;provenanceDetail.textContent='Проверка недоступна: '+String(error);}
+    finally{provenanceButton.disabled=false;}
+   };
    copyReport.onclick=async()=>{
     try{
      await navigator.clipboard.writeText(JSON.stringify({schemaVersion:1,builderDiagnostics:info,tools:checks,smartFast:'NOT_RUN',physicalAcceptance:'NOT_RUN'},null,2));
