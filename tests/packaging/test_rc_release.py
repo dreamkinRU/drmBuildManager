@@ -340,8 +340,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("- 'feature/**'", text)
         self.assertIn("cancel-in-progress: true", text)
         self.assertIn("dev-check", text)
+        cheap, native = text.split("\n  native:\n", 1)
         for forbidden in ("cargo build", "cargo test", "cargo nextest", "npm ci", "gh release create"):
+            self.assertNotIn(forbidden, cheap)
+        for forbidden in ("cargo build", "cargo nextest", "npm ci", "gh release create", "contents: write", "--release"):
             self.assertNotIn(forbidden, text)
+        self.assertIn("needs: dev", native)
+        self.assertIn("if: needs.dev.outputs.rust_required == 'true'", native)
+        self.assertIn("runs-on: windows-latest", native)
+        self.assertIn("cargo test --locked --profile live-dev", native)
+        self.assertIn("shared-key: builder-dev-tests-v1", native)
+        self.assertEqual(text.count("cargo test"), 1)
 
     def test_rc_reuses_one_production_artifact_and_dry_run_is_read_only(self):
         candidate = (ROOT / ".github" / "workflows" / "rc-candidate.yml").read_text(encoding="utf-8")
