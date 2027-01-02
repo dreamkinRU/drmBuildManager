@@ -36,6 +36,9 @@ export function analyzeDevA1Timeline(log) {
   let lastSecond = null;
   let dayOffset = 0;
   let ignored = 0;
+  let sessionMarkerCount = 0;
+  let revisionMarkerCount = 0;
+  let conflictingSessionEvents = false;
 
   for (const line of log.split(/\r?\n/)) {
     const match = /^\[(\d{2}:\d{2}:\d{2})\] (.*)$/.exec(line);
@@ -56,6 +59,9 @@ export function analyzeDevA1Timeline(log) {
       points = Object.create(null);
       reported = Object.create(null);
       revisionSha = metadataSha = null;
+      sessionMarkerCount = 0;
+      revisionMarkerCount = 0;
+      conflictingSessionEvents = false;
       points.command = at;
       reported.commandAcceptedMs = reportedMilliseconds(message, /за\s+(\d+)\s*мс/);
       continue;
@@ -79,6 +85,14 @@ export function analyzeDevA1Timeline(log) {
       reported.studioBuildReportedMs = reportedMilliseconds(message, /\bbuild=(\d+)ms\b/);
     } else if (/^DEV studio: Studio metadata получена(?:[\s;·]|$)/.test(message)) stage = "metadataApplied";
 
+    if (stage === "session") {
+      sessionMarkerCount++;
+      if (sessionMarkerCount > 1) conflictingSessionEvents = true;
+    }
+    if (stage === "revision") {
+      revisionMarkerCount++;
+      if (revisionMarkerCount > 1) conflictingSessionEvents = true;
+    }
     if (stage && points[stage] === undefined) points[stage] = at;
   }
 
@@ -92,14 +106,20 @@ export function analyzeDevA1Timeline(log) {
     bundleToMetadataMs: gap("bundle", "metadataApplied"),
     commandToBundleMs: gap("command", "bundle"),
   };
+  if (conflictingSessionEvents) {
+    // Interleaved sessions cannot be disambiguated without copying private
+    // session identifiers. Fail closed instead of inventing an association.
+    for (const key of Object.keys(intervals)) intervals[key] = null;
+  }
   return {
     schema: "dbm-dev-a1-timeline-v1",
     evidence: "LOCAL_LOG_ONLY",
     productAcceptance: "NOT_RUN",
     physicalAcceptance: "NOT_RUN",
     latestCommandFound: found,
-    revisionSha,
-    metadataSha,
+    sessionAmbiguous: conflictingSessionEvents,
+    revisionSha: conflictingSessionEvents ? null : revisionSha,
+    metadataSha: conflictingSessionEvents ? null : metadataSha,
     stagesObserved: STAGES.filter(stage => points[stage] !== undefined),
     timestampPrecisionMs: 1000,
     intervals,
@@ -114,6 +134,7 @@ export function analyzeDevA1Timeline(log) {
       "Reported operation durations and timestamp intervals overlap and must not be summed.",
       "Studio build= includes post-build validation/publication; it is not isolated esbuild time.",
       "Missing events or OS microphone popups cannot be inferred from this log.",
+      "Multiple session/revision markers within one command are ambiguous; intervals are null.",
     ],
   };
 }
