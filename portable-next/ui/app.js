@@ -616,18 +616,24 @@ function renderDev(){
  if($('devPerformance'))$('devPerformance').hidden=!enabled||snap.project!=='drmBuildManager';
  renderDevCompact(snap,enabled);
 }
+const devCssRequests=new Set();
 async function applyDevCss(snap){
- if(!snap.canReturnStable||snap.phase!=='ready'||snap.classification!=='frontend-css'||!snap.sha||devCssSha===snap.sha)return;
+ if(!snap.canReturnStable||snap.phase!=='ready'||snap.classification!=='frontend-css'||!snap.sha||devCssSha===JSON.stringify([snap.sessionRoot,snap.branch,snap.sha]))return;
+ const key=JSON.stringify([snap.sessionRoot,snap.branch,snap.sha]);
+ if(devCssRequests.has(key))return;
+ devCssRequests.add(key);
+ try{
  const cssStarted=devClock();
  const css=await invoke('dev_frontend_asset',{asset:'style.css',expectedSha:snap.sha});
- if(devSnapshot?.sha!==snap.sha)return;
+ if(devBusy||devSnapshot?.phase!=='ready'||JSON.stringify([devSnapshot.sessionRoot,devSnapshot.branch,devSnapshot.sha])!==key)return;
  if(typeof CSSStyleSheet==='undefined'||!document.adoptedStyleSheets)throw Error('WebView не поддерживает обновление стилей DEV');
  const sheet=new CSSStyleSheet();
  sheet.replaceSync(css);
  if(!sheet.cssRules.length)throw Error('DEV CSS не содержит применимых правил');
  document.adoptedStyleSheets=[...document.adoptedStyleSheets.filter(item=>item!==devStyleSheet),sheet];
  devStyleSheet=sheet;
- devCssSha=snap.sha;devMetric('ui.css',snap.sha,devClock()-cssStarted);log('Builder DEV: CSS hot apply без Core-сборки · '+snap.sha.slice(0,12));
+ devCssSha=key;devMetric('ui.css',snap.sha,devClock()-cssStarted);log('Builder DEV: CSS hot apply без Core-сборки · '+snap.sha.slice(0,12));
+ }finally{devCssRequests.delete(key);}
 }
 async function requestDevBundle(snap){
  if(!snap.canReturnStable||snap.phase!=='ready'||!['frontend-js','frontend-html'].includes(snap.classification)||!snap.sha||window.__DBM_DEV_RUNTIME_SHA__===snap.sha||devBundleSha===snap.sha||devReloadPending||window.__DBM_DEV_FAILED_SHA__===snap.sha)return;
