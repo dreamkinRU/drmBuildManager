@@ -51,7 +51,7 @@ export function analyzeDevA1Timeline(log) {
     const at = dayOffset + clock;
     const message = match[2];
 
-    if (/^DEV команда принята\b/.test(message)) {
+    if (/^DEV команда принята(?:\s|$)/.test(message)) {
       // The newest command starts an independent timeline; do not combine sessions.
       found = true;
       points = Object.create(null);
@@ -63,7 +63,7 @@ export function analyzeDevA1Timeline(log) {
     }
     if (!found) { ignored++; continue; }
     let stage = null;
-    if (/^DEV info: Изолированная сессия\b/.test(message)) stage = "session";
+    if (/^DEV info: Изолированная сессия(?:\s|$)/.test(message)) stage = "session";
     else if (/^DEV revision: [a-f0-9]{40} · metadata\b/.test(message)) {
       stage = "metadataRevision";
       metadataSha = /^DEV revision: ([a-f0-9]{40})/.exec(message)[1];
@@ -72,13 +72,13 @@ export function analyzeDevA1Timeline(log) {
       stage = "revision";
       revisionSha = /^DEV revision: ([a-f0-9]{40})/.exec(message)[1];
       reported.revisionReportedMs = reportedMilliseconds(message, /·\s*(\d+)\s*мс/);
-    } else if (/^DEV studio: Studio native worktree опубликован\b/.test(message)) stage = "worktree";
-    else if (/^DEV recovery: Studio A1 supervisor запущен\b/.test(message)) stage = "supervisor";
-    else if (/^DEV studio: Studio loopback endpoint готов\b/.test(message)) stage = "endpoint";
+    } else if (/^DEV studio: Studio native worktree опубликован(?:\s|$)/.test(message)) stage = "worktree";
+    else if (/^DEV recovery: Studio A1 supervisor запущен(?:\s|$)/.test(message)) stage = "supervisor";
+    else if (/^DEV studio: Studio loopback endpoint готов(?:\s|$)/.test(message)) stage = "endpoint";
     else if (/^DEV studio-output: DEV\b/.test(message) && /\bbuild=\d+ms\b/.test(message)) {
       stage = "bundle";
       reported.studioBuildReportedMs = reportedMilliseconds(message, /\bbuild=(\d+)ms\b/);
-    } else if (/^DEV studio: Studio metadata получена\b/.test(message)) stage = "metadataApplied";
+    } else if (/^DEV studio: Studio metadata получена(?:\s|$)/.test(message)) stage = "metadataApplied";
 
     if (stage && points[stage] === undefined) points[stage] = at;
   }
