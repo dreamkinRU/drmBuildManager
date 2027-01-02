@@ -19,7 +19,13 @@ PREFLIGHT_RUN = 53305646355
 EVIDENCE_ID = 18468631859
 EVIDENCE_SHA = "927a3b0762b9e4c79d34d10ce03176da3c17c12cb187fa6c0cfe0058a9fb82ed"
 EVIDENCE_NAME = "recovery-preview-0143-read-only-evidence"
-BRANCH = "feature/recovery-preview-0143-delivery"
+# The owner squash-merged #155. Bind its exact tree separately from the
+# already-tested source; never reinterpret the candidate as built at Develop.
+DEVELOP_SHA = "e9b1c7843de696c2aa4a626c3b4ea6b17393105f"
+DEVELOP_TREE = "e357ef99723e7fe3cdce9b7fc3e89bbd7b7b7f96"
+OLD_GATE_SHA = "4d9670d8507f80e20d7d298077a95626c1613665"
+OLD_PLAN_RUN = 53308901955
+BRANCH = "feature/recovery-preview-0143-rebind"
 WORKFLOW = ".github/workflows/recovery-preview-0143-delivery.yml"
 PLAN_NAME = "recovery-preview-0143-transaction-plan"
 PUBLISH_LABEL = "publish-recovery-preview-0143"
@@ -33,11 +39,15 @@ FILES = {
 
 def scope(repo, head, c):
     require(pre.git(repo, "rev-parse", "HEAD") == head, "Checkout mismatch")
-    require(pre.git(repo, "rev-list", "--parents", "-n", "1", head).split() == [head, PREFLIGHT_SHA],
-            "Delivery must be one direct child of the read-only gate")
+    require(pre.git(repo, "rev-list", "--parents", "-n", "1", head).split() == [head, DEVELOP_SHA],
+            "Rebind must be one direct child of pinned Develop")
+    require(pre.git(repo, "rev-list", "--parents", "-n", "1", DEVELOP_SHA).split()
+            == [DEVELOP_SHA, c["source"]], "Develop squash parent mismatch")
+    require(pre.git(repo, "rev-parse", DEVELOP_SHA + "^{tree}") == DEVELOP_TREE,
+            "Merged gate tree mismatch")
     require(pre.git(repo, "rev-parse", "HEAD:portable-next") == c["builderTree"], "Builder tree changed")
-    changes = pre.git(repo, "diff", "--name-status", "--no-renames", PREFLIGHT_SHA, head).splitlines()
-    require(len(changes) == len(FILES) and set(changes) == {"A\t" + p for p in FILES},
+    changes = pre.git(repo, "diff", "--name-status", "--no-renames", DEVELOP_SHA, head).splitlines()
+    require(len(changes) == len(FILES) and set(changes) == {"M\t" + p for p in FILES},
             "Delivery-only scope mismatch")
     require(not pre.git(repo, "status", "--porcelain", "--untracked-files=no"), "Checkout dirty")
 
@@ -78,7 +88,7 @@ def context(gate, env, event, mode, repo, c):
     def check(pr):
         require(pr["number"] == n and pr["state"] == "open" and pr["user"]["login"] == pre.OWNER
                 and pr["base"]["repo"]["full_name"] == REPO and pr["base"]["ref"] == "develop"
-                and pr["base"]["sha"] == c["source"] and pr["head"]["repo"]["full_name"] == REPO
+                and pr["base"]["sha"] == DEVELOP_SHA and pr["head"]["repo"]["full_name"] == REPO
                 and pr["head"]["ref"] == BRANCH and pr["head"]["sha"] == head, "Delivery PR identity changed")
         return authorization(pr, mode, head)
     approved = check(event["pull_request"])
@@ -89,12 +99,28 @@ def context(gate, env, event, mode, repo, c):
 
 
 def check_refs(gate, n, head, c):
-    pre.check_refs(gate, PREFLIGHT_PR, PREFLIGHT_SHA, c)
+    for branch, expected in (("main", c["main"]), ("develop", DEVELOP_SHA)):
+        got = gate.call("/git/ref/heads/" + branch)["object"]
+        require(got["type"] == "commit" and got["sha"] == expected, f"Ref moved: {branch}")
+    for number, accepted, merged in ((c["acceptedPr"], c["source"], c["source"]),
+                                     (155, OLD_GATE_SHA, DEVELOP_SHA)):
+        pr = gate.call(f"/pulls/{number}")
+        require(pr["number"] == number and pr["state"] == "closed" and pr["merged"] is True
+                and pr["merge_commit_sha"] == merged and pr["head"]["sha"] == accepted
+                and pr["head"]["repo"]["full_name"] == REPO
+                and pr["base"]["repo"]["full_name"] == REPO and pr["base"]["ref"] == "develop",
+                f"Accepted PR integration mismatch: {number}")
+    # Historic evidence is tied to immutable SHA/run/artifact, not the old
+    # PR's mutable open/base status after the owner has integrated its tree.
+    old = gate.call(f"/git/commits/{OLD_GATE_SHA}")
+    require(old["sha"] == OLD_GATE_SHA and old["tree"]["sha"] == DEVELOP_TREE
+            and [p["sha"] for p in old["parents"]] == [PREFLIGHT_SHA],
+            "Original delivery tree mismatch")
     ref = gate.call("/git/ref/heads/" + quote(BRANCH, safe="/"))["object"]
     pr = gate.call(f"/pulls/{n}")
     require(ref["type"] == "commit" and ref["sha"] == head
             and pr["state"] == "open" and pr["head"]["sha"] == head
-            and pr["base"]["sha"] == c["source"], "Delivery ref/PR moved")
+            and pr["base"]["sha"] == DEVELOP_SHA, "Delivery ref/PR moved")
 
 
 def proof_run(gate, run, path, branch, head, success=True):
@@ -158,6 +184,7 @@ def plan_receipt(c, n, head, run):
     return {"schema": "dbm-recovery-preview-0143-transaction-plan-v1", "status": "PASS",
             "publishAuthorized": False, "publication": "NOT_RUN", "physicalAcceptance": "NOT_RUN",
             "gatePr": n, "gateSha": head, "gateRun": run, "source": c["source"], "version": c["version"],
+            "develop": DEVELOP_SHA, "developTree": DEVELOP_TREE, "mergedGate": OLD_GATE_SHA,
             "evidenceId": EVIDENCE_ID, "evidenceSha": EVIDENCE_SHA, "candidateHashes": c["candidateHashes"],
             "preview": c["channels"]["preview"], "stable": c["channels"]["stable"],
             "builderCompilations": 0, "studioCompilations": 0}
@@ -175,6 +202,17 @@ def verify_plan(gate, c, n, head, approved):
     gate.download_zip(a, expected, gate.root / "approved-plan", {"plan.json": 1_000_000}, 2_000_000)
     receipt = json.loads((gate.root / "approved-plan" / "plan.json").read_text(encoding="utf-8"))
     require(receipt == plan_receipt(c, n, head, run), "Plan receipt mismatch")
+
+
+def prior_gate_unused(gate):
+    rows = gate.call(f"/actions/workflows/{quote(WORKFLOW.rsplit('/',1)[1])}/runs?head_sha={OLD_GATE_SHA}&per_page=100")
+    runs = rows["workflow_runs"]
+    require(rows["total_count"] == len(runs) < 100 and OLD_PLAN_RUN in {r["id"] for r in runs},
+            "Incomplete original delivery history")
+    for run in runs:
+        j = pre.jobs(gate, run["id"]).get("publish")
+        require(j is not None and j["conclusion"] == "skipped",
+                "Original publication already attempted or history incomplete")
 
 
 def publish_once(gate, head, current):
@@ -279,6 +317,7 @@ class Delivery(Gate):
 
 def fresh(gate, n, head, c):
     check_refs(gate, n, head, c)
+    prior_gate_unused(gate)
     pre.verify_ci(gate, c)
     pre.verify_artifact(gate, c["fast"], c)
     pre.verify_artifact(gate, c["production"], c)

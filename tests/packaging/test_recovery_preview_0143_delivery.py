@@ -199,6 +199,75 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.api.writes, [])
 
 
+class RebindTests(unittest.TestCase):
+    def setUp(self):
+        self.c = {"main": "1" * 40, "source": "2" * 40, "acceptedPr": 153,
+                  "builderTree": "3" * 40}
+        self.routes = {}
+        for branch, sha in (("main", self.c["main"]), ("develop", d.DEVELOP_SHA), (d.BRANCH, HEAD)):
+            self.routes["/git/ref/heads/" + branch] = {"object": {"type": "commit", "sha": sha}}
+        for n, head, merged in ((153, self.c["source"], self.c["source"]), (155, d.OLD_GATE_SHA, d.DEVELOP_SHA)):
+            self.routes[f"/pulls/{n}"] = {"number": n, "state": "closed", "merged": True,
+                "merge_commit_sha": merged, "head": {"sha": head, "repo": {"full_name": d.REPO}},
+                "base": {"ref": "develop", "repo": {"full_name": d.REPO}}}
+        self.routes["/git/commits/" + d.OLD_GATE_SHA] = {"sha": d.OLD_GATE_SHA,
+            "tree": {"sha": d.DEVELOP_TREE}, "parents": [{"sha": d.PREFLIGHT_SHA}]}
+        self.routes["/pulls/156"] = {"state": "open", "head": {"sha": HEAD}, "base": {"sha": d.DEVELOP_SHA}}
+        self.gate = type("Gate", (), {"call": lambda _, path: self.routes[path]})()
+
+    def test_exact_rebind_preserves_source(self):
+        d.check_refs(self.gate, 156, HEAD, self.c)
+        self.assertNotEqual(d.DEVELOP_SHA, self.c["source"])
+
+    def test_develop_movement_rejected(self):
+        self.routes["/git/ref/heads/develop"]["object"]["sha"] = self.c["source"]
+        with self.assertRaisesRegex(RuntimeError, "Ref moved: develop"):
+            d.check_refs(self.gate, 156, HEAD, self.c)
+
+    def test_wrong_merged_gate_rejected(self):
+        self.routes["/pulls/155"]["merge_commit_sha"] = self.c["source"]
+        with self.assertRaisesRegex(RuntimeError, "integration mismatch: 155"):
+            d.check_refs(self.gate, 156, HEAD, self.c)
+
+    def test_wrong_historical_tree_rejected(self):
+        self.routes["/git/commits/" + d.OLD_GATE_SHA]["tree"]["sha"] = "0" * 40
+        with self.assertRaisesRegex(RuntimeError, "Original delivery tree mismatch"):
+            d.check_refs(self.gate, 156, HEAD, self.c)
+
+    def test_prior_gate_must_not_have_published(self):
+        class Api:
+            def call(self, *_):
+                return {"total_count": 1, "workflow_runs": [{"id": d.OLD_PLAN_RUN}]}
+        with patch.object(d.pre, "jobs", return_value={"publish": {"conclusion": "skipped"}}):
+            d.prior_gate_unused(Api())
+        with patch.object(d.pre, "jobs", return_value={"publish": {"conclusion": "failure"}}):
+            with self.assertRaisesRegex(RuntimeError, "Original publication already attempted"):
+                d.prior_gate_unused(Api())
+
+    def test_prior_gate_missing_history_fails_closed(self):
+        class Api:
+            def call(self, *_):
+                return {"total_count": 0, "workflow_runs": []}
+        with self.assertRaisesRegex(RuntimeError, "Incomplete original delivery history"):
+            d.prior_gate_unused(Api())
+
+    def test_scope_accepts_only_four_modified_files(self):
+        outputs = {
+            ("rev-parse", "HEAD"): HEAD,
+            ("rev-list", "--parents", "-n", "1", HEAD): HEAD + " " + d.DEVELOP_SHA,
+            ("rev-list", "--parents", "-n", "1", d.DEVELOP_SHA): d.DEVELOP_SHA + " " + self.c["source"],
+            ("rev-parse", d.DEVELOP_SHA + "^{tree}"): d.DEVELOP_TREE,
+            ("rev-parse", "HEAD:portable-next"): self.c["builderTree"],
+            ("diff", "--name-status", "--no-renames", d.DEVELOP_SHA, HEAD): "\n".join("M\t" + p for p in d.FILES),
+            ("status", "--porcelain", "--untracked-files=no"): "",
+        }
+        with patch.object(d.pre, "git", side_effect=lambda _, *args: outputs[args]):
+            d.scope(None, HEAD, self.c)
+            outputs[("diff", "--name-status", "--no-renames", d.DEVELOP_SHA, HEAD)] += "\nM\tportable-next/Cargo.toml"
+            with self.assertRaisesRegex(RuntimeError, "Delivery-only scope mismatch"):
+                d.scope(None, HEAD, self.c)
+
+
 class OneShotTests(unittest.TestCase):
     def test_failed_evidence_upload_does_not_authorize_rollback(self):
         class Api:
