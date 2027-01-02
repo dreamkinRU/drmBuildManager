@@ -7,6 +7,7 @@ param(
     [ValidateRange(1, 10)][int]$Repeat = 3,
     [switch]$SelfTest,
     [switch]$PhysicalPreflight,
+    [switch]$SelfDiagnostics,
     [string]$OwnerCommand = '',
     [string]$BuilderExe = '',
     [string]$StudioExe = '',
@@ -1566,12 +1567,32 @@ function Invoke-PhysicalPreflight {
 
 $mode = 'PLAN'
 try {
-    if ($SelfTest -and $PhysicalPreflight) {
-        throw 'SelfTest and PhysicalPreflight are mutually exclusive'
+    if (([int]$SelfTest.IsPresent + [int]$PhysicalPreflight.IsPresent + [int]$SelfDiagnostics.IsPresent) -gt 1) {
+        throw 'SelfTest, PhysicalPreflight and SelfDiagnostics are mutually exclusive'
     }
     if ($SelfTest) {
         $mode = 'SELF_TEST'
         $report = Invoke-SelfTest
+    } elseif ($SelfDiagnostics) {
+        $mode = 'SELF_DIAGNOSTICS'
+        if ([string]::IsNullOrWhiteSpace($BuilderExe)) { throw 'SelfDiagnostics requires BuilderExe' }
+        $artifact = Get-ArtifactIdentity $BuilderExe
+        $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($artifact['path'])
+        $report = New-BaseReport $mode 'NOT_RUN' $false
+        $report['builderDiagnostics'] = [ordered]@{
+            executable = $artifact
+            fileVersion = $version.FileVersion
+            productVersion = $version.ProductVersion
+            channel = 'UNKNOWN'
+            channelEvidence = 'No trusted manifest or cache receipt compared'
+            physicalAcceptance = 'NOT_RUN'
+        }
+        $report['diagnosticsStatus'] = 'PASS'
+        if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
+            throw 'SelfDiagnostics emits JSON to stdout only; omit OutputDirectory'
+        }
+        Write-Output ($report | ConvertTo-Json -Depth 12)
+        exit 0
     } elseif ($PhysicalPreflight) {
         $mode = 'PHYSICAL_PREFLIGHT'
         $report = Invoke-PhysicalPreflight
