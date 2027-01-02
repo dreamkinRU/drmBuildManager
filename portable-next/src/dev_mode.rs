@@ -4132,12 +4132,12 @@ mod tests {
         let child = spawn_studio(&session).unwrap();
         let pid = child.child.id();
         let mut runtime = StudioRuntime { child: Some(child), restart_at: None, attempts: 0 };
-        for _ in 0..50 {
+        for _ in 0..150 {
             service_studio(&app, &inner, &mut session, 0, &cancel, &mut runtime).unwrap();
             if inner.lock().unwrap().snapshot.endpoint_url.is_some() { break; }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let endpoint = inner.lock().unwrap().snapshot.endpoint_url.clone().unwrap();
+        let endpoint = inner.lock().unwrap().snapshot.endpoint_url.clone().unwrap_or_else(|| panic!("Studio endpoint не получен; журнал: {}", std::fs::read_to_string(session.logs().join("dev.jsonl")).unwrap_or_default()));
         assert!(endpoint.starts_with("http://127.0.0.1:"));
         let journal = std::fs::read_to_string(session.logs().join("dev.jsonl")).unwrap();
         assert!(!journal.contains("http://127.0.0.1"), "capability URL leaked into journal");

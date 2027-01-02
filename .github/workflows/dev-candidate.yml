@@ -58,9 +58,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
