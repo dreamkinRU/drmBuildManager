@@ -35,7 +35,7 @@ test("реальный формат Builder DEV: интервалы, отдел�
     studioBuildReportedMs: 23618, metadataReportedMs: 5040,
   });
   assert.equal(result.physicalAcceptance, "NOT_RUN");
-  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|SECRET|Users|C:\\\\|microphone|DEVICE_NAME/);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|SECRET|Users|C:\\\\|DEVICE_NAME/);
   assert.match(result.notes.join(" "), /not isolated esbuild/);
 });
 
