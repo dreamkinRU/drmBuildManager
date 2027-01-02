@@ -91,7 +91,7 @@ class RouteTests(unittest.TestCase):
         source = inspect.getsource(rc.dev_check)
         self.assertIn('report["rust_changed_files"]', source)
         self.assertIn('report["rust_verification"]', source)
-        self.assertIn('"REQUIRED" if rust_paths else "NOT_REQUIRED"', source)
+        self.assertIn('"REQUIRED" if rust_paths or ".github/workflows/dev-candidate.yml" in paths else "NOT_REQUIRED"', source)
         self.assertIn('p.startswith("portable-next/")', source)
         self.assertIn('p.endswith(".rs")', source)
         self.assertIn('{"Cargo.toml", "Cargo.lock"}', source)
