@@ -1,6 +1,6 @@
 param(
     [ValidatePattern('^[a-f0-9]{40}$')]
-    [string]$StudioSha = 'c43bc8b103fc21f3c6e1be0535a944909cecb0c4'
+    [string]$StudioSha = '27ff62c44df1350855294343d20294beefd1fec8'
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $PSScriptRoot).Path
