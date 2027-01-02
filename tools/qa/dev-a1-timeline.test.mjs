@@ -72,3 +72,21 @@ test("ограничение входа и отказ от частных пол
   assert.deepEqual(x.stagesObserved, []);
   assert.doesNotMatch(JSON.stringify(x), /token-and-path/);
 });
+
+test("перемешанные DEV-сессии не получают выдуманную длительность", () => {
+  const log = [
+    "[10:00:00] DEV команда принята за 1 мс",
+    "[10:00:01] DEV info: Изолированная сессия · C:\\Users\\A",
+    `[10:00:02] DEV revision: ${A} · studio-native-pending · develop · 200 мс`,
+    "[10:00:03] DEV info: Изолированная сессия · C:\\Users\\B",
+    `[10:00:04] DEV revision: ${B} · studio-native-pending · develop · 200 мс`,
+    "[10:00:05] DEV studio: Studio loopback endpoint готов",
+    "[10:00:06] DEV studio-output: DEV develop · bbbbbbbb build=400ms",
+  ].join("\\n");
+  const result = analyzeDevA1Timeline(log);
+  assert.equal(result.sessionAmbiguous, true);
+  assert.equal(result.revisionSha, null);
+  assert.equal(result.metadataSha, null);
+  assert.ok(Object.values(result.intervals).every(value => value === null));
+  assert.doesNotMatch(JSON.stringify(result), /Users|\\\\A|\\\\B/);
+});
