@@ -705,13 +705,13 @@ async function pollDev(){
   await requestDevBundle(snap);
  }catch(error){if(devActive())$('devOperation').textContent='Статус DEV временно недоступен: '+String(error);}
 }
-async function beginDev(branch){
+async function beginDev(branch,cacheOnly=false){
  const name=String(branch||'').trim();
  if(devBusy||building||updating||appUpdating||appRunning||!active)return;
  devBusy=true;const started=Date.now();renderDev();
  try{
   const studio=isStudioOrigin(active.origin);
-  const snap=await invoke('dev_start',{workspace:active.workspace,branch:name,nativeExe:studio?$('devNativeExe').value.trim()||null:null});
+  const snap=await invoke('dev_start',{workspace:active.workspace,branch:name,nativeExe:studio?$('devNativeExe').value.trim()||null:null,cacheOnly});
   devOperationMs=Math.max(0,Date.now()-started);devSnapshot=snap;devCssSha='';devBundleSha='';devReloadPending=false;window.__DBM_DEV_FAILED_SHA__='';log('DEV команда принята за '+devOperationMs+' мс · '+name);
  }catch(error){devSnapshot={active:false,mode:'stable',phase:'failed',branch:name,operation:String(error),events:[],actions:[],changedPaths:[]};log('DEV не запущен: '+String(error));}
  finally{devBusy=false;renderDev();}
@@ -746,6 +746,11 @@ async function showSavedDevSessions(){
     log('Выбрана сохранённая ветка DEV: '+row.branch+'. Для входа нажмите DEV.');
    };
    list.append(item);
+   if(project==='drmBuildManager'){
+    const restore=document.createElement('button');restore.type='button';restore.className='secondary';restore.textContent='Восстановить из кэша · '+row.branch;
+    restore.onclick=()=>{if(active?.workspace!==workspace||active?.origin!==origin||devActive()||devBusy)return; $('devBranch').value=row.branch;void beginDev(row.branch,true);};
+    list.append(restore);
+   }
   }
  }catch(error){list.textContent='Список DEV недоступен: '+String(error);}
  finally{button.disabled=false;}
