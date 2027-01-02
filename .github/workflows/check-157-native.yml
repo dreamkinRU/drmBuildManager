@@ -1,0 +1,67 @@
+name: P0 #157 targeted native verification
+on:
+  pull_request:
+    branches: ['feature/studio-a1-trusted-root-compact-dev']
+    types: [opened]
+    paths: ['.github/workflows/check-157-native.yml']
+permissions:
+  contents: read
+concurrency:
+  group: check-157-native-once
+  cancel-in-progress: false
+jobs:
+  native:
+    if: >-
+      github.repository == 'dreamkinRU/drmBuildManager' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feature/check-157-native' &&
+      github.event.pull_request.base.sha == '3d152428f0d934445e65d7eff5a8672ebf325136' &&
+      github.event.pull_request.draft &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      DBM_RUST: 1.100.1-x86_64-pc-windows-msvc
+      CARGO_TARGET_DIR: ${{ runner.temp }}/dbm-check-157-target
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: '3d152428f0d934445e65d7eff5a8672ebf325136'
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify exact candidate tree (no release)
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '3d152428f0d934445e65d7eff5a8672ebf325136') { throw 'Candidate SHA mismatch' }
+          if ((git rev-parse HEAD:portable-next) -ne 'e8b2386771b0e9281b4f15d2438b4a9c53f15084') { throw 'Builder tree mismatch' }
+      - name: Install pinned Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:DBM_RUST --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup default $env:DBM_RUST
+          if ($LASTEXITCODE) { throw 'Rust selection failed' }
+          rustc -Vv
+      - name: Compile test-only Builder and exercise exact trusted-root regression
+        shell: pwsh
+        run: |
+          cargo test --profile live-dev --locked --manifest-path portable-next/Cargo.toml dev_mode::tests::studio_main_without_a1_uses_separately_selected_trusted_checkout -- --exact --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/check-157-trusted.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Native trusted-root test failed' }
+          if (-not (Select-String -Path "$env:RUNNER_TEMP/check-157-trusted.txt" -Pattern 'test result: ok\. 1 passed; 0 failed')) { throw 'Expected exactly one successful test' }
+      - name: Validate existing A1 contract and fail-closed behavior
+        shell: pwsh
+        run: |
+          cargo test --profile live-dev --locked --manifest-path portable-next/Cargo.toml dev_mode::tests::studio_contract_classification_and_endpoint_are_fail_closed -- --exact --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/check-157-contract.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'A1 contract regression failed' }
+          if (-not (Select-String -Path "$env:RUNNER_TEMP/check-157-contract.txt" -Pattern 'test result: ok\. 1 passed; 0 failed')) { throw 'Expected exactly one successful test' }
+      - name: Preserve targeted test log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: check-157-native-evidence
+          path: ${{ runner.temp }}/check-157-*.txt
+          if-no-files-found: warn
+          retention-days: 7
