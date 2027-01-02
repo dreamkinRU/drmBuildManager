@@ -189,6 +189,8 @@ def dev_check(base: str, head: str, root: Path) -> dict[str, object]:
     if any(p in {"portable-next/ui/app.js", "portable-next/src/app_update.rs"} for p in paths):
         ui_tests.add("tests/packaging/test_one_click_update_ui.cjs")
     ui_tests.update(p for p in paths if p.startswith("tests/packaging/test_") and p.endswith(".cjs"))
+    if any(p.startswith("tools/qa/drm-acceptance") for p in paths):
+        ui_tests.add("tools/qa/drm-acceptance.static.test.mjs")
     for relative in sorted(ui_tests):
         path = inside(root, relative)
         require(path.is_file(), f"Required DEV UI regression missing: {relative}")
