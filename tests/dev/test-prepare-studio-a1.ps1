@@ -52,3 +52,5 @@ New-Item -ItemType Junction -Path $trusted -Target (Join-Path $root 'real-truste
 if ($LASTEXITCODE -eq 0) { throw 'Junction trusted root was accepted' }
 if (-not (Test-Path -LiteralPath (Join-Path $cache 'KEEP-ME'))) { throw 'Cache changed after junction rejection' }
 Write-Host 'PASS: repeated clean reuse, cache preservation, dirty/origin/junction rejection'
+
+exit 0
