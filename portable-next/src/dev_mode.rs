@@ -694,6 +694,43 @@ fn dev_root() -> Result<PathBuf, String> {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedDevSession {
+    id: String,
+    project: String,
+    branch: String,
+    running_sha: Option<String>,
+    last_good_sha: Option<String>,
+    phase: String,
+}
+
+#[tauri::command]
+pub(crate) fn dev_saved_sessions() -> Result<Vec<SavedDevSession>, String> {
+    let root = dev_root()?;
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Чтение каталога DEV: {e}")),
+    };
+    let (stable_exe, stable_config) = stable_identity()?;
+    let mut result = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let Ok(session) = Session::load_read_only(&entry.path()) else { continue; };
+        if session.stable_exe != stable_exe || session.stable_config != stable_config
+            || entry.file_name().to_str() != Some(session.id.as_str()) { continue; }
+        result.push(SavedDevSession {
+            id: session.id, project: session.project, branch: session.branch,
+            running_sha: session.running_sha, last_good_sha: session.last_good_sha,
+            phase: session.phase,
+        });
+    }
+    result.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(result)
+}
+
 fn stable_identity() -> Result<(PathBuf, PathBuf), String> {
     match (std::env::var_os("DBM_DEV_STABLE_EXE"), std::env::var_os("DBM_DEV_STABLE_CONFIG")) {
         (Some(exe), Some(config)) => {
@@ -811,9 +848,10 @@ impl Session {
         Ok(session)
     }
 
-    fn load(root: &Path) -> Result<Self, String> {
+    // Проверка сохранённой сессии без восстановления транзакций.
+    fn load_read_only(root: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(root.join("session.json")).map_err(|e| format!("Чтение сессии DEV: {e}"))?;
-        let mut session: Self = serde_json::from_slice(&bytes).map_err(|e| format!("Разбор сессии DEV: {e}"))?;
+        let session: Self = serde_json::from_slice(&bytes).map_err(|e| format!("Разбор сессии DEV: {e}"))?;
         if session.schema_version != 1 || session.id.len() != 16 || !valid_branch(&session.branch) || project_origin(&session.origin).as_ref().map(|(name, canonical)| (*name, canonical.as_str())) != Some((session.project.as_str(), session.origin.as_str())) {
             return Err("Некорректный контракт сессии DEV".into());
         }
@@ -837,6 +875,12 @@ impl Session {
         } else if session.studio_root.is_some() || session.studio_executable.is_some() {
             return Err("Builder DEV session содержит Studio launch identity".into());
         }
+        Ok(session)
+    }
+
+    fn load(root: &Path) -> Result<Self, String> {
+        let mut session = Self::load_read_only(root)?;
+        let expected = root.canonicalize().map_err(|e| e.to_string())?;
         if session.project == "drmLLMstudio" {
             let recovery = recover_studio_transaction(&mut session)?;
             if recovery.is_some() { session.recovery = recovery; }
@@ -2004,10 +2048,24 @@ pub(crate) async fn dev_export(state:tauri::State<'_,DevState>)->Result<String,S
 }
 
 fn restart_dev(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, candidate: &CoreRestart, cancel: &AtomicBool, jobs: &Arc<Mutex<JobState>>) -> Result<RestartOutcome, String> {
-    verify_core_candidate(session, candidate)?;
-    let result = restart_dev_gated_with_spawn(app, inner, session, generation, candidate, cancel, |session| { flush_before_spawn(app,session)?; spawn_with_health(session, &candidate.executable, true) }, |session, candidate| {
+    let verify_started = std::time::Instant::now();
+    let verified = verify_core_candidate(session, candidate);
+    record_stage(inner, generation, "restart.verify.initial", &candidate.sha, if verified.is_ok() { "ok" } else { "error" }, verify_started, None);
+    verified?;
+    let result = restart_dev_gated_with_spawn(app, inner, session, generation, candidate, cancel, |session| {
+        let started = std::time::Instant::now();
+        let flushed = flush_before_spawn(app, session);
+        record_stage(inner, generation, "restart.checkpoint", &candidate.sha, if flushed.is_ok() { "ok" } else { "error" }, started, None);
+        flushed?;
+        spawn_with_health(session, &candidate.executable, true)
+    }, |session, candidate| {
         let final_gate = session.phase == "restarting";
-        if final_gate { verify_core_candidate(session, candidate)?; }
+        if final_gate {
+            let started = std::time::Instant::now();
+            let verified = verify_core_candidate(session, candidate);
+            record_stage(inner, generation, "restart.verify.final", &candidate.sha, if verified.is_ok() { "ok" } else { "error" }, started, None);
+            verified?;
+        }
         if !final_gate && dev_activation_pending() {
             return Ok(RestartGate::Deferred("Другое переключение DEV уже выполняется".into()));
         }
@@ -2075,8 +2133,15 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
         session.restart_deferred_reason = None;
         session.save()?;
         publish(inner, session, generation);
-        let (mut child, health) = spawn(session)?;
-        match wait_for_health(&mut child, &health, cancel) {
+        let health_started = std::time::Instant::now();
+        let spawned = spawn(session);
+        if spawned.is_err() {
+            record_stage(inner, generation, "restart.health", &candidate.sha, "error", health_started, None);
+        }
+        let (mut child, health) = spawned?;
+        let health_result = wait_for_health(&mut child, &health, cancel);
+        record_stage(inner, generation, "restart.health", &candidate.sha, if health_result.is_ok() { "ok" } else { "error" }, health_started, None);
+        match health_result {
             Ok(()) => match gate(session, candidate) {
                 Ok(RestartGate::Ready) => {
                     activate_core(session, candidate);
@@ -2725,7 +2790,7 @@ fn restart_from_hit(session: &mut Session, revision: &Revision, identity: &CoreI
     Ok(candidate)
 }
 
-fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, initial: bool, cancel: &AtomicBool) -> Result<Option<CoreRestart>, String> {
+fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, initial: bool, cancel: &AtomicBool, cache_only: bool) -> Result<Option<CoreRestart>, String> {
     let started = std::time::Instant::now();
     let fetch_started = std::time::Instant::now();
     let network_started = std::time::Instant::now();
@@ -2760,6 +2825,7 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
         return Ok(None);
     };
     if session.project == "drmLLMstudio" {
+        if cache_only { return Err("Восстановление только из кэша доступно для Builder".into()); }
         return process_studio_revision(app, inner, session, generation, &revision, initial, started).map(|_| None);
     }
     let already_processed = initial && session.last_good_sha.as_deref() == Some(revision.sha.as_str());
@@ -2860,6 +2926,10 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
                 hit
             }
             None => {
+                if cache_only {
+                    session.building_sha = None;
+                    return Err("Восстановление DEV: совместимый проверенный Core отсутствует; автоматическая компиляция запрещена".into());
+                }
                 let build_started = std::time::Instant::now();
                 let built = run_core_build(app, inner, session, generation, &revision, &target_identity, cancel);
                 record_stage(inner, generation, "cargo.build", &revision.sha, if built.is_ok() { "ok" } else { "error" }, build_started, Some(false));
@@ -3143,7 +3213,7 @@ fn fail_revision(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: 
     record(app, inner, session, generation, "error", error, None);
 }
 
-fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: Session, generation: u64, cancel: Arc<AtomicBool>, jobs: Arc<Mutex<JobState>>) {
+fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: Session, generation: u64, cancel: Arc<AtomicBool>, jobs: Arc<Mutex<JobState>>, cache_only: bool) {
     let mut initial = true;
     let mut studio = StudioRuntime::default();
     let mut deferred: Option<CoreRestart> = None;
@@ -3185,7 +3255,7 @@ fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: S
             }
         }
         let mut immediate = false;
-        match process_once(&app, &inner, &mut session, generation, initial, &cancel) {
+        match process_once(&app, &inner, &mut session, generation, initial, &cancel, cache_only) {
             Ok(candidate) => {
                 initial = false;
                 if candidate.is_none() && session.prepared_core.is_none() {
@@ -3214,6 +3284,7 @@ fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: S
                 } else {
                     deferred = None;
                     fail_revision(&app, &inner, &mut session, generation, error, cancel.load(Ordering::Relaxed));
+                    if cache_only { return; }
                     immediate = session.queue.pending_sha().is_some();
                 }
                 initial = false;
@@ -3263,7 +3334,7 @@ fn spawn_worker(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: S
     let thread_app = app.clone();
     let thread_inner = inner.clone();
     let thread_cancel = cancel.clone();
-    let handle = std::thread::Builder::new().name("builder-live-dev".into()).spawn(move || run_worker(thread_app, thread_inner, session, generation, thread_cancel, jobs)).map_err(|e| e.to_string())?;
+    let handle = std::thread::Builder::new().name("builder-live-dev".into()).spawn(move || run_worker(thread_app, thread_inner, session, generation, thread_cancel, jobs, false)).map_err(|e| e.to_string())?;
     inner.lock().map_err(|e| e.to_string())?.worker = Some(handle);
     Ok(())
 }
@@ -3273,7 +3344,7 @@ fn starting_snapshot(workspace: &str, branch: &str) -> DevSnapshot {
 }
 
 #[tauri::command]
-pub(crate) async fn dev_start(app: tauri::AppHandle, app_state: tauri::State<'_, AppState>, state: tauri::State<'_, DevState>, workspace: String, branch: String, native_exe: Option<String>) -> Result<DevSnapshot, String> {
+pub(crate) async fn dev_start(app: tauri::AppHandle, app_state: tauri::State<'_, AppState>, state: tauri::State<'_, DevState>, workspace: String, branch: String, native_exe: Option<String>, cache_only: Option<bool>) -> Result<DevSnapshot, String> {
     if !valid_branch(&branch) { return Err("Допустимы только develop и feature/<имя>".into()); }
     let jobs = app_state.0.clone();
     let job = app_state.0.lock().map_err(|e| e.to_string())?;
@@ -3317,7 +3388,7 @@ pub(crate) async fn dev_start(app: tauri::AppHandle, app_state: tauri::State<'_,
                 let root = session.root.display().to_string();
                 record(&thread_app, &thread_inner, &mut session, generation, "info", format!("Изолированная сессия · {root}"), None);
                 if thread_cancel.load(Ordering::Relaxed) { return; }
-                run_worker(thread_app, thread_inner, session, generation, thread_cancel, jobs);
+                run_worker(thread_app, thread_inner, session, generation, thread_cancel, jobs, cache_only.unwrap_or(false));
             }
             Err(error) => {
                 if let Ok(mut current) = thread_inner.lock() {
@@ -4326,6 +4397,58 @@ mod tests {
     }
 
     #[test]
+    fn restart_health_timing_records_success_and_spawn_failure() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-health-metrics-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (mut session, revision) = restart_fixture(&base);
+        let app = FixtureApp::default();
+        let inner = Arc::new(Mutex::new(DevInner::default()));
+        let cancel = AtomicBool::new(false);
+        let candidate_path = base.join("candidate.exe");
+        std::fs::write(&candidate_path, b"candidate").unwrap();
+        let candidate = CoreRestart {
+            sha: revision.sha.clone(),
+            source_sha: revision.sha.clone(),
+            key: "b".repeat(64),
+            native_key: "n".repeat(64),
+            cache_key: "b".repeat(64),
+            executable: candidate_path,
+        };
+        session.prepared_core = Some(candidate.prepared());
+        let ready_path = session.logs().join("health-metrics-valid.ready");
+        let spawned_path = ready_path.clone();
+        let outcome = restart_dev_with_spawn(&app, &inner, &mut session, 0, &candidate, &cancel, move |_| {
+            Ok((health_child("valid", &spawned_path), spawned_path.clone()))
+        });
+        assert!(outcome.is_ok(), "{outcome:?}");
+        {
+            let state = inner.lock().unwrap();
+            let health: Vec<_> = state.snapshot.stage_metrics.iter()
+                .filter(|metric| metric.stage == "restart.health").collect();
+            assert_eq!(health.len(), 1);
+            assert_eq!(health[0].status, "ok");
+            assert_eq!(health[0].sha, revision.sha);
+        }
+
+        let error = restart_dev_with_spawn(&app, &inner, &mut session, 0, &candidate, &cancel, |_| {
+            Err("fixture spawn refused".into())
+        }).unwrap_err();
+        assert!(error.contains("fixture spawn refused"), "{error}");
+        {
+            let state = inner.lock().unwrap();
+            let health: Vec<_> = state.snapshot.stage_metrics.iter()
+                .filter(|metric| metric.stage == "restart.health").collect();
+            assert_eq!(health.len(), 2);
+            assert_eq!(health[1].status, "error");
+            assert_eq!(health[1].sha, revision.sha);
+            assert!(state.snapshot.stage_metrics.iter().any(|metric| metric.stage == "restart.gate" && metric.status == "error"));
+        }
+        assert_eq!(session.last_good_sha.as_deref(), Some(revision.sha.as_str()));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn restart_health_ack_and_rollback_preserve_last_good() {
         let base = std::env::temp_dir().join(format!("dbm-dev-restart-{}-{}", std::process::id(), nonce()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4661,14 +4784,14 @@ mod tests {
         std::fs::create_dir_all(remote.join("docs")).unwrap();
         std::fs::write(remote.join("docs/DEV_LIVE.md"), "docs").unwrap();
         commit_fixture(&remote, "docs");
-        assert!(process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().is_none());
+        assert!(process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().is_none());
         assert_eq!(session.classification, "metadata");
         assert_eq!(session.running_sha.as_deref(), Some(first.sha.as_str()));
         assert_eq!(session.compile_count, 0);
 
         std::fs::write(remote.join("portable-next/ui/app.js"), "console.log('hot');").unwrap();
         commit_fixture(&remote, "frontend");
-        assert!(process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().is_none());
+        assert!(process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().is_none());
         assert_eq!(session.classification, "frontend-js");
         assert_eq!(session.running_sha.as_deref(), Some(first.sha.as_str()));
         assert_eq!(session.compile_count, 0);
@@ -4676,7 +4799,7 @@ mod tests {
         std::fs::create_dir_all(remote.join("misc")).unwrap();
         std::fs::write(remote.join("misc/note.bin"), b"unrelated").unwrap();
         commit_fixture(&remote, "unrelated");
-        assert!(process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().is_none());
+        assert!(process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().is_none());
         assert_eq!(session.classification, "external");
         assert_eq!(session.compile_count, 0);
         let previous = session.current_sha.clone().unwrap();
@@ -4689,7 +4812,7 @@ mod tests {
         session.current_sha = Some(previous.clone());
         session.last_good_sha = Some(previous.clone());
         session.phase = "ready".into();
-        let candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().expect("native revision requires restart");
+        let candidate = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().expect("native revision requires restart");
         verify_core_candidate(&session, &candidate).unwrap();
         assert_eq!(session.classification, "core");
         assert_eq!(candidate.sha, native.sha);
@@ -4729,14 +4852,14 @@ mod tests {
 
         std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
         let rust = commit_fixture(&remote, "rust-a");
-        let rust_candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().expect("rust revision requires a candidate");
+        let rust_candidate = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().expect("rust revision requires a candidate");
         assert_eq!(rust_candidate.sha, rust);
         assert_eq!(session.compile_count, 1);
         assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
 
         std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
         let css = commit_fixture(&remote, "css-b");
-        let css_candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().expect("compatible prepared Core must be reused");
+        let css_candidate = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().expect("compatible prepared Core must be reused");
         assert_eq!(css_candidate.sha, css);
         assert_eq!(session.compile_count, 1, "CSS revision recompiled a compatible prepared Core");
         assert_eq!(css_candidate.key, rust_candidate.key);
@@ -4747,7 +4870,7 @@ mod tests {
 
         std::fs::write(remote.join("portable-next/ui/app.js"), "console.log('js-c');").unwrap();
         let javascript = commit_fixture(&remote, "js-c");
-        let js_candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().expect("latest frontend must reuse the same Core");
+        let js_candidate = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().expect("latest frontend must reuse the same Core");
         assert_eq!(js_candidate.sha, javascript);
         assert_eq!(js_candidate.key, rust_candidate.key);
         assert_eq!(js_candidate.source_sha, rust);
@@ -4774,7 +4897,7 @@ mod tests {
         for (name, content, classification) in [("style.css", "css-d", "frontend-css"), ("app.js", "console.log('js-e');", "frontend-js"), ("style.css", "css-f", "frontend-css")] {
             std::fs::write(remote.join("portable-next/ui").join(name), content).unwrap();
             let sha = commit_fixture(&remote, classification);
-            assert!(process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().is_none());
+            assert!(process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().is_none());
             assert_eq!(session.current_sha.as_deref(), Some(sha.as_str()));
             assert_eq!(session.classification, classification);
             assert_eq!(session.compile_count, 1);
@@ -4794,11 +4917,11 @@ mod tests {
 
         std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
         commit_fixture(&remote, "rust-a");
-        let first = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        let first = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().unwrap();
         assert_eq!(session.compile_count, 1);
         std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-b\"); }\n").unwrap();
         let rust_b = commit_fixture(&remote, "rust-b");
-        let second = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        let second = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().unwrap();
         assert_eq!(session.compile_count, 2);
         assert_eq!(second.sha, rust_b);
         assert_eq!(second.source_sha, rust_b);
@@ -4826,12 +4949,12 @@ mod tests {
         let cancel = AtomicBool::new(false);
         std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
         commit_fixture(&remote, "rust-a");
-        let candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        let candidate = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().unwrap();
         assert_eq!(session.compile_count, 1);
         std::fs::write(&candidate.executable, b"tampered").unwrap();
         std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
         commit_fixture(&remote, "css-b");
-        let error = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap_err();
+        let error = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap_err();
         assert!(error.contains("SHA-256"), "{error}");
         assert_eq!(session.compile_count, 1);
         assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
@@ -4849,20 +4972,20 @@ mod tests {
         let cancel = AtomicBool::new(false);
         std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
         let rust_a = commit_fixture(&remote, "rust-a");
-        let first = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        let first = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().unwrap();
         assert_eq!(session.compile_count, 1);
         session.phase = "building".into();
 
         std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
         let css_b = commit_fixture(&remote, "css-b");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel, std::time::Instant::now()).unwrap());
         std::fs::write(remote.join("portable-next/ui/app.js"), "console.log('js-c');").unwrap();
         let js_c = commit_fixture(&remote, "js-c");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel, std::time::Instant::now()).unwrap());
         assert_eq!(session.queue.pending_sha(), Some(js_c.as_str()));
         assert_eq!(session.queue.coalesced_count(), 1);
 
-        let latest = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        let latest = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().unwrap();
         assert_eq!(latest.sha, js_c);
         assert_eq!(latest.source_sha, first.source_sha);
         assert_eq!(latest.key, first.key);
@@ -4875,6 +4998,22 @@ mod tests {
     }
 
     #[test]
+    fn saved_dev_reentry_without_compatible_core_does_not_compile() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-reentry-no-build-{}-{}", std::process::id(), nonce()));
+        let (remote, mut session, previous, app, inner) = running_core_fixture(&base);
+        session.native_dev = false;
+        let before = session.compile_count;
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"new-native-input\"); }\n").unwrap();
+        commit_fixture(&remote, "new-native-input");
+        let result = process_once(&app, &inner, &mut session, 0, true, &AtomicBool::new(false), true);
+        assert!(matches!(result, Err(ref error) if error.contains("автоматическая компиляция запрещена")));
+        assert_eq!(session.compile_count, before);
+        assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
+        assert!(session.building_sha.is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn native_cache_reuses_verified_exe_after_candidate_state_loss() {
         let base = std::env::temp_dir().join(format!("dbm-dev-native-cache-recovery-{}-{}", std::process::id(), nonce()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4882,7 +5021,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
         let rust_a = commit_fixture(&remote, "rust-a");
-        let first = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        let first = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().unwrap();
         assert_eq!(session.compile_count, 1);
         session.prepared_core = None;
         session.phase = "ready".into();
@@ -4891,7 +5030,7 @@ mod tests {
         restored.native_dev = true;
         std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
         let css_b = commit_fixture(&remote, "css-b");
-        let candidate = process_once(&app, &inner, &mut restored, 0, true, &cancel).unwrap().unwrap();
+        let candidate = process_once(&app, &inner, &mut restored, 0, true, &cancel, false).unwrap().unwrap();
         assert_eq!(candidate.sha, css_b);
         assert_eq!(candidate.source_sha, rust_a);
         assert_eq!(candidate.key, first.key);
@@ -4909,10 +5048,10 @@ mod tests {
         let cancel = AtomicBool::new(false);
         std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
         let rust_a = commit_fixture(&remote, "rust-a");
-        let first = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        let first = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().unwrap();
         std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
         let css_b = commit_fixture(&remote, "css-b");
-        let prepared = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        let prepared = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap().unwrap();
         assert_eq!(prepared.source_sha, rust_a);
         assert_eq!(session.compile_count, 1);
         session.phase = "restarting".into();
@@ -4923,7 +5062,7 @@ mod tests {
         restored.recover().unwrap();
         assert_eq!(restored.prepared_core.as_ref().map(|candidate| candidate.target_sha.as_str()), Some(css_b.as_str()));
         assert_eq!(restored.running_sha.as_deref(), Some(previous.sha.as_str()));
-        let candidate = process_once(&app, &inner, &mut restored, 0, true, &cancel).unwrap().unwrap();
+        let candidate = process_once(&app, &inner, &mut restored, 0, true, &cancel, false).unwrap().unwrap();
         assert_eq!(candidate.sha, css_b);
         assert_eq!(candidate.source_sha, first.source_sha);
         assert_eq!(candidate.key, first.key);
@@ -4943,7 +5082,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         std::fs::write(remote.join("portable-next/src/main.rs"), "fn main( { not valid rust\n").unwrap();
         commit_fixture(&remote, "broken-rust");
-        let error = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap_err();
+        let error = process_once(&app, &inner, &mut session, 0, false, &cancel, false).unwrap_err();
         assert!(error.contains("Core build"), "{error}");
         assert_eq!(session.compile_count, 1);
         assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));

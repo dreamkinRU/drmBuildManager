@@ -21,7 +21,7 @@ function harness({response=newer,choices=[true],enabled=false}={}){
   messages.push($('appUpdateConfirmText').textContent);
   queueMicrotask(()=>{dialog.returnValue=choices.shift()===true?'accept':'cancel';const closed=closeListener;closeListener=null;closed();});
  };
- const context=vm.createContext({$,settings:{theme:'dark',previewUpdates:enabled},busy:false,building:false,updating:false,appUpdating:false,render:()=>{},log:s=>logs.push(s),
+ const context=vm.createContext({$,settings:{theme:'dark',previewUpdates:enabled},busy:false,building:false,updating:false,appUpdating:false,devBusy:false,devActive:()=>false,render:()=>{},log:s=>logs.push(s),
   window:{confirm:()=>{throw Error('Unexpected native confirm');},alert:s=>{throw Error('Unexpected alert: '+s);}},
   invoke:async(name,args)=>{calls.push({name,args:JSON.parse(JSON.stringify(args))});if(name==='check_app_update')return {...response};if(name==='save_settings')return args.settings;if(name==='install_app_update')return {started:true};throw Error(name);}
  });
@@ -98,4 +98,27 @@ test('Updater refuses concurrent build or source operation',async()=>{
   assert.equal(h.calls.length,0,flag);
   assert.equal(h.messages.length,0,flag);
  }
+});
+
+test('DEV blocks public updater before any IPC',async()=>{
+ const h=harness();h.context.devActive=()=>true;await h.run();
+ assert.equal(h.calls.length,0);
+ vm.runInContext('renderAppUpdate()',h.context);
+ assert.equal(h.nodes.get('appUpdate').disabled,true);
+ assert.match(h.nodes.get('appUpdate').textContent,/DEV/);
+});
+
+test('DEV activation during consent prevents channel write and install',async()=>{
+ const h=harness();const d=h.nodes.get('appUpdateConfirm'),show=d.showModal;
+ d.showModal=()=>{h.context.devActive=()=>true;show();};
+ await h.run();
+ assert.equal(h.calls.length,1);
+ assert.equal(h.context.settings.previewUpdates,false);
+ assert.match(h.nodes.get('appUpdateStatus').textContent,/DEV/);
+});
+test('DEV rendering refreshes public updater state',()=>{
+ const start=source.indexOf('function renderDev(){');
+ const end=source.indexOf('const devCssRequests',start);
+ assert.ok(start>=0&&end>start);
+ assert.match(source.slice(start,end),/renderAppUpdate\(\);/);
 });

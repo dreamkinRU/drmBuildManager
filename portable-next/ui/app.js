@@ -329,7 +329,7 @@ function status(value,kind='idle'){$('status').textContent=value;$('status').dat
 function navigate(page){if(page==='journal')setFullLog(true);}
 function setFullLog(on){$('buildLiveLog').scrollIntoView({block:'nearest'});}
 
-function renderAppUpdate(){$('appUpdate').disabled=appUpdating||building||busy||updating;$('appUpdate').textContent=appUpdating?'Обновление…':'Обновить приложение';}
+function renderAppUpdate(){const dev=devActive()||devBusy;$('appUpdate').disabled=dev||appUpdating||building||busy||updating;$('appUpdate').textContent=dev?'DEV · публичное обновление отключено':appUpdating?'Обновление…':'Обновить приложение';}
 function confirmAppUpdate(message,acceptLabel){
  const dialog=$('appUpdateConfirm');
  $('appUpdateConfirmText').textContent=message;
@@ -343,7 +343,7 @@ function confirmAppUpdate(message,acceptLabel){
  });
 }
 async function updateApp(){
- if(appUpdating||building||busy||updating)return;
+ if(devActive()||devBusy||appUpdating||building||busy||updating)return;
  appUpdating=true;$('appUpdateStatus').textContent='Проверка…';renderAppUpdate();
  try{
   let check=await invoke('check_app_update',{preview:!!settings.previewUpdates});
@@ -362,6 +362,7 @@ async function updateApp(){
    }
    check={...check.stableRepair,preview:false};channel='Stable';switching=false;
   }
+  if(devActive()||devBusy){$('appUpdateStatus').textContent='Отменено: активирован DEV';return;}
   if(switching){
    // Persist only after the user explicitly accepts the channel switch.
    settings=await invoke('save_settings',{settings:{...settings,previewUpdates:true}});
@@ -503,6 +504,37 @@ async function refreshEnvironmentDoctor(){
   const checks=await invoke('doctor');
   if(!Array.isArray(checks)||!checks.length)throw Error('Диагностика не вернула список инструментов');
   root.replaceChildren();
+  const identity=document.createElement('div'),identityTitle=document.createElement('strong'),identityDetail=document.createElement('small');
+  identityTitle.textContent='Запущенный EXE';
+  identityDetail.textContent='Вычисление SHA-256…';
+  identity.append(identityTitle,identityDetail);root.append(identity);
+  const copyReport=document.createElement('button');
+  copyReport.type='button';copyReport.className='secondary';copyReport.textContent='Копировать диагностический JSON';copyReport.disabled=true;
+  identity.append(copyReport);
+  const provenanceButton=document.createElement('button'),provenanceDetail=document.createElement('small');
+  provenanceButton.type='button';provenanceButton.className='secondary';provenanceButton.textContent='Сверить с Stable / Preview';provenanceButton.disabled=true;
+  identity.append(provenanceButton,provenanceDetail);
+  void invoke('builder_self_diagnostics').then(info=>{
+   copyReport.disabled=false;
+   provenanceButton.disabled=false;
+   provenanceButton.onclick=async()=>{
+    provenanceButton.disabled=true;provenanceDetail.textContent='Проверяем публичные манифесты…';
+    try{
+     const result=await invoke('builder_public_provenance');
+     info.publicProvenance=result;
+     const matches=result.matches.map(x=>x.channel+' '+x.version+' · '+x.sourceSha);
+     provenanceDetail.textContent=[matches.length?'Совпадение EXE: '+matches.join('; '):'Совпадений с доступными манифестами нет',result.unavailable.length?'Недоступны: '+result.unavailable.join(', '):''].filter(Boolean).join(' · ');
+    }catch(error){delete info.publicProvenance;provenanceDetail.textContent='Проверка недоступна: '+String(error);}
+    finally{provenanceButton.disabled=false;}
+   };
+   copyReport.onclick=async()=>{
+    try{
+     await navigator.clipboard.writeText(JSON.stringify({schemaVersion:1,builderDiagnostics:info,tools:checks,smartFast:'NOT_RUN',physicalAcceptance:'NOT_RUN'},null,2));
+     copyReport.textContent='JSON скопирован';
+    }catch(error){copyReport.textContent='Ошибка копирования: '+String(error);}
+   };
+   identityDetail.textContent=[info.version,info.path,'SHA-256: '+info.sha256,info.devSession?'Нативный DEV':info.devActive?'DEV активен в хосте':'Нет DEV-сессии','Канал: не подтверждён'].join(' · ');
+  }).catch(error=>{identityDetail.textContent='Диагностика EXE недоступна: '+String(error);});
   for(const check of checks){
    const item=document.createElement('div'),heading=document.createElement('strong'),description=document.createElement('small');
    const ok=check.status==='OK',optional=check.tool==='nsis'&&check.status==='MISSING';
@@ -615,6 +647,7 @@ function renderDev(){
  $('devEvents').textContent=(snap?.events||[]).slice(-20).map(event=>'['+new Date(event.timestamp*1000).toLocaleTimeString('ru-RU')+'] '+event.kind+' · '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':'')).join('\n')||'События DEV появятся после запуска.';
  if($('devPerformance'))$('devPerformance').hidden=!enabled||snap.project!=='drmBuildManager';
  renderDevCompact(snap,enabled);
+ renderAppUpdate();
 }
 const devCssRequests=new Set();
 async function applyDevCss(snap){
@@ -703,13 +736,13 @@ async function pollDev(){
   await requestDevBundle(snap);
  }catch(error){if(devActive())$('devOperation').textContent='Статус DEV временно недоступен: '+String(error);}
 }
-async function beginDev(branch){
+async function beginDev(branch,cacheOnly=false){
  const name=String(branch||'').trim();
  if(devBusy||building||updating||appUpdating||appRunning||!active)return;
  devBusy=true;const started=Date.now();renderDev();
  try{
   const studio=isStudioOrigin(active.origin);
-  const snap=await invoke('dev_start',{workspace:active.workspace,branch:name,nativeExe:studio?$('devNativeExe').value.trim()||null:null});
+  const snap=await invoke('dev_start',{workspace:active.workspace,branch:name,nativeExe:studio?$('devNativeExe').value.trim()||null:null,cacheOnly});
   devOperationMs=Math.max(0,Date.now()-started);devSnapshot=snap;devCssSha='';devBundleSha='';devReloadPending=false;window.__DBM_DEV_FAILED_SHA__='';log('DEV команда принята за '+devOperationMs+' мс · '+name);
  }catch(error){devSnapshot={active:false,mode:'stable',phase:'failed',branch:name,operation:String(error),events:[],actions:[],changedPaths:[]};log('DEV не запущен: '+String(error));}
  finally{devBusy=false;renderDev();}
@@ -723,6 +756,37 @@ async function stopDev(){
 }
 $('devToggle').onclick=()=>devActive()?stopDev():beginDev($('devBranch').value);
 $('devSwitch').onclick=()=>beginDev($('devBranch').value);
+async function showSavedDevSessions(){
+ const button=$('devSavedRefresh'),list=$('devSavedList');
+ if(devActive()||devBusy||!active)return;
+ const workspace=active.workspace,origin=active.origin;
+ button.disabled=true;list.textContent='Проверка сохранённых сессий…';
+ try{
+  const rows=await invoke('dev_saved_sessions');
+  if(active?.workspace!==workspace||active?.origin!==origin||devActive()){list.textContent='Проект или режим изменился. Повторите проверку.';return;}
+  const project=isBuilderOrigin(origin)?'drmBuildManager':isStudioOrigin(origin)?'drmLLMstudio':'';
+  const matches=rows.filter(row=>row.project===project);
+  list.replaceChildren();
+  if(!matches.length){list.textContent='Нет подходящих сохранённых сессий.';return;}
+  for(const row of matches){
+   const item=document.createElement('button');item.type='button';item.className='secondary';
+   item.textContent=row.branch+' · '+(row.runningSha||row.lastGoodSha||'—').slice(0,12)+' · '+row.phase;
+   item.onclick=()=>{
+    if(active?.workspace!==workspace||active?.origin!==origin||devActive()||devBusy)return;
+    $('devBranch').value=row.branch;
+    log('Выбрана сохранённая ветка DEV: '+row.branch+'. Для входа нажмите DEV.');
+   };
+   list.append(item);
+   if(project==='drmBuildManager'){
+    const restore=document.createElement('button');restore.type='button';restore.className='secondary';restore.textContent='Восстановить из кэша · '+row.branch;
+    restore.onclick=()=>{if(active?.workspace!==workspace||active?.origin!==origin||devActive()||devBusy)return; $('devBranch').value=row.branch;return beginDev(row.branch,true);};
+    list.append(restore);
+   }
+  }
+ }catch(error){list.textContent='Список DEV недоступен: '+String(error);}
+ finally{button.disabled=false;}
+}
+if($('devSavedRefresh'))$('devSavedRefresh').onclick=showSavedDevSessions;
 setInterval(()=>{if(devBooted)void pollDev();},1000);
 // Сохранённые результаты служат только для чтения. Они не задают remoteTarget.
 const revisionCache=new Map();
