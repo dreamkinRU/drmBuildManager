@@ -48,4 +48,3 @@ jobs:
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
                   stream.write("\n**Rust native verification: REQUIRED / NOT_RUN by minimal checks.**\n")
           PY
-
