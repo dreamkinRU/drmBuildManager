@@ -186,13 +186,22 @@ def dev_check(base: str, head: str, root: Path) -> dict[str, object]:
         ui_tests.update(("tests/packaging/test_dev_mode_ui.cjs",
                          "tests/packaging/test_dev_runtime.cjs",
                          "tests/packaging/test_dev_ux_state.cjs"))
-    ui_tests.update(p for p in paths if p.startswith("tests/packaging/test_dev_") and p.endswith(".cjs"))
+    if any(p in {"portable-next/ui/app.js", "portable-next/src/app_update.rs"} for p in paths):
+        ui_tests.add("tests/packaging/test_one_click_update_ui.cjs")
+    ui_tests.update(p for p in paths if p.startswith("tests/packaging/test_") and p.endswith(".cjs"))
+    if any(p.startswith("tools/qa/drm-acceptance") for p in paths):
+        ui_tests.add("tools/qa/drm-acceptance.static.test.mjs")
     for relative in sorted(ui_tests):
         path = inside(root, relative)
         require(path.is_file(), f"Required DEV UI regression missing: {relative}")
         result = subprocess.run(["node", "--test", str(path)], cwd=root, text=True, capture_output=True)
         require(result.returncode == 0, f"Targeted test failed for {relative}:\n{result.stdout}\n{result.stderr}")
         tested.append(relative)
+    # Native Rust scope is a separate, explicit verification gate.
+    # A cheap Linux scope check is not a Windows/MSVC compilation.
+    rust_paths = sorted(p for p in paths if p.startswith("portable-next/") and (p.endswith(".rs") or p.rsplit("/", 1)[-1] in {"Cargo.toml", "Cargo.lock"}))
+    report["rust_changed_files"] = rust_paths
+    report["rust_verification"] = "REQUIRED" if rust_paths or ".github/workflows/dev-candidate.yml" in paths else "NOT_REQUIRED"
     report["targeted_tests"] = tested
     report["status"] = "PASS"
     return report
