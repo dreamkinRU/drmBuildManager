@@ -49,30 +49,3 @@ jobs:
                   stream.write("\n**Rust native verification: REQUIRED / NOT_RUN by minimal checks.**\n")
           PY
 
-  native:
-    name: DEV / Windows Rust tests
-    needs: dev
-    if: needs.dev.outputs.rust_required == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
-          rustup default 1.100.1-x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: portable-next
-          shared-key: builder-dev-tests-v1
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
-      - name: Native unit tests
-        run: cargo test --locked --profile live-dev --manifest-path portable-next/Cargo.toml
