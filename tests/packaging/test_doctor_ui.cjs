@@ -12,6 +12,8 @@ assert.ok(start>=0&&end>start,'Doctor UI must be present');
 const doctorSource = source.slice(start,end+endMarker.length);
 
 function harness(checks) {
+  const copied=[];
+  const identity={version:'0.1.42',path:'builder.exe',sha256:'a'.repeat(64),devSession:true,channel:'UNKNOWN'};
   const nodes = new Map();
   class Element {
     constructor(){this.textContent='';this.disabled=false;this.children=[];}
@@ -22,14 +24,15 @@ function harness(checks) {
   const document={createElement:()=>new Element()};
   const context=vm.createContext({
     $,document,console,
-    invoke:async name=>{assert.equal(name,'doctor');return checks;}
+    navigator:{clipboard:{writeText:async value=>{copied.push(value);}}},
+    invoke:async name=>{if(name==='builder_self_diagnostics')return identity;assert.equal(name,'doctor');return checks;}
   });
   vm.runInContext(doctorSource,context);
-  return {nodes,run:()=>vm.runInContext('refreshEnvironmentDoctor()',context)};
+  return {nodes,copied,run:()=>vm.runInContext('refreshEnvironmentDoctor()',context)};
 }
 
 function rendered(h) {
-  return h.nodes.get('doctorChecks').children.map(item=>({
+  return h.nodes.get('doctorChecks').children.slice(1).map(item=>({
     heading:item.children[0].textContent,
     description:item.children[1].textContent
   }));
@@ -79,4 +82,18 @@ test('NSIS timeout keeps its error visible without optional guidance',async()=>{
   assert.match(row.description,/makensis: timeout/);
   assert.doesNotMatch(row.description,/Не требуется для Portable-only/);
   assert.match(h.nodes.get('doctorSummary').textContent,/1 инструментов проверено; 1 требуют внимания/);
+});
+
+test('Diagnostic export preserves unknown channel and untested acceptance',async()=>{
+  const h=harness([{tool:'git',status:'OK'}]);
+  await h.run();
+  const button=h.nodes.get('doctorChecks').children[0].children[2];
+  assert.equal(button.disabled,false);
+  await button.onclick();
+  const report=JSON.parse(h.copied[0]);
+  assert.equal(report.builderDiagnostics.channel,'UNKNOWN');
+  assert.equal(report.builderDiagnostics.sha256,'a'.repeat(64));
+  assert.equal(report.smartFast,'NOT_RUN');
+  assert.equal(report.physicalAcceptance,'NOT_RUN');
+  assert.equal(report.tools[0].tool,'git');
 });
