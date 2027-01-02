@@ -84,7 +84,7 @@ test('CSS revision is applied once without Core or Stable build',async()=>{
   await h.run('pollDev()');
   await h.run('pollDev()');
   assert.equal(assetCalls,1);
-  assert.equal(h.run('devCssSha'),nextSha);
+  assert.equal(h.run('devCssSha'),JSON.stringify([snapshot().sessionRoot,'develop',nextSha]));
   assert.equal(h.context.document.adoptedStyleSheets.length,1);
   assert.match(h.context.document.adoptedStyleSheets[0].css,/dev-live/);
   assert.equal(h.calls.some(call=>call.name==='start_build'||call.name==='dev_start'),false);
@@ -211,4 +211,27 @@ test('Empty DEV stylesheet preserves the working sheet and does not mark success
   assert.equal(h.run('devCssSha'),'');
   assert.equal(h.context.document.adoptedStyleSheets[0],working);
   assert.equal(h.get('devLiveStyle').textContent,'');
+});
+
+test('Concurrent CSS polls share one request and discard a stale session',async()=>{
+  let resolveAsset, calls=0;
+  const h=harness(async name=>{
+    if(name==='dev_frontend_asset'){calls++;return new Promise(resolve=>{resolveAsset=resolve;});}
+    return null;
+  });
+  const first=snapshot({classification:'frontend-css',canReturnStable:true,mode:'dev'});
+  h.run('devSnapshot='+JSON.stringify(first));
+  const pending=h.run('applyDevCss(devSnapshot)');
+  await h.run('applyDevCss(devSnapshot)');
+  assert.equal(calls,1);
+  h.run("devSnapshot={...devSnapshot,sessionRoot:'other-session'}");
+  resolveAsset('body{color:red}');
+  await pending;
+  assert.equal(h.context.document.adoptedStyleSheets.length,0);
+  assert.equal(h.run('devCssRequests.size'),0);
+  const retry=h.run('applyDevCss(devSnapshot)');
+  resolveAsset('body{color:blue}');
+  await retry;
+  assert.equal(calls,2);
+  assert.equal(h.context.document.adoptedStyleSheets.length,1);
 });
