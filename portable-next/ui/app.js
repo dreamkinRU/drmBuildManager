@@ -504,6 +504,13 @@ async function refreshEnvironmentDoctor(){
   const checks=await invoke('doctor');
   if(!Array.isArray(checks)||!checks.length)throw Error('Диагностика не вернула список инструментов');
   root.replaceChildren();
+  const identity=document.createElement('div'),identityTitle=document.createElement('strong'),identityDetail=document.createElement('small');
+  identityTitle.textContent='Запущенный EXE';
+  identityDetail.textContent='Вычисление SHA-256…';
+  identity.append(identityTitle,identityDetail);root.append(identity);
+  void invoke('builder_self_diagnostics').then(info=>{
+   identityDetail.textContent=[info.version,info.path,'SHA-256: '+info.sha256,info.devSession?'DEV-сессия':'Нет DEV-сессии','Канал: не подтверждён'].join(' · ');
+  }).catch(error=>{identityDetail.textContent='Диагностика EXE недоступна: '+String(error);});
   for(const check of checks){
    const item=document.createElement('div'),heading=document.createElement('strong'),description=document.createElement('small');
    const ok=check.status==='OK',optional=check.tool==='nsis'&&check.status==='MISSING';
