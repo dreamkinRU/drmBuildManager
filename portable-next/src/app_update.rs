@@ -260,6 +260,21 @@ fn fetch_manifest(preview:bool)->Result<UpdateManifest,String>{
     let _=std::fs::remove_file(path);
     result
 }
+// A match proves current published asset identity, not installation history.
+pub(crate) fn public_exe_provenance(sha256:&str)->serde_json::Value{
+    let mut matches=Vec::new();
+    let mut unavailable=Vec::new();
+    for (preview,channel) in [(false,"Stable"),(true,"Preview")] {
+        match fetch_manifest(preview) {
+            Ok(manifest) if entry(&manifest,"drmbuildmanager.exe").sha256.eq_ignore_ascii_case(sha256)=>{
+                matches.push(serde_json::json!({"channel":channel,"version":manifest.version,"sourceSha":manifest.source_sha}));
+            }
+            Ok(_)=>{},
+            Err(_)=>unavailable.push(channel),
+        }
+    }
+    serde_json::json!({"matches":matches,"unavailable":unavailable})
+}
 pub(crate) fn sync_studio_profile(folder:&Path,workspace:&Path)->Result<String,String>{
  let root=app_root()?;
  let _lock=try_acquire_update_lock(&root)?;
