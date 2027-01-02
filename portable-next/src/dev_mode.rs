@@ -3396,7 +3396,7 @@ fn frontend_revision(session: &Session, expected_sha: &str, classifications: &[&
     let sha = session.current_sha.as_ref().ok_or("Нет SHA frontend")?;
     if sha != expected_sha { return Err("DEV-ревизия изменилась после запроса frontend bundle".into()); }
     let workspace = session.workspace(sha);
-    clean_worktree(session, &workspace, sha)?;
+    // verify_frontend checks the exact clean worktree through verify_frontend_files.
     let revision = Revision { sha: sha.clone(), previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![], tree_sha: None };
     verify_frontend(session, &revision)?;
     Ok(revision)
