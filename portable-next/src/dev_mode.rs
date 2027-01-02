@@ -2089,8 +2089,12 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
         session.restart_deferred_reason = None;
         session.save()?;
         publish(inner, session, generation);
-        let (mut child, health) = spawn(session)?;
         let health_started = std::time::Instant::now();
+        let spawned = spawn(session);
+        if spawned.is_err() {
+            record_stage(inner, generation, "restart.health", &candidate.sha, "error", health_started, None);
+        }
+        let (mut child, health) = spawned?;
         let health_result = wait_for_health(&mut child, &health, cancel);
         record_stage(inner, generation, "restart.health", &candidate.sha, if health_result.is_ok() { "ok" } else { "error" }, health_started, None);
         match health_result {
