@@ -82,7 +82,7 @@ test("перемешанные DEV-сессии не получают выдум
     `[10:00:04] DEV revision: ${B} · studio-native-pending · develop · 200 мс`,
     "[10:00:05] DEV studio: Studio loopback endpoint готов",
     "[10:00:06] DEV studio-output: DEV develop · bbbbbbbb build=400ms",
-  ].join("\\n");
+  ].join("\n");
   const result = analyzeDevA1Timeline(log);
   assert.equal(result.sessionAmbiguous, true);
   assert.equal(result.revisionSha, null);
