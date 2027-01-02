@@ -182,7 +182,7 @@ def dev_check(base: str, head: str, root: Path) -> dict[str, object]:
             tested.append(relative)
     # DEV UI changes must execute their cheap Node regressions, not only syntax checks.
     ui_tests = set()
-    if any(p.startswith("portable-next/ui/") for p in paths):
+    if any(p.startswith("portable-next/ui/") or p == "tools/release/rc_release.py" for p in paths):
         ui_tests.update(("tests/packaging/test_dev_mode_ui.cjs",
                          "tests/packaging/test_dev_runtime.cjs",
                          "tests/packaging/test_dev_ux_state.cjs"))
