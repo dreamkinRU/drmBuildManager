@@ -1,0 +1,113 @@
+name: 'P0 #157 isolated DEV EXE'
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened]
+    paths: ['.github/workflows/acceptance-157-exe.yml']
+permissions:
+  contents: read
+concurrency:
+  group: acceptance-157-exe-once
+  cancel-in-progress: false
+jobs:
+  kit:
+    if: >-
+      github.repository == 'dreamkinRU/drmBuildManager' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feature/acceptance-157-exe' &&
+      github.event.pull_request.base.sha == '3d152428f0d934445e65d7eff5a8672ebf325136' &&
+      github.event.pull_request.draft &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      DBM_RUST: 1.100.1-x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: '3d152428f0d934445e65d7eff5a8672ebf325136'
+          path: source
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: recipe
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact candidate and packaging-only recipe
+        shell: pwsh
+        run: |
+          if ((git -C source rev-parse HEAD) -ne '3d152428f0d934445e65d7eff5a8672ebf325136') { throw 'Candidate SHA mismatch' }
+          if ((git -C source rev-parse HEAD:portable-next) -ne 'e8b2386771b0e9281b4f15d2438b4a9c53f15084') { throw 'Builder tree mismatch' }
+          if ((git -C recipe rev-parse HEAD^) -ne '3d152428f0d934445e65d7eff5a8672ebf325136') { throw 'Recipe parent mismatch' }
+          $allowed=@('.github/workflows/acceptance-157-exe.yml','tools/dev/acceptance-157/Start-DBM-DEV.ps1','tools/dev/acceptance-157/Prepare-Studio-A1.ps1','tools/dev/acceptance-157/README.md')
+          $changes=@(git -C recipe diff --name-only HEAD^ HEAD)
+          if ($changes.Count -ne $allowed.Count -or (Compare-Object $allowed $changes)) { throw 'Unexpected packaging changes' }
+      - name: Install pinned Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:DBM_RUST --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup default $env:DBM_RUST
+          if ($LASTEXITCODE) { throw 'Rust selection failed' }
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP/dbm-acceptance-157-target" >> $env:GITHUB_ENV
+      - name: Build one DEV Builder executable only
+        shell: pwsh
+        run: |
+          cargo build --profile live-dev --locked --manifest-path source/portable-next/Cargo.toml
+          if ($LASTEXITCODE) { throw 'Builder DEV compilation failed' }
+          $kit=Join-Path $env:RUNNER_TEMP 'dbm-acceptance-157'
+          New-Item -ItemType Directory -Path $kit | Out-Null
+          Copy-Item "$env:CARGO_TARGET_DIR/live-dev/drmbuildmanager.exe" $kit
+          Copy-Item "recipe/tools/dev/acceptance-157/*" $kit
+          $exe=Get-Item "$kit/drmbuildmanager.exe"
+          $hash=(Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          @{source='3d152428f0d934445e65d7eff5a8672ebf325136';builderTree='e8b2386771b0e9281b4f15d2438b4a9c53f15084';profile='live-dev';exeSha256=$hash;exeBytes=$exe.Length;version=$exe.VersionInfo.ProductVersion;publication='NOT_RUN';physicalAcceptance='NOT_RUN';studioCompilations=0;builderCompilations=1;nativeEvidenceRun=53315078711;runId=[long]$env:GITHUB_RUN_ID} | ConvertTo-Json | Set-Content "$kit/receipt.json" -Encoding utf8
+          "KIT=$kit" >> $env:GITHUB_ENV
+      - name: Parse PowerShell kit and capture isolated native window
+        shell: pwsh
+        run: |
+          foreach ($script in @('Start-DBM-DEV.ps1','Prepare-Studio-A1.ps1')) {
+            $tokens=$null; $errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile("$env:KIT/$script",[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw ($errors | Out-String) }
+          }
+          $smoke=Join-Path $env:RUNNER_TEMP 'dbm-157-smoke'
+          New-Item -ItemType Directory -Path $smoke | Out-Null
+          Copy-Item "$env:KIT/drmbuildmanager.exe" $smoke
+          foreach ($dir in @('config','webview','sessions')) { New-Item -ItemType Directory -Path "$smoke/$dir" | Out-Null }
+          $env:DBM_CONFIG_DIR="$smoke/config"
+          $env:WEBVIEW2_USER_DATA_FOLDER="$smoke/webview"
+          $env:DBM_DEV_ROOT="$smoke/sessions"
+          $env:DBM_OFFLINE='1'
+          $env:DBM_CI_CAPTURE="$env:RUNNER_TEMP/dbm-157-native-window.png"
+          $p=Start-Process -FilePath "$smoke/drmbuildmanager.exe" -WorkingDirectory $smoke -PassThru
+          try {
+            $deadline=(Get-Date).AddSeconds(60)
+            do {
+              $p.Refresh()
+              if ($p.HasExited) { throw "Builder exited early: $($p.ExitCode)" }
+              if (Test-Path ([IO.Path]::ChangeExtension($env:DBM_CI_CAPTURE,'error.txt'))) { throw 'WebView2 capture failed' }
+              Start-Sleep -Milliseconds 500
+            } until ((Test-Path $env:DBM_CI_CAPTURE) -or (Get-Date) -ge $deadline)
+            if (!(Test-Path $env:DBM_CI_CAPTURE) -or (Get-Item $env:DBM_CI_CAPTURE).Length -lt 1000) { throw 'Native capture missing' }
+          } finally {
+            if (!$p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: drmBuildManager-DEV-157-3d152428
+          path: ${{ env.KIT }}
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: drmBuildManager-DEV-157-window
+          path: ${{ runner.temp }}/dbm-157-native-window.png
+          if-no-files-found: warn
+          retention-days: 14
