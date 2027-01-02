@@ -597,7 +597,11 @@ struct StudioLaunch {
 
 fn studio_launch(workspace: &str, native_exe: Option<&str>) -> Result<StudioLaunch, String> {
     let root = PathBuf::from(workspace).canonicalize().map_err(|e| format!("Studio root: {e}"))?;
-    let script = root.join("apps/desktop/dev/live.mjs").canonicalize().map_err(|e| format!("Studio A1 runtime: {e}"))?;
+    let expected_script = root.join("apps/desktop/dev/live.mjs");
+    let script = expected_script.canonicalize().map_err(|e| format!(
+        "Studio A1 runtime недоступен: {} ({e}). Укажите отдельную доверенную DEV-копию Studio в поле Studio A1 runtime; main переключать не нужно.",
+        expected_script.display()
+    ))?;
     if !script.starts_with(&root) || !script.is_file() { return Err("Studio A1 runtime находится вне trusted root".into()); }
     let runtime = std::fs::read_to_string(&script).map_err(|e| e.to_string())?;
     if !["export function ready", "export function follow", "export function serve"].iter().all(|marker| runtime.contains(marker)) {
@@ -748,15 +752,40 @@ fn stable_identity() -> Result<(PathBuf, PathBuf), String> {
     }
 }
 
+// The monitored project selects the canonical origin, not executable runtime
+// code. A separately selected trusted checkout can stay on a reviewed SHA.
+fn studio_trusted_root(workspace: &str, explicit: Option<&str>, dev_root: &Path) -> Result<PathBuf, String> {
+    let candidate = PathBuf::from(explicit.filter(|v| !v.trim().is_empty()).unwrap_or(workspace))
+        .canonicalize().map_err(|e| format!("Доверенная копия Studio A1: {e}"))?;
+    let isolated = dev_root.canonicalize().map_err(|e| format!("DEV root: {e}"))?;
+    if candidate.starts_with(&isolated) || isolated.starts_with(&candidate) {
+        return Err("Доверенная копия Studio A1 и каталог DEV-сессий должны быть раздельными".into());
+    }
+    Ok(candidate)
+}
+
 impl Session {
-    fn create(workspace: &str, branch: &str, dev_root: PathBuf, native_exe: Option<String>) -> Result<Self, String> {
+    fn create(workspace: &str, branch: &str, dev_root: PathBuf, native_exe: Option<String>, trusted_studio_root: Option<String>) -> Result<Self, String> {
         if !valid_branch(branch) { return Err("Допустимы только develop и feature/<имя>".into()); }
         let inspected = inspect(workspace.to_string())?;
         let (project, origin) = project_origin(&inspected.origin).ok_or("DEV принимает только канонические dreamkinRU/drmBuildManager и dreamkinRU/drmLLMstudio")?;
         let studio = if project == "drmLLMstudio" {
-            Some(studio_launch(&inspected.workspace, native_exe.as_deref())?)
+            let trusted = studio_trusted_root(&inspected.workspace, trusted_studio_root.as_deref(), &dev_root)?;
+            if trusted_studio_root.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                let trusted_info = inspect(trusted.to_string_lossy().into_owned())?;
+                if project_origin(&trusted_info.origin).map(|(name, _)| name) != Some("drmLLMstudio") {
+                    return Err("Доверенная копия A1 должна иметь канонический origin drmLLMstudio".into());
+                }
+                if trusted_info.dirty {
+                    return Err("В доверенной копии Studio A1 есть изменения; выберите отдельную чистую копию".into());
+                }
+            }
+            Some(studio_launch(&trusted.to_string_lossy(), native_exe.as_deref())?)
         } else {
-            if native_exe.as_deref().is_some_and(|value| !value.trim().is_empty()) { return Err("nativeExe предназначен только для Studio A1".into()); }
+            if native_exe.as_deref().is_some_and(|value| !value.trim().is_empty()) ||
+                trusted_studio_root.as_deref().is_some_and(|value| !value.trim().is_empty()) {
+                return Err("trustedStudioRoot и nativeExe предназначены только для Studio A1".into());
+            }
             None
         };
         let (stable_exe, stable_config) = stable_identity()?;
@@ -3352,7 +3381,7 @@ fn starting_snapshot(workspace: &str, branch: &str) -> DevSnapshot {
 }
 
 #[tauri::command]
-pub(crate) async fn dev_start(app: tauri::AppHandle, app_state: tauri::State<'_, AppState>, state: tauri::State<'_, DevState>, workspace: String, branch: String, native_exe: Option<String>, cache_only: Option<bool>) -> Result<DevSnapshot, String> {
+pub(crate) async fn dev_start(app: tauri::AppHandle, app_state: tauri::State<'_, AppState>, state: tauri::State<'_, DevState>, workspace: String, branch: String, native_exe: Option<String>, trusted_studio_root: Option<String>, cache_only: Option<bool>) -> Result<DevSnapshot, String> {
     if !valid_branch(&branch) { return Err("Допустимы только develop и feature/<имя>".into()); }
     let jobs = app_state.0.clone();
     let job = app_state.0.lock().map_err(|e| e.to_string())?;
@@ -3382,7 +3411,7 @@ pub(crate) async fn dev_start(app: tauri::AppHandle, app_state: tauri::State<'_,
         let result = (|| -> Result<Session, String> {
             let dev_root = dev_root()?;
             std::fs::create_dir_all(&dev_root).map_err(|e| e.to_string())?;
-            Session::create(&workspace, &branch, dev_root, native_exe)
+            Session::create(&workspace, &branch, dev_root, native_exe, trusted_studio_root)
         })();
         match result {
             Ok(mut session) => {
@@ -3863,6 +3892,27 @@ mod tests {
         assert_eq!(keys, ["CARGO_PROFILE_LIVE_DEV_OPT_LEVEL", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "RUSTC_WRAPPER"]);
         assert_eq!(values[0].1, "1");
         assert!(!format!("{values:?}").contains("excluded-path"));
+    }
+
+    #[test]
+    fn studio_main_without_a1_uses_separately_selected_trusted_checkout() {
+        let base = std::env::temp_dir().join(format!("dbm-studio-trusted-{}-{}", std::process::id(), nonce()));
+        let main = base.join("main");
+        let trusted = base.join("trusted");
+        let isolated = base.join("sessions");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&isolated).unwrap();
+        write_studio_runtime(&trusted, true, false);
+        let error = studio_launch(&main.to_string_lossy(), None).unwrap_err();
+        assert!(error.contains("live.mjs") && error.contains("отдельную доверенную DEV-копию"), "{error}");
+        let chosen = studio_trusted_root(&main.to_string_lossy(), Some(&trusted.to_string_lossy()), &isolated).unwrap();
+        assert_eq!(chosen, trusted.canonicalize().unwrap());
+        assert!(studio_launch(&chosen.to_string_lossy(), None).is_ok());
+        assert_eq!(studio_trusted_root(&main.to_string_lossy(), None, &isolated).unwrap(), main.canonicalize().unwrap());
+        assert!(studio_trusted_root(&main.to_string_lossy(), Some(&isolated.to_string_lossy()), &isolated).is_err());
+        assert!(studio_trusted_root(&main.to_string_lossy(), Some(&base.to_string_lossy()), &isolated).is_err());
+        assert!(!main.join("apps").exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

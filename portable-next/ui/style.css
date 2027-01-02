@@ -194,7 +194,7 @@ main{overflow-x:hidden}
 #doctorChecks>div{border-top:1px solid var(--border);padding:7px 0}
 #doctorChecks small{display:block;letter-spacing:normal;text-transform:none;white-space:normal;overflow-wrap:anywhere}
 
-.dev-toggle{flex:none;min-width:54px;color:var(--green)!important;border-color:var(--green)!important}
+.dev-toggle{flex:none;min-width:54px;color:var(--green)!important;border-color:var(--green)!important}.topbar .dev-toggle{box-sizing:border-box;align-self:center;height:24px;min-height:24px;max-height:24px;padding-block:0;line-height:normal;font-size:12px;white-space:nowrap}
 #devPanel[data-state=building],#devPanel[data-state=updating],#devPanel[data-state=restarting],#devPanel[data-state=starting]{border-color:var(--green)}
 #devPanel[data-state=failed] #devModeBadge{background:#653b42;color:#ffd7dd}
 .dev-controls{display:grid;grid-template-columns:minmax(180px,1fr) auto;gap:8px;align-items:end}

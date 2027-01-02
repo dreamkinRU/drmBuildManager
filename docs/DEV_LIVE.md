@@ -67,6 +67,19 @@ Cache hit повторно проверяет receipt, текущие входы
 
 ## Studio A1: contract v2 publication и validated running
 
+Выбранный проект и доверенный A1 runtime — разные параметры. В частности, в Studio main v0.1.51 (`8a80aa40b9bd`) отсутствует `apps/desktop/dev/live.mjs`, хотя он присутствует в Develop. В панели Live DEV выберите отдельную доверенную копию через поле **Studio A1 runtime**. Builder запоминает путь, проверяет canonical origin выбранной копии и не допускает runtime внутри каталога изолированных DEV-сессий. Отдельная копия должна иметь чистый Git status. Пустое поле оставляет прежнее поведение (runtime из текущей копии, если он имеется). Builder не переключает main, не скачивает и не исполняет автоматически runtime из отслеживаемой feature-ветки. Отсутствующий файл диагностируется с полным путём и инструкцией, а зависимости устанавливаются только по явной команде владельца в отдельной копии.
+
+Пример подготовки отдельной копии на Windows (папка должна быть новой; ревизия ниже проверена на наличие A1 v2 и lock-файла 2 января 2027 г.):
+
+```powershell
+$trusted = "$env:USERPROFILE\drmLLMstudio-A1"
+git clone --branch develop --single-branch https://github.com/dreamkinRU/drmLLMstudio.git $trusted
+git -C $trusted checkout --detach 0a4287f02607dfd6bad91a3ff3aacca0193bf120
+npm --prefix "$trusted\apps\desktop" ci
+```
+
+Эта команда устанавливает зависимости только отдельной копии; Rust/Studio/Builder не собираются. Не выполняйте её в рабочем main. Затем укажите `$trusted` в поле **Studio A1 runtime**.
+
 Для Studio требуется отдельная trusted copy с `apps/desktop/dev/live.mjs`, экспортами `ready`, `follow`, `serve`, literal `dbm-dev-contract-v2` и pinned `apps/desktop/node_modules/esbuild/package.json`. SHA-256 набора runtime (`live.mjs`, `native.mjs`, `client.js`, `client-core.mjs`, esbuild package и package-lock при наличии) и optional EXE закрепляются в identity сессии; их изменение во время активной сессии блокирует запуск. Файлы Studio этим PR не редактируются.
 
 Builder переиспользует существующий clean `<session>/worktrees/<sha>` и атомарно пишет `ready.json` через `updating → ready` с:

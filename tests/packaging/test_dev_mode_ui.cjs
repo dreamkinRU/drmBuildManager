@@ -177,9 +177,34 @@ test('Studio native controls require an exact canonical origin',()=>{
   assert.equal(h.run("isStudioOrigin('https://example.com/dreamkinRU/drmLLMstudio')"),false);
 });
 
+test('Studio A1 trusted root is independent from the monitored main checkout',async()=>{
+  const studio={...project,workspace:'G:/src/Studio-main',origin:'https://github.com/dreamkinRU/drmLLMstudio.git',branch:'main'};
+  const h=harness(async(name,args)=>{
+    if(name==='choose_workspace')return 'G:/trusted/Studio-A1';
+    if(name==='dev_start')return snapshot({phase:'starting',branch:args.branch});
+    throw Error('Unexpected invoke: '+name);
+  });
+  h.run(`active=${JSON.stringify(studio)};renderDev()`);
+  assert.equal(h.get('devTrustedRow').hidden,false);
+  await h.get('devTrustedBrowse').onclick();
+  await h.run("beginDev('develop')");
+  assert.equal(h.calls[1].args.workspace,studio.workspace);
+  assert.equal(h.calls[1].args.trustedStudioRoot,'G:/trusted/Studio-A1');
+  assert.equal(h.calls[1].args.branch,'develop');
+  h.run(`active=${JSON.stringify(project)};devSnapshot=null;renderDev()`);
+  assert.equal(h.get('devTrustedRow').hidden,true);
+  await h.run("beginDev('develop')");
+  assert.equal(h.calls[2].args.trustedStudioRoot,null);
+});
+
+test('DEV titlebar control uses the same fixed height as adjacent controls',()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../../portable-next/ui/style.css'),'utf8');
+  assert.match(css,/\.topbar \.dev-toggle\{[^}]*height:24px;min-height:24px;max-height:24px;padding-block:0/);
+});
+
 test('Native DEV panel contains required controls and explicit scope limits',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../../portable-next/ui/index.html'),'utf8');
-  for(const id of ['devToggle','devBranch','devSwitch','devNativeRow','devNativeExe','devState','devRevision','devVersion','devClassification','devOperation','devScope','devActions','devDuration','devRecovery','devEvents']) assert.match(html,new RegExp('id="'+id+'"'));
+  for(const id of ['devToggle','devBranch','devSwitch','devNativeRow','devNativeExe','devTrustedRow','devTrustedRoot','devTrustedBrowse','devState','devRevision','devVersion','devClassification','devOperation','devScope','devActions','devDuration','devRecovery','devEvents']) assert.match(html,new RegExp('id="'+id+'"'));
   assert.match(html,/Live DEV · Builder и Studio/);
   assert.match(html,/JS\/HTML — automatic frontend reload без Rust/);
   assert.match(html,/native Core-revision остаётся pending/);
