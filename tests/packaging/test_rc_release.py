@@ -115,6 +115,48 @@ class RouteTests(unittest.TestCase):
                 rc.safe_path(value)
 
 
+class SmartFastTests(unittest.TestCase):
+    def run_smart(self, paths, execute=False, dirty=False, failure=0):
+        from unittest.mock import patch
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        out = StringIO()
+        with patch.object(rc, "dev_check", return_value={"rust_changed_files": paths, "status": "PASS"}), \
+             patch.object(rc.subprocess, "check_output", side_effect=[SOURCE, SOURCE, "dirty" if dirty else ""]), \
+             patch.object(rc.subprocess, "run") as run, redirect_stdout(out), redirect_stderr(StringIO()):
+            run.return_value.returncode = failure
+            args = ["smart-fast", "--base", TREE, "--head", SOURCE]
+            if execute:
+                args.append("--execute")
+            status = rc.main(args)
+            return status, json.loads(out.getvalue()) if out.getvalue() else None, run.call_count
+
+    def test_plan_never_compiles(self):
+        status, report, calls = self.run_smart(["portable-next/src/app_update.rs"])
+        self.assertEqual((status, calls), (0, 0))
+        self.assertEqual(report["native_status"], "NOT_RUN")
+        self.assertEqual(report["native_commands"][0][-1], "app_update::tests")
+
+    def test_unknown_scope_requires_full_explicit_test(self):
+        _, report, calls = self.run_smart(["portable-next/Cargo.lock"])
+        self.assertEqual(calls, 0)
+        self.assertEqual(report["native_commands"][0][-1], "portable-next/Cargo.toml")
+
+    def test_dirty_checkout_rejects_execution(self):
+        status, _, calls = self.run_smart(["portable-next/src/dev_mode.rs"], execute=True, dirty=True)
+        self.assertEqual((status, calls), (1, 0))
+
+    def test_native_failure_is_not_pass(self):
+        status, report, calls = self.run_smart(["portable-next/src/dev_mode.rs"], execute=True, failure=1)
+        self.assertEqual((status, calls), (1, 1))
+        self.assertEqual(report["native_status"], "FAIL")
+
+    def test_no_rust_does_not_compile(self):
+        status, report, calls = self.run_smart([], execute=True)
+        self.assertEqual((status, calls), (0, 0))
+        self.assertEqual(report["native_status"], "NOT_REQUIRED")
+
+
 class ProvenanceTests(unittest.TestCase):
     def setUp(self):
         self.run = {
