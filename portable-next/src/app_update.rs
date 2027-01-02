@@ -590,8 +590,14 @@ pub(crate) fn boot_guard()->BootGuard{
     }
 }
 
+fn ensure_public_update_allowed(dev_session:bool)->Result<(),String>{
+    if dev_session{return Err("Публичное обновление недоступно в DEV-сессии. Используйте обновление DEV или явно вернитесь в Stable.".into())}
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn check_app_update(preview:bool)->Result<AppUpdateCheck,String>{
+    ensure_public_update_allowed(std::env::var_os("DBM_DEV_SESSION").is_some())?;
     if std::env::var("DBM_OFFLINE").as_deref()==Ok("1"){return Err("Проверка каналов отключена в автономном режиме".into())}
     tauri::async_runtime::spawn_blocking(move||{
         let current=env!("CARGO_PKG_VERSION");
@@ -614,6 +620,7 @@ pub(crate) async fn check_app_update(preview:bool)->Result<AppUpdateCheck,String
 
 #[tauri::command]
 pub(crate) async fn install_app_update(app:AppHandle,state:State<'_,AppState>,confirmed:bool,expected_source_sha:String,expected_manifest_id:String,preview:bool)->Result<AppUpdateInstall,String>{
+    ensure_public_update_allowed(std::env::var_os("DBM_DEV_SESSION").is_some())?;
     if !confirmed{return Err("Требуется подтверждение обновления приложения".into())}
     if !valid_source_sha(&expected_source_sha)||!valid_sha(&expected_manifest_id){return Err("Некорректный ожидаемый SHA обновления".into())}
     let shared=state.0.clone();
@@ -724,6 +731,11 @@ mod tests{
             assert_eq!(env.get(std::ffi::OsStr::new("DBM_UPDATE_HEALTH_FILE")),Some(&None));
         }
         std::fs::remove_dir_all(stage).unwrap();
+    }
+    #[test]
+    fn public_update_rejects_dev_session(){
+        assert!(ensure_public_update_allowed(true).is_err());
+        assert!(ensure_public_update_allowed(false).is_ok());
     }
     #[test]
     fn accepts_exact_update_manifest(){
