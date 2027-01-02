@@ -1,0 +1,31 @@
+name: DEV A1 timeline Node regression
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - 'tools/qa/dev-a1-timeline.mjs'
+      - 'tools/qa/dev-a1-timeline.test.mjs'
+      - '.github/workflows/dev-a1-timeline-node.yml'
+permissions:
+  contents: read
+concurrency:
+  group: dev-a1-timeline-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  timeline:
+    name: QA / Node read-only timeline regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Parse CLI and execute addressable real Node tests
+        run: |
+          node --check tools/qa/dev-a1-timeline.mjs
+          node --test tools/qa/dev-a1-timeline.test.mjs
