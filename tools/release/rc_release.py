@@ -197,7 +197,7 @@ def dev_check(base: str, head: str, root: Path) -> dict[str, object]:
         tested.append(relative)
     # Native Rust scope is a separate, explicit verification gate.
     # A cheap Linux scope check is not a Windows/MSVC compilation.
-    rust_paths = sorted(p for p in paths if p.startswith("portable-next/src/") and p.endswith(".rs"))
+    rust_paths = sorted(p for p in paths if p.startswith("portable-next/") and (p.endswith(".rs") or p.rsplit("/", 1)[-1] in {"Cargo.toml", "Cargo.lock"}))
     report["rust_changed_files"] = rust_paths
     report["rust_verification"] = "REQUIRED" if rust_paths else "NOT_REQUIRED"
     report["targeted_tests"] = tested
