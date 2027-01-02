@@ -46,3 +46,21 @@ Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop |
 - Если публичный EXE не содержит DEV UI, сначала нужен проверенный DEV-совместимый host либо отдельный проверенный механизм восстановления. Не подменять EXE вручную и не устанавливать переменные DEV для произвольного бинарника.
 
 Физическое восстановление и происхождение установленного EXE: NOT_RUN до получения локальных доказательств.
+
+## Smart Fast и единый отчёт
+
+Из корня чистой рабочей копии Builder сначала сформировать план без Cargo:
+
+```powershell
+python tools/release/rc_release.py smart-fast --base origin/develop --head HEAD
+````
+
+Только для осознанного запуска выбранных Rust-тестов добавить `--execute`. Используется существующий профиль live-dev и локальный target; очистка кэша не предусмотрена. Неизвестная область Rust требует полного набора тестов, поэтому сначала проверить native_commands. Instant CI не заменяет native PASS.
+
+Диагностика конкретного EXE без запуска и без записи отчёта на диск:
+
+```powershell
+powershell.exe -NoProfile -File tools/qa/drm-acceptance.ps1 -SelfDiagnostics -BuilderExe 'C:\\path\\drmbuildmanager.exe'
+```
+
+UNKNOWN для канала означает отсутствие сравнения с доверенным манифестом или receipt. Диагностика не является физической приёмкой. Для физического preflight использовать существующий режим PhysicalPreflight того же сценария.
