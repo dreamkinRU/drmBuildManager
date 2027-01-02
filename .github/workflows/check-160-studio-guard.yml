@@ -1,0 +1,59 @@
+name: P0 Builder #160 targeted Rust Windows guard
+on:
+  pull_request:
+    branches: ['fix/studio-a1-terminal-guard-restart-20270102']
+    types: [opened]
+    paths: ['.github/workflows/check-160-studio-guard.yml']
+permissions:
+  contents: read
+concurrency:
+  group: check-160-studio-guard-once
+  cancel-in-progress: false
+jobs:
+  guard:
+    if: >-
+      github.repository == 'dreamkinRU/drmBuildManager' &&
+      github.event.pull_request.head.ref == 'test/windows-studio-guard-builder-160' &&
+      github.event.pull_request.base.sha == '0ada71df5c5867aedd602c202bcf2a79549fe1e1' &&
+      github.event.pull_request.draft &&
+      github.actor == github.repository_owner &&
+      github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      DBM_RUST: 1.100.1-x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: '0ada71df5c5867aedd602c202bcf2a79549fe1e1'
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify pinned candidate and select isolated target
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '0ada71df5c5867aedd602c202bcf2a79549fe1e1') { throw 'Wrong candidate' }
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP/dbm-160-native-target" >> $env:GITHUB_ENV
+          rustup toolchain install $env:DBM_RUST --profile minimal
+          if ($LASTEXITCODE) { throw 'Install Rust failed' }
+          rustup default $env:DBM_RUST
+          if ($LASTEXITCODE) { throw 'Pinned Rust selection failed' }
+      - name: Test fatal Windows path guard classification
+        shell: pwsh
+        run: |
+          cargo test --profile live-dev --locked --manifest-path portable-next/Cargo.toml dev_mode::tests::studio_path_guard_failures_are_fatal_not_transient -- --exact --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/builder-160-guard.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Rust guard test failed' }
+          if (-not (Select-String -Path "$env:RUNNER_TEMP/builder-160-guard.log" -Pattern 'test result: ok\. 1 passed; 0 failed')) { throw 'Expected one passed test' }
+      - name: Test Studio supervisor normal lifecycle on same compiled binary
+        shell: pwsh
+        run: |
+          cargo test --profile live-dev --locked --manifest-path portable-next/Cargo.toml dev_mode::tests::studio_supervisor_owns_loopback_child_and_keeps_capability_url_out_of_journal -- --exact --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/builder-160-supervisor.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Rust supervisor test failed' }
+          if (-not (Select-String -Path "$env:RUNNER_TEMP/builder-160-supervisor.log" -Pattern 'test result: ok\. 1 passed; 0 failed')) { throw 'Expected one passed test' }
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: builder-160-studio-guard-evidence
+          path: ${{ runner.temp }}/builder-160-*.log
+          if-no-files-found: warn
+          retention-days: 7
