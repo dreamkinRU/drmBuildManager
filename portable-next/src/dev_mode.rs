@@ -175,6 +175,16 @@ struct StudioStatus {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PreparedCore {
+    source_sha: String,
+    target_sha: String,
+    key: String,
+    native_key: String,
+    cache_key: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Session {
     schema_version: u32,
     id: String,
@@ -216,9 +226,7 @@ struct Session {
     #[serde(default)]
     restart_deferred_reason: Option<String>,
     #[serde(default)]
-    candidate_sha: Option<String>,
-    #[serde(default)]
-    candidate_ready: bool,
+    prepared_core: Option<PreparedCore>,
     #[serde(default)]
     studio_root: Option<PathBuf>,
     #[serde(default)]
@@ -282,8 +290,8 @@ impl Session {
             active_operation: None,
             recovery: self.recovery.clone(),
             restart_deferred_reason: self.restart_deferred_reason.clone(),
-            candidate_sha: self.candidate_sha.clone(),
-            candidate_ready: self.candidate_ready,
+            candidate_sha: self.prepared_core.as_ref().map(|candidate| candidate.target_sha.clone()),
+            candidate_ready: self.prepared_core.is_some(),
             queue: DevQueueSnapshot {
                 pending_sha: self.queue.pending_sha().map(str::to_string),
                 building_sha: self.building_sha.clone(),
@@ -308,32 +316,64 @@ impl Session {
     fn save(&self) -> Result<(), String> { write_json(&self.marker(), self) }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct CoreRestart {
     sha: String,
+    source_sha: String,
     key: String,
     native_key: String,
+    cache_key: String,
     executable: PathBuf,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CoreReuse {
+    Built,
+    Prepared,
+    NativeCache,
+    ExactCache,
+    Running,
+}
+
+#[derive(Clone)]
+struct CoreCacheHit {
+    source_sha: String,
+    key: String,
+    native_key: String,
+    cache_key: String,
+    executable: PathBuf,
+    duration_ms: u64,
+    reuse: CoreReuse,
+}
+
+impl CoreRestart {
+    fn prepared(&self) -> PreparedCore {
+        PreparedCore { source_sha: self.source_sha.clone(), target_sha: self.sha.clone(), key: self.key.clone(), native_key: self.native_key.clone(), cache_key: self.cache_key.clone() }
+    }
 }
 
 #[derive(Clone)]
 struct RunningCore {
     running_sha: Option<String>,
     last_good_sha: Option<String>,
+    current_sha: Option<String>,
     last_good_key: Option<String>,
     last_good_native_key: Option<String>,
+    prepared_core: Option<PreparedCore>,
 }
 
 impl RunningCore {
     fn capture(session: &Session) -> Self {
-        Self { running_sha: session.running_sha.clone(), last_good_sha: session.last_good_sha.clone(), last_good_key: session.last_good_key.clone(), last_good_native_key: session.last_good_native_key.clone() }
+        Self { running_sha: session.running_sha.clone(), last_good_sha: session.last_good_sha.clone(), current_sha: session.current_sha.clone(), last_good_key: session.last_good_key.clone(), last_good_native_key: session.last_good_native_key.clone(), prepared_core: session.prepared_core.clone() }
     }
 
     fn restore(self, session: &mut Session) {
         session.running_sha = self.running_sha;
         session.last_good_sha = self.last_good_sha;
+        session.current_sha = self.current_sha;
         session.last_good_key = self.last_good_key;
         session.last_good_native_key = self.last_good_native_key;
+        session.prepared_core = self.prepared_core;
     }
 }
 
@@ -343,8 +383,7 @@ fn activate_core(session: &mut Session, candidate: &CoreRestart) {
     session.current_sha = Some(candidate.sha.clone());
     session.last_good_key = Some(candidate.key.clone());
     session.last_good_native_key = Some(candidate.native_key.clone());
-    session.candidate_sha = None;
-    session.candidate_ready = false;
+    session.prepared_core = None;
     session.restart_deferred_reason = None;
 }
 
@@ -390,6 +429,7 @@ struct Revision {
     commit_date: String,
     version: Option<String>,
     changed_paths: Vec<String>,
+    tree_sha: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -443,25 +483,6 @@ struct CoreIdentity {
     toolchain_sha256: String,
     frontend_inputs: BTreeMap<String, String>,
     linker: CoreLinker,
-    linker_preference: CoreLinkerPreference,
-}
-
-#[derive(Debug)]
-struct CoreBuildError {
-    message: String,
-    linker_failure: bool,
-}
-
-impl From<String> for CoreBuildError {
-    fn from(message: String) -> Self {
-        Self { message, linker_failure: false }
-    }
-}
-
-impl From<&str> for CoreBuildError {
-    fn from(message: &str) -> Self {
-        Self { message: message.to_string(), linker_failure: false }
-    }
 }
 
 fn now() -> u64 {
@@ -767,8 +788,7 @@ impl Session {
             cache_native_key: None,
             target_reused: None,
             restart_deferred_reason: None,
-            candidate_sha: None,
-            candidate_ready: false,
+            prepared_core: None,
             studio_root: studio.as_ref().map(|value| value.root.clone()),
             studio_executable: studio.as_ref().and_then(|value| value.executable.clone()),
             studio_runtime_sha256: studio.as_ref().map(|value| value.runtime_sha256.clone()),
@@ -848,8 +868,6 @@ impl Session {
         self.tracked_sha = self.last_good_sha.clone();
         self.current_sha = self.last_good_sha.clone();
         self.building_sha = None;
-        self.candidate_sha = None;
-        self.candidate_ready = false;
         self.restart_deferred_reason = None;
         let _ = self.queue.take();
         self.phase = if self.last_good_sha.is_some() { "ready".into() } else { "starting".into() };
@@ -911,9 +929,13 @@ fn archive_metric(session:&Session, metric:StageMetric, counts:Option<dev_archiv
 }
 
 fn record_stage(inner: &Arc<Mutex<DevInner>>, generation: u64, stage: &str, sha: &str, status: &str, started: std::time::Instant, cache_hit: Option<bool>) {
+    record_stage_breakdown(inner, generation, stage, sha, status, started.elapsed().as_millis() as u64, cache_hit, None, None);
+}
+
+fn record_stage_breakdown(inner: &Arc<Mutex<DevInner>>, generation: u64, stage: &str, sha: &str, status: &str, duration_ms: u64, cache_hit: Option<bool>, network_ms: Option<u64>, local_ms: Option<u64>) {
     if let Ok(mut state) = inner.lock() {
         if state.generation != generation { return; }
-        state.stages.record(stage, sha, status, started, cache_hit);
+        state.stages.record_breakdown(stage, sha, status, duration_ms, cache_hit, network_ms, local_ms);
         state.snapshot.stage_metrics = state.stages.metrics();
         let metric=state.snapshot.stage_metrics.last().cloned();
         let session=state.session.clone();
@@ -973,7 +995,7 @@ fn git_path_argument(path: &Path) -> Result<String, String> {
 
 // Only exact untracked Tauri outputs are allowed; tracked changes remain fatal.
 fn generated_tauri_schema(root: &Path, entry: &str) -> bool {
-    let Some(relative) = entry.strip_prefix("?? ") else { return false; };
+    let Some(relative) = entry.strip_prefix("? ") else { return false; };
     if !matches!(relative, "portable-next/gen/schemas/acl-manifests.json" |
         "portable-next/gen/schemas/capabilities.json" |
         "portable-next/gen/schemas/desktop-schema.json" | "portable-next/gen/schemas/windows-schema.json") {
@@ -984,19 +1006,27 @@ fn generated_tauri_schema(root: &Path, entry: &str) -> bool {
         file.canonicalize().is_ok_and(|p| p == file)
 }
 
-fn clean_worktree_in(session: &Session, path: &Path, sha: &str, parent: &Path) -> Result<(), String> {
+fn inspect_worktree_in(session: &Session, path: &Path, expected_sha: Option<&str>, parent: &Path) -> Result<String, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|e| format!("Worktree DEV: {e}"))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() { return Err("Worktree DEV подменён ссылкой".into()); }
     let parent = parent.canonicalize().map_err(|e| e.to_string())?;
     let canonical = path.canonicalize().map_err(|e| e.to_string())?;
     if canonical.parent() != Some(parent.as_path()) || canonical.as_path() != path { return Err("Каталог worktree DEV подменён".into()); }
-    if git(path, &["rev-parse", "--verify", "HEAD"])? != sha { return Err("SHA изолированного worktree изменён".into()); }
-    if git(path, &["rev-parse", "--abbrev-ref", "HEAD"])? != "HEAD" { return Err("Изолированный worktree не отсоединён".into()); }
-    let status = git(path, &["status", "--porcelain=v1", "-z", "--ignored", "-uall"])?;
-    let unexpected = status.split('\0').any(|entry| !entry.is_empty() &&
+    let status = git(path, &["status", "--porcelain=v2", "--branch", "-z", "--ignored", "-uall"])?;
+    let mut records = status.split('\0').filter(|entry| !entry.is_empty());
+    let head = records.find_map(|entry| entry.strip_prefix("# branch.oid ")).ok_or("Git status не вернул SHA worktree")?;
+    let branch = records.find_map(|entry| entry.strip_prefix("# branch.head ")).ok_or("Git status не вернул ветку worktree")?;
+    if !valid_sha(head) { return Err("Git status вернул некорректный SHA worktree".into()); }
+    if expected_sha.is_some_and(|sha| sha != head) { return Err("SHA изолированного worktree изменён".into()); }
+    if branch != "(detached)" { return Err("Изолированный worktree не отсоединён".into()); }
+    let unexpected = records.any(|entry| !entry.starts_with("# branch.") &&
         !(session.project == "drmBuildManager" && generated_tauri_schema(path, entry)));
     if unexpected { return Err(format!("Dirty worktree DEV сохранён без изменений: {}", status.replace('\0', "; "))); }
-    Ok(())
+    Ok(head.to_string())
+}
+
+fn clean_worktree_in(session: &Session, path: &Path, sha: &str, parent: &Path) -> Result<(), String> {
+    inspect_worktree_in(session, path, Some(sha), parent).map(|_| ())
 }
 
 fn clean_worktree(session: &Session, path: &Path, sha: &str) -> Result<(), String> {
@@ -1007,8 +1037,7 @@ fn prepare_build_workspace(session: &Session, revision: &Revision) -> Result<(Pa
     let workspace = session.build_workspace();
     let parent = workspace.parent().ok_or("Нет каталога build worktree")?;
     if workspace.exists() {
-        let current = git(&workspace, &["rev-parse", "--verify", "HEAD"])?;
-        clean_worktree_in(session, &workspace, &current, parent)?;
+        let current = inspect_worktree_in(session, &workspace, None, parent)?;
         if current != revision.sha {
             git(&session.repo(), &["merge-base", "--is-ancestor", &current, &revision.sha])
                 .map_err(|_| "Build worktree не является предком новой ревизии; требуется новая сессия без force".to_string())?;
@@ -1023,36 +1052,81 @@ fn prepare_build_workspace(session: &Session, revision: &Revision) -> Result<(Pa
     Ok((workspace, false))
 }
 
-fn fetch_target(session: &Session, cancel: &AtomicBool) -> Result<String, String> {
+struct FetchedTarget {
+    sha: String,
+    commit_date: String,
+    tree_sha: String,
+}
+
+fn fetch_remote(session: &Session, cancel: &AtomicBool) -> Result<(), String> {
     let repo = session.repo();
     let mut args = vec!["fetch".to_string()];
     if session.tracked_sha.is_none() { args.push("--depth=1".into()); }
     args.extend(["--no-tags".into(), "--no-recurse-submodules".into(), "--refmap=".into(), "origin".into(), format!("refs/heads/{}", session.branch)]);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     network_git(&repo, &refs, || cancel.load(Ordering::Relaxed), |_| {})?;
-    let target = git(&repo, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
-    if !valid_sha(&target) { return Err("GitHub вернул некорректный SHA".into()); }
-    Ok(target)
+    Ok(())
 }
 
+fn resolve_target(repo: &Path) -> Result<FetchedTarget, String> {
+    let details = git(repo, &["show", "-s", "--format=%H%x09%cI%x09%T", "FETCH_HEAD^{commit}"])?;
+    let mut columns = details.split('\t');
+    let sha = columns.next().ok_or("Некорректные данные коммита")?;
+    let commit_date = columns.next().ok_or("Некорректные данные коммита")?;
+    let tree_sha = columns.next().ok_or("Некорректные данные коммита")?;
+    if columns.next().is_some() || !valid_sha(sha) || !valid_sha(tree_sha) {
+        return Err("GitHub вернул некорректные метаданные коммита".into());
+    }
+    Ok(FetchedTarget { sha: sha.to_string(), commit_date: commit_date.to_string(), tree_sha: tree_sha.to_string() })
+}
+
+fn checked_tree_paths(entries: &str) -> Result<Vec<String>, String> {
+    entries.split('\0').filter(|entry| !entry.is_empty()).map(|entry| {
+        let (metadata, path) = entry.split_once('\t').ok_or("Некорректная запись Git tree")?;
+        if !metadata.starts_with("100644 blob ") && !metadata.starts_with("100755 blob ") {
+            return Err("В DEV запрещены символические ссылки и подмодули".into());
+        }
+        if path.is_empty() { return Err("Git tree содержит пустой путь".into()); }
+        Ok(path.to_string())
+    }).collect()
+}
+
+#[cfg(test)]
+fn fetch_target(session: &Session, cancel: &AtomicBool) -> Result<FetchedTarget, String> {
+    fetch_remote(session, cancel)?;
+    resolve_target(&session.repo())
+}
+
+#[cfg(test)]
 fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> Result<Option<Revision>, String> {
+    let target = fetch_target(session, cancel)?;
+    fetch_revision_at(session, initial, target)
+}
+
+fn fetch_revision_at(session: &mut Session, initial: bool, target: FetchedTarget) -> Result<Option<Revision>, String> {
     if session.project == "drmLLMstudio" && session.studio_contract_v2 {
         recover_studio_v2(session)?;
         sync_studio_running(session)?;
     }
     let repo = session.repo();
     let previous = session.tracked_sha.clone();
-    let target = fetch_target(session, cancel)?;
+    let FetchedTarget { sha: target, commit_date, tree_sha } = target;
+    let mut verified_worktrees = std::collections::BTreeSet::new();
     if let Some(current) = session.current_sha.clone() {
         // A failed candidate is preserved, but must not block a newer revision.
         if session.phase != "failed" || session.running_sha.as_deref() == Some(current.as_str()) || current == target {
-            clean_worktree(session, &session.workspace(&current), &current)?;
+            let workspace = session.workspace(&current);
+            clean_worktree(session, &workspace, &current)?;
+            verified_worktrees.insert(workspace);
         }
     }
     if session.project == "drmLLMstudio" {
         if let Some(published) = session.published_sha.clone() {
             let workspace = session.workspace(&published);
-            clean_worktree(session, &workspace, &published)?;
+            if !verified_worktrees.contains(&workspace) {
+                clean_worktree(session, &workspace, &published)?;
+                verified_worktrees.insert(workspace.clone());
+            }
             let marker = read_studio_marker(session)?;
             if session.studio_contract_v2 {
                 if marker.as_ref().and_then(|value| value.get("contract")).and_then(|value| value.as_str()) != Some("dbm-dev-contract-v2") ||
@@ -1091,9 +1165,7 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
         if old != &target { git(&repo, &["merge-base", "--is-ancestor", old, &target]).map_err(|_| "Ветка DEV переписана; требуется новая сессия без force".to_string())?; }
     }
     let entries = git(&repo, &["ls-tree", "-r", "-z", &target])?;
-    if entries.split('\0').any(|entry| !entry.is_empty() && !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ")) {
-        return Err("В DEV запрещены символические ссылки и подмодули".into());
-    }
+    let tree_paths = checked_tree_paths(&entries)?;
     let workspace = session.workspace(&target);
     if workspace.exists() {
         clean_worktree(session, &workspace, &target)?;
@@ -1102,58 +1174,67 @@ fn fetch_revision(session: &mut Session, initial: bool, cancel: &AtomicBool) -> 
         git(&repo, &["-c", "submodule.recurse=false", "worktree", "add", "--detach", "--", &git_path_argument(&workspace)?, &target])?;
         clean_worktree(session, &workspace, &target)?;
     }
-    let details = git(&repo, &["show", "-s", "--format=%H%x09%cI", &target])?;
-    let (sha, commit_date) = details.split_once('\t').ok_or("Некорректные данные коммита")?;
-    if sha != target { return Err("SHA коммита изменился во время получения".into()); }
-    let classification_base = session.last_good_sha.clone().or_else(|| previous.clone());
-    let changed = if let Some(old) = &classification_base {
-        git(&repo, &["diff", "--name-only", "-z", "--no-renames", old, &target])?
+    let classification_base = if session.project == "drmBuildManager" {
+        previous.clone().or_else(|| session.last_good_sha.clone())
     } else {
-        git(&repo, &["ls-tree", "-r", "--name-only", "-z", &target])?
+        session.last_good_sha.clone().or_else(|| previous.clone())
     };
-    let changed_paths: Vec<String> = changed.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect();
+    let changed_paths = if let Some(old) = &classification_base {
+        let changed = git(&repo, &["diff", "--name-only", "-z", "--no-renames", old, &target])?;
+        changed.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect()
+    } else {
+        tree_paths
+    };
     let version = commit_version(&workspace, &target);
     session.tracked_sha = Some(target.clone());
     session.current_sha = Some(target.clone());
     let _ = session.queue.take();
     session.building_sha = None;
-    session.candidate_sha = None;
-    session.candidate_ready = false;
     session.restart_deferred_reason = None;
     session.phase = "updating".into();
     session.save()?;
-    Ok(Some(Revision { sha: target, previous: classification_base, workspace, commit_date: commit_date.into(), version, changed_paths }))
+    Ok(Some(Revision { sha: target, previous: classification_base, workspace, commit_date, version, changed_paths, tree_sha: Some(tree_sha) }))
 }
 
-fn queue_remote_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, active_sha: &str, cancel: &AtomicBool) -> Result<bool, String> {
-    let target = fetch_target(session, cancel)?;
-    if target == active_sha {
+fn queue_remote_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, active_sha: &str, cancel: &AtomicBool, probe_started: std::time::Instant) -> Result<bool, String> {
+    let network_started = std::time::Instant::now();
+    let network = fetch_remote(session, cancel);
+    let network_ms = network_started.elapsed().as_millis() as u64;
+    let local_started = std::time::Instant::now();
+    let result = (|| -> Result<bool, String> {
+        network?;
+        let target = resolve_target(&session.repo())?.sha;
+        if target == active_sha {
+            if let Some(pending) = session.queue.pending_sha() {
+                git(&session.repo(), &["merge-base", "--is-ancestor", pending, &target])
+                    .map_err(|_| "Очередь DEV переписана во время сборки; требуется новая сессия без force".to_string())?;
+            }
+            return Ok(false);
+        }
+        if session.failure.blocks(&target) {
+            return Ok(false);
+        }
+        git(&session.repo(), &["merge-base", "--is-ancestor", active_sha, &target])
+            .map_err(|_| "Ветка DEV переписана во время сборки; требуется новая сессия без force".to_string())?;
         if let Some(pending) = session.queue.pending_sha() {
-            git(&session.repo(), &["merge-base", "--is-ancestor", pending, &target])
-                .map_err(|_| "Очередь DEV переписана во время сборки; требуется новая сессия без force".to_string())?;
+            if pending != target {
+                git(&session.repo(), &["merge-base", "--is-ancestor", pending, &target])
+                    .map_err(|_| "Очередь DEV переписана; кандидаты сохранены без переключения".to_string())?;
+            }
         }
-        return Ok(false);
-    }
-    if session.failure.blocks(&target) {
-        return Ok(false);
-    }
-    git(&session.repo(), &["merge-base", "--is-ancestor", active_sha, &target])
-        .map_err(|_| "Ветка DEV переписана во время сборки; требуется новая сессия без force".to_string())?;
-    if let Some(pending) = session.queue.pending_sha() {
-        if pending != target {
-            git(&session.repo(), &["merge-base", "--is-ancestor", pending, &target])
-                .map_err(|_| "Очередь DEV переписана; кандидаты сохранены без переключения".to_string())?;
+        let offer = session.queue.offer(active_sha, &target);
+        if matches!(offer, QueueOffer::Duplicate | QueueOffer::Rejected) {
+            return Ok(false);
         }
-    }
-    let offer = session.queue.offer(active_sha, &target);
-    if matches!(offer, QueueOffer::Duplicate | QueueOffer::Rejected) {
-        return Ok(false);
-    }
-    session.operation = format!("Core build продолжается · latest-wins очередь: {target}");
-    session.save()?;
-    publish(inner, session, generation);
-    record(app, inner, session, generation, "queue", format!("Latest-wins · активная сборка {active_sha} · очередь {target} · coalesced {}", session.queue.coalesced_count()), None);
-    Ok(true)
+        session.operation = format!("Core build продолжается · latest-wins очередь: {target}");
+        session.save()?;
+        publish(inner, session, generation);
+        record(app, inner, session, generation, "queue", format!("Latest-wins · активная сборка {active_sha} · очередь {target} · coalesced {}", session.queue.coalesced_count()), None);
+        Ok(true)
+    })();
+    let local_ms = local_started.elapsed().as_millis() as u64;
+    record_stage_breakdown(inner, generation, "git.queue", active_sha, if result.is_ok() { "ok" } else { "error" }, probe_started.elapsed().as_millis() as u64, None, Some(network_ms), Some(local_ms));
+    result
 }
 
 fn verify_frontend_files(session: &Session, revision: &Revision, files: &BTreeMap<String, String>) -> Result<bool, String> {
@@ -1205,7 +1286,7 @@ fn tool_output(executable: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().into())
 }
 
-fn add_input(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<PathBuf, String> {
+fn add_input_bytes(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<(PathBuf, Vec<u8>), String> {
     let canonical = path.canonicalize().map_err(|e| format!("Compile input {}: {e}", path.display()))?;
     if !canonical.starts_with(root) { return Err(format!("Compile input вне workspace: {}", path.display())); }
     let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -1213,7 +1294,11 @@ fn add_input(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) ->
     let relative = canonical.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
     let bytes = std::fs::read(&canonical).map_err(|e| format!("Compile input {}: {e}", canonical.display()))?;
     inputs.insert(relative, build_graph::digest(&bytes));
-    Ok(canonical)
+    Ok((canonical, bytes))
+}
+
+fn add_input(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<PathBuf, String> {
+    add_input_bytes(inputs, root, path).map(|(canonical, _)| canonical)
 }
 
 fn add_input_tree(inputs: &mut BTreeMap<String, String>, root: &Path, path: &Path) -> Result<(), String> {
@@ -1266,9 +1351,9 @@ fn module_declarations(source: &str) -> Vec<(String, Option<String>)> {
 }
 
 fn collect_rust(inputs: &mut BTreeMap<String, String>, seen: &mut std::collections::BTreeSet<PathBuf>, root: &Path, path: &Path) -> Result<(), String> {
-    let canonical = add_input(inputs, root, path)?;
+    let (canonical, bytes) = add_input_bytes(inputs, root, path)?;
     if !seen.insert(canonical.clone()) { return Ok(()); }
-    let source = std::fs::read_to_string(&canonical).map_err(|e| format!("Rust input {}: {e}", canonical.display()))?;
+    let source = std::str::from_utf8(&bytes).map_err(|e| format!("Rust input {}: {e}", canonical.display()))?;
     for name in ["include_bytes!", "include_str!"] {
         for include in macro_literals(&source, name) {
             add_input(inputs, root, &canonical.parent().ok_or("Нет каталога Rust input")?.join(include))?;
@@ -1297,14 +1382,15 @@ fn core_inputs(revision: &Revision) -> Result<BTreeMap<String, String>, String> 
     let root = revision.workspace.canonicalize().map_err(|e| e.to_string())?;
     let portable = root.join("portable-next");
     let mut inputs = BTreeMap::new();
-    for name in ["Cargo.toml", "Cargo.lock", "build.rs", "tauri.conf.json"] {
+    for name in ["Cargo.toml", "Cargo.lock", "build.rs"] {
         add_input(&mut inputs, &root, &portable.join(name))?;
     }
     if portable.join("capabilities").is_dir() { add_input_tree(&mut inputs, &root, &portable.join("capabilities"))?; }
     let mut seen = std::collections::BTreeSet::new();
     collect_rust(&mut inputs, &mut seen, &root, &portable.join("src/main.rs"))?;
     collect_rust(&mut inputs, &mut seen, &root, &portable.join("build.rs"))?;
-    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(portable.join("tauri.conf.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let (_, config_bytes) = add_input_bytes(&mut inputs, &root, &portable.join("tauri.conf.json"))?;
+    let config: serde_json::Value = serde_json::from_slice(&config_bytes).map_err(|e| e.to_string())?;
     let frontend = config.get("build").and_then(|value| value.get("frontendDist")).and_then(|value| value.as_str()).ok_or("frontendDist отсутствует")?;
     add_input_tree(&mut inputs, &root, &portable.join(frontend))?;
     let icons = config.get("bundle").and_then(|value| value.get("icon")).and_then(|value| value.as_array()).ok_or("bundle.icon отсутствует")?;
@@ -1326,10 +1412,21 @@ fn identity_digest(inputs: &BTreeMap<String, String>, target: &str, toolchain_sh
     Ok(build_graph::digest(&bytes))
 }
 
+fn toolchain_environment(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<(String, String)> {
+    let mut values: Vec<(String, String)> = vars.into_iter().filter(|(key, _)| {
+        let key = key.to_string_lossy();
+        matches!(key.as_ref(), "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS" | "CARGO_BUILD_RUSTC" | "CARGO_BUILD_RUSTC_WRAPPER" | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" | "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER" | "CC" | "CXX" | "CFLAGS" | "CXXFLAGS" | "CPPFLAGS" | "LDFLAGS" | "RC" | "RC_x86_64_pc_windows_msvc") ||
+            key.starts_with("CARGO_PROFILE_LIVE_DEV_") ||
+            (key.starts_with("CARGO_TARGET_") && (key.ends_with("_RUSTFLAGS") || key.ends_with("_LINKER")))
+    }).map(|(key, value)| (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect();
+    values.sort_by(|left, right| left.0.cmp(&right.0));
+    values
+}
+
 fn core_linker_preference() -> Result<CoreLinkerPreference, String> {
-    let Some(value) = std::env::var_os("DBM_DEV_LINKER") else { return Ok(CoreLinkerPreference::Auto) };
+    let Some(value) = std::env::var_os("DBM_DEV_LINKER") else { return Ok(CoreLinkerPreference::Default) };
     match value.to_str() {
-        Some("auto") => Ok(CoreLinkerPreference::Auto),
+        Some("auto") => Ok(CoreLinkerPreference::Default),
         Some("default") => Ok(CoreLinkerPreference::Default),
         Some("rust-lld") => Ok(CoreLinkerPreference::RustLld),
         _ => Err("DBM_DEV_LINKER должен быть auto, default или rust-lld".into()),
@@ -1411,38 +1508,18 @@ fn select_core_linker(revision: &Revision, target: &str, preference: CoreLinkerP
 }
 
 fn core_key(_session: &Session, revision: &Revision) -> Result<CoreIdentity, String> {
-    core_key_with_linker_preference(revision, core_linker_preference()?)
-}
-
-fn core_key_with_linker_preference(revision: &Revision, preference: CoreLinkerPreference) -> Result<CoreIdentity, String> {
-    let tree = git(&revision.workspace, &["rev-parse", "HEAD^{tree}"])?;
+    let tree = match &revision.tree_sha {
+        Some(tree) => tree.clone(),
+        None => git(&revision.workspace, &["rev-parse", "HEAD^{tree}"])?,
+    };
     let rustc = tool_output("rustc", &["+1.100.1", "-vV"])?;
     let cargo = tool_output("cargo", &["+1.100.1", "--version"])?;
     let host = rustc.lines().find_map(|line| line.strip_prefix("host: ")).ok_or("rustc host отсутствует")?.to_string();
     let target = std::env::var("CARGO_BUILD_TARGET").unwrap_or(host);
-    let linker = select_core_linker(revision, &target, preference)?;
+    let linker = select_core_linker(revision, &target, core_linker_preference()?)?;
     let mut toolchain = format!("{rustc}\n{cargo}\ntarget={target}\nos={}\narch={}", std::env::consts::OS, std::env::consts::ARCH);
-    let names = vec![
-        "RUSTFLAGS".to_string(),
-        "CARGO_ENCODED_RUSTFLAGS".to_string(),
-        "CARGO_BUILD_RUSTC".to_string(),
-        "CC".to_string(),
-        "CXX".to_string(),
-        "RC".to_string(),
-        "RC_x86_64_pc_windows_msvc".to_string(),
-        "CARGO_BUILD_RUSTFLAGS".to_string(),
-        "RUSTC_WRAPPER".to_string(),
-        "RUSTC_WORKSPACE_WRAPPER".to_string(),
-        target_env_key(&target, "LINKER"),
-        target_env_key(&target, "RUSTFLAGS"),
-    ];
-    for name in names {
-        if let Some(value) = std::env::var_os(&name) { toolchain.push_str(&format!("\n{name}={}", value.to_string_lossy())); }
-    }
-    let mut profile: Vec<_> = std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("CARGO_PROFILE_LIVE_DEV_")).collect();
-    profile.sort_by(|(a, _), (b, _)| a.cmp(b));
-    for (name, value) in profile {
-        toolchain.push_str(&format!("\n{}={}", name.to_string_lossy(), value.to_string_lossy()));
+    for (name, value) in toolchain_environment(std::env::vars_os()) {
+        toolchain.push_str(&format!("\n{name}={value}"));
     }
     if let CoreLinker::RustLld { executable, version } = &linker {
         toolchain.push_str(&format!("\nDBM_DEV_LINKER=rust-lld\nlinker={}\nversion={version}\nflavor=lld-link", executable.display()));
@@ -1456,59 +1533,72 @@ fn core_key_with_linker_preference(revision: &Revision, preference: CoreLinkerPr
         let digest = inputs.get(&path).cloned().ok_or_else(|| format!("Frontend input отсутствует: {path}"))?;
         Ok((name.to_string(), digest))
     }).collect::<Result<BTreeMap<_, _>, String>>()?;
-    Ok(CoreIdentity { key, native_key, tree, target, toolchain_sha256, frontend_inputs, linker, linker_preference: preference })
+    Ok(CoreIdentity { key, native_key, tree, target, toolchain_sha256, frontend_inputs, linker })
 }
 
 fn verified_paths(session: &Session, key: &str) -> Result<(PathBuf, PathBuf), String> {
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("Некорректный ключ Core cache".into()); }
+    if !valid_digest(key) { return Err("Некорректный ключ Core cache".into()); }
     let directory = session.cache().join("verified").join(key);
     let executable = directory.join(format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX));
     Ok((directory.join("receipt.json"), executable))
 }
 
-fn cached_core(session: &Session, revision: &Revision, identity: &CoreIdentity) -> Result<Option<(String, PathBuf, u64)>, String> {
+fn read_core_cache(session: &Session, revision: &Revision, identity: &CoreIdentity, cache_key: &str, expected_key: Option<&str>, expected_source: Option<&str>, reuse: CoreReuse) -> Result<CoreCacheHit, String> {
     let started = std::time::Instant::now();
-    let (receipt_path, executable) = verified_paths(session, &identity.key)?;
-    if !receipt_path.is_file() { return Ok(None); }
+    let (receipt_path, executable) = verified_paths(session, cache_key)?;
     let receipt: CoreReceipt = serde_json::from_slice(&std::fs::read(&receipt_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let expected_name = format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX);
-    if receipt.schema_version != 2 || receipt.key != identity.key || receipt.native_key != identity.native_key || receipt.target != identity.target || receipt.toolchain_sha256 != identity.toolchain_sha256 || receipt.executable != expected_name {
-        return Err("Core cache receipt относится к другому входу".into());
+    if receipt.schema_version != 2 || !valid_digest(&receipt.key) || !valid_sha(&receipt.source_sha) || !valid_sha(&receipt.tree_sha) || receipt.native_key != identity.native_key || receipt.target != identity.target || receipt.toolchain_sha256 != identity.toolchain_sha256 || receipt.executable != expected_name {
+        return Err("Core cache receipt относится к другому входу или имеет некорректную provenance".into());
+    }
+    if expected_key.is_some_and(|key| receipt.key != key) || expected_source.is_some_and(|sha| receipt.source_sha != sha) {
+        return Err("Core cache receipt не совпадает с prepared Core identity".into());
     }
     clean_worktree(session, &revision.workspace, &revision.sha)?;
+    if receipt.source_sha != revision.sha {
+        let source = session.workspace(&receipt.source_sha);
+        clean_worktree(session, &source, &receipt.source_sha)?;
+    }
     let actual = file_sha256(&executable)?;
     if actual != receipt.executable_sha256 { return Err("SHA-256 кэшированного Core EXE не совпадает; кэш не принят".into()); }
-    Ok(Some((identity.key.clone(), executable, started.elapsed().as_millis() as u64)))
+    Ok(CoreCacheHit { source_sha: receipt.source_sha, key: receipt.key, native_key: receipt.native_key, cache_key: cache_key.to_string(), executable, duration_ms: started.elapsed().as_millis() as u64, reuse })
 }
 
-fn existing_core(session: &Session, revision: &Revision, identity: &CoreIdentity) -> Result<(String, PathBuf, u64), String> {
-    let started = std::time::Instant::now();
+fn cached_core(session: &Session, revision: &Revision, identity: &CoreIdentity) -> Result<Option<CoreCacheHit>, String> {
+    if let Some(prepared) = session.prepared_core.as_ref().filter(|candidate| candidate.native_key == identity.native_key) {
+        return read_core_cache(session, revision, identity, &prepared.cache_key, Some(&prepared.key), Some(&prepared.source_sha), CoreReuse::Prepared).map(Some);
+    }
+    let (native_receipt, _) = verified_paths(session, &identity.native_key)?;
+    if native_receipt.is_file() {
+        return read_core_cache(session, revision, identity, &identity.native_key, None, None, CoreReuse::NativeCache).map(Some);
+    }
+    let (exact_receipt, _) = verified_paths(session, &identity.key)?;
+    if exact_receipt != native_receipt && exact_receipt.is_file() {
+        return read_core_cache(session, revision, identity, &identity.key, Some(&identity.key), None, CoreReuse::ExactCache).map(Some);
+    }
+    Ok(None)
+}
+
+fn existing_core(session: &Session, revision: &Revision, identity: &CoreIdentity) -> Result<CoreCacheHit, String> {
     let running_sha = session.running_sha.as_ref().ok_or("Нет running SHA для DEV")?;
     let key = session.last_good_key.as_ref().ok_or("Нет ключа verified Core")?;
-    let (receipt_path, executable) = verified_paths(session, key)?;
-    let receipt: CoreReceipt = serde_json::from_slice(&std::fs::read(&receipt_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let native_key = session.last_good_native_key.as_deref().unwrap_or(&identity.native_key);
+    if native_key != identity.native_key { return Err("Verified Core относится к другим native inputs".into()); }
     let running_workspace = session.workspace(running_sha);
     clean_worktree(session, &running_workspace, running_sha)?;
-    clean_worktree(session, &revision.workspace, &revision.sha)?;
-    let expected_name = format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX);
-    if receipt.schema_version != 2 || receipt.key != key.as_str() || receipt.native_key != identity.native_key || receipt.target != identity.target || receipt.toolchain_sha256 != identity.toolchain_sha256 || receipt.executable != expected_name {
-        return Err("Verified Core относится к другим native inputs".into());
+    for cache_key in [native_key, key.as_str()] {
+        let (receipt_path, _) = verified_paths(session, cache_key)?;
+        if receipt_path.is_file() {
+            return read_core_cache(session, revision, identity, cache_key, Some(key), None, CoreReuse::Running);
+        }
     }
-    if file_sha256(&executable)? != receipt.executable_sha256 { return Err("SHA-256 verified Core не совпадает".into()); }
-    Ok((key.clone(), executable, started.elapsed().as_millis() as u64))
+    Err("Verified Core для running SHA не найден".into())
 }
 
-fn cargo_linker_failure(line: &str) -> bool {
-    line.starts_with("error: linking with") || line.contains("lld-link: error") || line.contains("rust-lld: error")
-}
-
-fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, identity: &CoreIdentity, cancel: &AtomicBool) -> Result<(String, PathBuf, u64), CoreBuildError> {
+fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, identity: &CoreIdentity, cancel: &AtomicBool) -> Result<CoreCacheHit, String> {
     let started = std::time::Instant::now();
-    let (receipt_path, verified_exe) = verified_paths(session, &identity.key)?;
-    let target = match &identity.linker {
-        CoreLinker::Default => session.root.join("t"),
-        CoreLinker::RustLld { .. } => session.root.join("t-rust-lld"),
-    };
+    let (receipt_path, verified_exe) = verified_paths(session, &identity.native_key)?;
+    let target = match &identity.linker { CoreLinker::Default => session.root.join("t"), CoreLinker::RustLld { .. } => session.root.join("t-rust-lld") };
     let target_reused = target.is_dir() && std::fs::read_dir(&target).is_ok_and(|mut entries| entries.next().is_some());
     let (build_workspace, _) = prepare_build_workspace(session, revision)?;
     session.target_reused = Some(target_reused);
@@ -1533,8 +1623,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     }
     session.phase = "building".into();
     session.building_sha = Some(revision.sha.clone());
-    session.candidate_sha = Some(revision.sha.clone());
-    session.candidate_ready = false;
+    session.prepared_core = None;
     session.restart_deferred_reason = None;
     session.operation = format!("Core: cargo build --profile live-dev --locked · incremental=1 · linker={} · stable worktree", identity.linker.name());
     session.compile_count = session.compile_count.saturating_add(1);
@@ -1557,7 +1646,6 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         let mut log=err_log;
         let mut bytes=Vec::new();
         let mut counts=dev_archive::CargoCounts::default();
-        let mut linker_failure=false;
         loop {
             bytes.clear();
             if reader.read_until(b'\n', &mut bytes)?==0 {break;}
@@ -1565,14 +1653,13 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
             let line=String::from_utf8_lossy(&bytes);
             let line=line.trim();
             counts.observe(line);
-            linker_failure|=cargo_linker_failure(line);
             if line.starts_with("Compiling ") || line.starts_with("Finished ") || line.starts_with("error:") || line.contains("DEV ACL ") {
                 let _=progress_tx.try_send(line.chars().take(500).collect());
             }
         }
         let finished=std::time::Instant::now();
         log.flush()?;
-        Ok((finished,counts,linker_failure))
+        Ok((finished,counts))
     });
     let mut next_probe = started + POLL_INTERVAL;
     let (mut queue_polls,mut queued_revisions)=(0u32,0u32);
@@ -1580,11 +1667,10 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         for line in progress_rx.try_iter().take(128) { record(app, inner, session, generation, "build", line, None); }
         if std::time::Instant::now() >= next_probe {
             let probe_started = std::time::Instant::now();
-            let queued = queue_remote_revision(app, inner, session, generation, &revision.sha, cancel);
+            let queued = queue_remote_revision(app, inner, session, generation, &revision.sha, cancel, probe_started);
             queue_polls+=1;
             if matches!(&queued,Ok(true)) { queued_revisions+=1; }
             next_probe = std::time::Instant::now() + POLL_INTERVAL;
-            record_stage(inner, generation, "git.queue", &revision.sha, if queued.is_ok() { "ok" } else { "error" }, probe_started, None);
             if let Err(error) = queued {
                 record(app, inner, session, generation, "queue", format!("Опрос очереди отложен; Core build продолжается: {error}"), None);
             }
@@ -1596,31 +1682,28 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
             Err(error) => { let _ = child.kill(); let _ = child.wait(); break Err(format!("Core build: {error}")); }
         }
         if started.elapsed() >= BUILD_TIMEOUT { let _ = child.kill(); let _ = child.wait(); break Err("Core build: превышен лимит 15 минут".into()); }
-        std::thread::sleep(Duration::from_millis(100));
+        wait_process_slice(&child, 100);
     };
     #[cfg(windows)]
     drop(_owned_job);
     let out_result = out.join().map_err(|_| "Core stdout reader panicked".to_string())?;
     let mut err_result = err.join().map_err(|_| "Core stderr reader panicked".to_string())?;
-    if let Ok((_,counts,_))=&mut err_result {counts.set_queue(queue_polls,queued_revisions);}
+    if let Ok((_,counts))=&mut err_result {counts.set_queue(queue_polls,queued_revisions);}
     for line in progress_rx.try_iter() { record(app, inner, session, generation, "build", line, None); }
     // stderr closes with Cargo even while the worker is waiting on a Git poll.
-    let cargo_ms=err_result.as_ref().map(|(end,_,_)|end.duration_since(cargo_start)).unwrap_or_else(|_|cargo_start.elapsed()).as_millis() as u64;
+    let cargo_ms=err_result.as_ref().map(|(end,_)|end.duration_since(cargo_start)).unwrap_or_else(|_|cargo_start.elapsed()).as_millis() as u64;
     let cargo_ok=status.as_ref().is_ok_and(|s|s.success()) && err_result.is_ok();
-    let linker_failure=err_result.as_ref().is_ok_and(|(_,_,failed)|*failed);
     archive_metric(session, StageMetric {
         sha:revision.sha.clone(), stage:if target_reused {"cargo.warm"}else{"cargo.cold"}.into(),
-        duration_ms:cargo_ms,status:if cargo_ok {"ok"}else{"error"}.into(),cache_hit:None
-    },err_result.as_ref().ok().map(|(_,counts,_)|counts.clone()));
+        duration_ms:cargo_ms,status:if cargo_ok {"ok"}else{"error"}.into(),cache_hit:None,network_ms:None,local_ms:None
+    },err_result.as_ref().ok().map(|(_,counts)|counts.clone()));
     let status = status?;
     out_result.map_err(|e| format!("Журнал Core stdout: {e}"))?;
     err_result.map_err(|e| format!("Журнал Core stderr: {e}"))?;
-    if !status.success() {
-        return Err(CoreBuildError { message: format!("Core build завершился с ошибкой. Журнал: {}", log_path.display()), linker_failure });
-    }
+    if !status.success() { return Err(format!("Core build завершился с ошибкой. Журнал: {}", log_path.display())); }
     clean_worktree(session, &revision.workspace, &revision.sha)?;
     clean_worktree_in(session, &build_workspace, &revision.sha, &build_workspace.parent().ok_or("Нет каталога build worktree")?)?;
-    let verified_identity = core_key_with_linker_preference(&build_revision, identity.linker_preference)?;
+    let verified_identity = core_key(session, &build_revision)?;
     if verified_identity.key != identity.key || verified_identity.native_key != identity.native_key || verified_identity.toolchain_sha256 != identity.toolchain_sha256 || verified_identity.target != identity.target || verified_identity.tree != identity.tree {
         return Err("Реальные входы изменились во время Core build".into());
     }
@@ -1630,7 +1713,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     if verified_exe.parent() != Some(directory) { return Err("Некорректный каталог verified Core".into()); }
     let publish_started = std::time::Instant::now();
     let published = (|| -> Result<u64, String> {
-        let staging = session.cache().join("staging").join(format!("{}-{}", identity.key, nonce()));
+        let staging = session.cache().join("staging").join(format!("{}-{}", identity.native_key, nonce()));
         std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
         let staged_exe = staging.join(verified_exe.file_name().ok_or("Некорректное имя Core EXE")?);
         std::fs::copy(&built, &staged_exe).map_err(|e| e.to_string())?;
@@ -1640,7 +1723,7 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         write_json(&staging.join("receipt.json"), &receipt)?;
         if directory.exists() {
             if receipt_path.exists() { return Err("Принятый verified Core появился параллельно; новый кандидат не перезаписан".into()); }
-            let quarantine = session.cache().join("quarantine").join(format!("{}-{}", identity.key, nonce()));
+            let quarantine = session.cache().join("quarantine").join(format!("{}-{}", identity.native_key, nonce()));
             std::fs::create_dir_all(quarantine.parent().ok_or("Нет каталога quarantine")?).map_err(|e| e.to_string())?;
             std::fs::rename(directory, &quarantine).map_err(|e| format!("Сохранение неполного verified Core: {e}"))?;
         }
@@ -1651,9 +1734,8 @@ fn run_core_build<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     record_stage(inner, generation, "candidate.publish", &revision.sha, if published.is_ok() { "ok" } else { "error" }, publish_started, None);
     let duration_ms = published?;
     session.building_sha = None;
-    session.candidate_ready = true;
     record(app, inner, session, generation, "cache", format!("Core EXE сохранён с проверенным SHA-256 · {}", verified_exe.display()), Some(duration_ms));
-    Ok((identity.key.clone(), verified_exe, duration_ms))
+    Ok(CoreCacheHit { source_sha: revision.sha.clone(), key: identity.key.clone(), native_key: identity.native_key.clone(), cache_key: identity.native_key.clone(), executable: verified_exe, duration_ms, reuse: CoreReuse::Built })
 }
 
 fn health_file(session: &Session) -> Result<PathBuf, String> {
@@ -1691,7 +1773,7 @@ fn wait_for_health(child: &mut std::process::Child, path: &Path, cancel: &Atomic
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? { return Err(format!("Новый процесс завершился до health ack: {status}")); }
         if started.elapsed() >= HEALTH_TIMEOUT { return Err("Ожидание health ack превысило 30 с".into()); }
-        std::thread::sleep(Duration::from_millis(100));
+        wait_process_slice(child, 100);
     }
 }
 
@@ -1742,8 +1824,25 @@ enum RestartOutcome {
 }
 
 fn verify_core_candidate(session: &Session, candidate: &CoreRestart) -> Result<(), String> {
-    clean_worktree(session, &session.workspace(&candidate.sha), &candidate.sha)?;
-    let (receipt_path, expected_executable) = verified_paths(session, &candidate.key)?;
+    if !valid_sha(&candidate.sha) || !valid_sha(&candidate.source_sha) || !valid_digest(&candidate.key) || !valid_digest(&candidate.native_key) {
+        return Err("Candidate identity имеет некорректный SHA или digest".into());
+    }
+    let target_workspace = session.workspace(&candidate.sha);
+    clean_worktree(session, &target_workspace, &candidate.sha)?;
+    let target_revision = Revision { sha: candidate.sha.clone(), previous: None, workspace: target_workspace, commit_date: String::new(), version: None, changed_paths: vec![], tree_sha: None };
+    let target_identity = core_key(session, &target_revision)?;
+    if target_identity.native_key != candidate.native_key {
+        return Err("Candidate native identity не совпадает с target revision".into());
+    }
+    let source_identity = if candidate.source_sha == candidate.sha {
+        target_identity.clone()
+    } else {
+        let source_workspace = session.workspace(&candidate.source_sha);
+        clean_worktree(session, &source_workspace, &candidate.source_sha)?;
+        let source_revision = Revision { sha: candidate.source_sha.clone(), previous: None, workspace: source_workspace, commit_date: String::new(), version: None, changed_paths: vec![], tree_sha: None };
+        core_key(session, &source_revision)?
+    };
+    let (receipt_path, expected_executable) = verified_paths(session, &candidate.cache_key)?;
     let verified_root = session.cache().join("verified").canonicalize().map_err(|e| format!("Verified cache: {e}"))?;
     let expected = expected_executable.canonicalize().map_err(|e| format!("Candidate EXE: {e}"))?;
     let actual = candidate.executable.canonicalize().map_err(|e| format!("Candidate EXE: {e}"))?;
@@ -1756,8 +1855,9 @@ fn verify_core_candidate(session: &Session, candidate: &CoreRestart) -> Result<(
         return Err("Candidate receipt подменён или находится вне verified cache".into());
     }
     let receipt: CoreReceipt = serde_json::from_slice(&std::fs::read(&canonical_receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    if receipt.schema_version != 2 || receipt.key != candidate.key || receipt.native_key != candidate.native_key {
-        return Err("Candidate receipt не совпадает с revision identity".into());
+    let expected_name = format!("drmbuildmanager{}", std::env::consts::EXE_SUFFIX);
+    if receipt.schema_version != 2 || receipt.key != candidate.key || receipt.native_key != candidate.native_key || receipt.source_sha != candidate.source_sha || receipt.tree_sha != source_identity.tree || receipt.target != source_identity.target || receipt.toolchain_sha256 != source_identity.toolchain_sha256 || receipt.executable != expected_name || source_identity.key != candidate.key || source_identity.native_key != candidate.native_key || target_identity.target != source_identity.target || target_identity.toolchain_sha256 != source_identity.toolchain_sha256 {
+        return Err("Candidate receipt не совпадает с source/target identity".into());
     }
     if file_sha256(&actual)? != receipt.executable_sha256 {
         return Err("Candidate EXE не прошёл повторную проверку SHA-256".into());
@@ -1874,7 +1974,7 @@ pub(crate) fn dev_ui_metric(state:tauri::State<'_,DevState>,sha:String,stage:Str
     let snapshot=state.inner.lock().map_err(|e|e.to_string())?.snapshot.clone();
     if !snapshot.can_return_stable || (snapshot.sha!=sha && snapshot.running_sha!=sha) {return Err("Ревизия уже сменилась".into());}
     let status=if stage=="ui.invalid" {"error"} else {"ok"};
-    dev_archive::append(&dir,now(),StageMetric{stage,sha,status:status.into(),duration_ms,cache_hit:None})
+    dev_archive::append(&dir,now(),StageMetric{stage,sha,status:status.into(),duration_ms,cache_hit:None,network_ms:None,local_ms:None})
 }
 
 #[tauri::command]
@@ -1907,6 +2007,7 @@ fn restart_dev(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &m
     verify_core_candidate(session, candidate)?;
     let result = restart_dev_gated_with_spawn(app, inner, session, generation, candidate, cancel, |session| { flush_before_spawn(app,session)?; spawn_with_health(session, &candidate.executable, true) }, |session, candidate| {
         let final_gate = session.phase == "restarting";
+        if final_gate { verify_core_candidate(session, candidate)?; }
         if !final_gate && dev_activation_pending() {
             return Ok(RestartGate::Deferred("Другое переключение DEV уже выполняется".into()));
         }
@@ -1956,7 +2057,6 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
                 session.phase = if session.running_sha.is_some() { "ready".into() } else { "pending".into() };
                 session.operation = reason.clone();
                 session.restart_deferred_reason = Some(reason.clone());
-                session.candidate_ready = true;
                 session.save()?;
                 record(app, inner, session, generation, "restart", reason.clone(), None);
                 return Ok(RestartOutcome::Deferred(reason));
@@ -1965,7 +2065,6 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
                 previous.clone().restore(session);
                 session.phase = "updating".into();
                 session.operation = reason.clone();
-                session.candidate_ready = false;
                 session.save()?;
                 record(app, inner, session, generation, "queue", reason.clone(), None);
                 return Ok(RestartOutcome::Superseded(reason));
@@ -1996,7 +2095,6 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
                     session.phase = if session.running_sha.is_some() { "ready".into() } else { "pending".into() };
                     session.operation = reason.clone();
                     session.restart_deferred_reason = Some(reason.clone());
-                    session.candidate_ready = true;
                     session.save()?;
                     record(app, inner, session, generation, "restart", reason.clone(), None);
                     Ok(RestartOutcome::Deferred(reason))
@@ -2006,7 +2104,6 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
                     previous.clone().restore(session);
                     session.phase = "updating".into();
                     session.operation = reason.clone();
-                    session.candidate_ready = false;
                     session.save()?;
                     record(app, inner, session, generation, "queue", reason.clone(), None);
                     Ok(RestartOutcome::Superseded(reason))
@@ -2033,7 +2130,6 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
             record_stage(inner, generation, "restart.gate", &candidate.sha, "error", started, None);
             previous.restore(session);
             session.building_sha = None;
-            session.candidate_ready = false;
             session.phase = if session.running_sha.is_some() { "ready".into() } else { "failed".into() };
             session.operation = if session.running_sha.is_some() { "Предыдущий DEV сохранён; restart не выполнен".into() } else { "DEV не запущен; restart не выполнен".into() };
             session.recovery = Some(error.clone());
@@ -2615,40 +2711,41 @@ fn process_studio_revision<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInn
     Ok(false)
 }
 
-fn run_core_build_with_fallback<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, revision: &Revision, identity: &mut CoreIdentity, cancel: &AtomicBool) -> Result<(String, PathBuf, u64), String> {
-    match run_core_build(app, inner, session, generation, revision, identity, cancel) {
-        Ok(built) => Ok(built),
-        Err(first) if first.linker_failure && identity.linker.is_rust_lld() && identity.linker_preference == CoreLinkerPreference::Auto => {
-            record(app, inner, session, generation, "build", "rust-lld: ошибка линковки; повтор со штатной конфигурацией Cargo".into(), None);
-            *identity = core_key_with_linker_preference(revision, CoreLinkerPreference::Default)?;
-            session.cache_key = Some(identity.key.clone());
-            session.cache_native_key = Some(identity.native_key.clone());
-            if let Some((key, executable, duration_ms)) = cached_core(session, revision, identity)? {
-                session.cache_hit = true;
-                session.building_sha = None;
-                session.candidate_sha = Some(revision.sha.clone());
-                session.candidate_ready = true;
-                session.actions.push("Core cache hit после fallback linker: входы и SHA-256 EXE проверены".into());
-                record(app, inner, session, generation, "cache", format!("Core cache hit после fallback linker · {}", revision.sha), Some(duration_ms));
-                return Ok((key, executable, duration_ms));
-            }
-            run_core_build(app, inner, session, generation, revision, identity, cancel).map_err(|second| {
-                format!("{}; fallback cargo-default: {}", first.message, second.message)
-            })
-        }
-        Err(error) => Err(error.message),
+fn restart_from_hit(session: &mut Session, revision: &Revision, identity: &CoreIdentity, hit: &CoreCacheHit) -> Result<CoreRestart, String> {
+    let candidate = CoreRestart { sha: revision.sha.clone(), source_sha: hit.source_sha.clone(), key: hit.key.clone(), native_key: hit.native_key.clone(), cache_key: hit.cache_key.clone(), executable: hit.executable.clone() };
+    if hit.key != identity.key {
+        let changed = git(&session.repo(), &["diff", "--name-only", "-z", "--no-renames", &hit.source_sha, &revision.sha])?;
+        let paths: Vec<String> = changed.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect();
+        let classification = frontend_classification(&paths).ok_or("Core reuse отклонён: frontend provenance нельзя безопасно классифицировать")?;
+        session.classification = classification.into();
+        session.actions = actions_for(classification, false);
+        session.actions.push("Сначала безопасный restart переиспользованного Core, затем актуальный frontend bundle".into());
     }
+    session.prepared_core = Some(candidate.prepared());
+    Ok(candidate)
 }
 
 fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, initial: bool, cancel: &AtomicBool) -> Result<Option<CoreRestart>, String> {
     let started = std::time::Instant::now();
     let fetch_started = std::time::Instant::now();
-    let fetched = fetch_revision(session, initial, cancel);
-    match &fetched {
-        Ok(Some(revision)) => record_stage(inner, generation, "git.revision", &revision.sha, "ok", fetch_started, None),
-        Ok(None) => {}
-        Err(_) => record_stage(inner, generation, "git.revision", session.current_sha.as_deref().unwrap_or(""), "error", fetch_started, None),
-    }
+    let network_started = std::time::Instant::now();
+    let network = fetch_remote(session, cancel);
+    let network_ms = network_started.elapsed().as_millis() as u64;
+    let local_started = std::time::Instant::now();
+    let fetched = match network {
+        Ok(()) => match resolve_target(&session.repo()) {
+            Ok(target) => fetch_revision_at(session, initial, target),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let local_ms = local_started.elapsed().as_millis() as u64;
+    let metric_sha = match &fetched {
+        Ok(Some(revision)) => revision.sha.clone(),
+        _ => session.current_sha.clone().unwrap_or_default(),
+    };
+    let fetch_stage = if matches!(&fetched, Ok(None)) { "git.poll" } else { "git.revision" };
+    record_stage_breakdown(inner, generation, fetch_stage, &metric_sha, if fetched.is_ok() { "ok" } else { "error" }, fetch_started.elapsed().as_millis() as u64, None, Some(network_ms), Some(local_ms));
     let Some(revision) = fetched? else {
         if let Some(reason) = session.restart_deferred_reason.clone() {
             session.operation = reason;
@@ -2667,7 +2764,7 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
     }
     let already_processed = initial && session.last_good_sha.as_deref() == Some(revision.sha.as_str());
     let identity_started = std::time::Instant::now();
-    let mut target_identity = match core_key(session, &revision) {
+    let target_identity = match core_key(session, &revision) {
         Ok(identity) => identity,
         Err(error) => {
             record_stage(inner, generation, "inputs.identity", &revision.sha, "error", identity_started, None);
@@ -2677,22 +2774,21 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
     session.cache_key = Some(target_identity.key.clone());
     session.cache_native_key = Some(target_identity.native_key.clone());
     record_stage(inner, generation, "inputs.identity", &revision.sha, "ok", identity_started, None);
-    let native_changed = if already_processed {
-        false
-    } else if let Some(running) = session.running_sha.clone() {
+    let running_compatible = if let Some(running) = session.running_sha.clone() {
         if let Some(native_key) = session.last_good_native_key.clone() {
-            native_key != target_identity.native_key
+            native_key == target_identity.native_key
         } else {
             let workspace = session.workspace(&running);
             clean_worktree(session, &workspace, &running)?;
-            let running_revision = Revision { sha: running, previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![] };
+            let running_revision = Revision { sha: running, previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![], tree_sha: None };
             let running_identity = core_key(session, &running_revision)?;
             session.last_good_native_key = Some(running_identity.native_key.clone());
-            running_identity.native_key != target_identity.native_key
+            running_identity.native_key == target_identity.native_key
         }
     } else {
-        true
+        false
     };
+    let native_changed = !running_compatible;
     let path_classification = classify(&revision.changed_paths, revision.previous.is_none());
     let classification = if already_processed {
         match session.classification.as_str() {
@@ -2714,7 +2810,19 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
     } else {
         path_classification
     };
-    let core_required = !already_processed && (session.running_sha.is_none() || native_changed);
+    let core_required = !running_compatible;
+    if let Some(prepared) = session.prepared_core.clone() {
+        if prepared.native_key != target_identity.native_key {
+            session.prepared_core = None;
+            record(app, inner, session, generation, "candidate-rejected", format!("Prepared Core {} отклонён для {}: native_key не совпадает", prepared.source_sha, revision.sha), None);
+        } else if !core_required {
+            session.prepared_core = None;
+            record(app, inner, session, generation, "core-reuse", format!("Running Core уже совместим с {}; отдельный prepared candidate не требуется", revision.sha), None);
+        }
+    }
+    if !core_required && !already_processed {
+        record(app, inner, session, generation, "compilation-avoided", format!("Cargo не запущен: running Core совместим с {} по native_key", revision.sha), None);
+    }
     session.commit_date = revision.commit_date.clone();
     session.version = revision.version.clone();
     session.classification = classification.into();
@@ -2737,45 +2845,53 @@ fn process_once<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, sessi
         let cache_started = std::time::Instant::now();
         let cached = cached_core(session, &revision, &target_identity);
         record_stage(inner, generation, "cache.lookup", &revision.sha, if cached.is_ok() { "ok" } else { "error" }, cache_started, Some(cached.as_ref().is_ok_and(Option::is_some)));
-        let cached = cached?;
-        let (key, executable, duration_ms) = match cached {
-            Some((key, executable, duration_ms)) => {
+        let cached = match cached {
+            Ok(cached) => cached,
+            Err(error) => {
+                record(app, inner, session, generation, "candidate-rejected", error.clone(), None);
+                return Err(error);
+            }
+        };
+        let hit = match cached {
+            Some(hit) => {
                 session.cache_hit = true;
                 session.building_sha = None;
-                session.candidate_sha = Some(revision.sha.clone());
-                session.candidate_ready = true;
-                session.actions.push("Core cache hit: входы и SHA-256 EXE проверены; компиляция не запущена".into());
-                record(app, inner, session, generation, "cache", format!("Core cache hit · {}", revision.sha), Some(duration_ms));
-                (key, executable, duration_ms)
+                session.actions.push("Core cache hit: native inputs, provenance и SHA-256 EXE проверены; компиляция не запущена".into());
+                hit
             }
             None => {
                 let build_started = std::time::Instant::now();
-                let built = run_core_build_with_fallback(app, inner, session, generation, &revision, &mut target_identity, cancel);
+                let built = run_core_build(app, inner, session, generation, &revision, &target_identity, cancel);
                 record_stage(inner, generation, "cargo.build", &revision.sha, if built.is_ok() { "ok" } else { "error" }, build_started, Some(false));
                 built?
             }
         };
-        session.last_duration_ms = Some(duration_ms);
-        session.actions.push(format!("Verified Core: {}", executable.display()));
-        restart = Some(CoreRestart { sha: revision.sha.clone(), key, native_key: target_identity.native_key.clone(), executable });
+        if hit.reuse != CoreReuse::Built {
+            let kind = if hit.reuse == CoreReuse::Prepared { "candidate-reuse" } else { "core-reuse" };
+            record(app, inner, session, generation, kind, format!("Core reuse · source {} · target {} · cache {}", hit.source_sha, revision.sha, hit.cache_key), Some(hit.duration_ms));
+            record(app, inner, session, generation, "compilation-avoided", format!("Cargo не запущен для {}; использован проверенный Core {}", revision.sha, hit.source_sha), None);
+        }
+        session.last_duration_ms = Some(hit.duration_ms);
+        session.actions.push(format!("Verified Core: {}", hit.executable.display()));
+        let candidate = restart_from_hit(session, &revision, &target_identity, &hit)?;
+        restart = Some(candidate);
     } else if initial && !session.native_dev && session.running_sha.is_some() {
         let cache_started = std::time::Instant::now();
         let existing = existing_core(session, &revision, &target_identity);
         record_stage(inner, generation, "cache.existing", &revision.sha, if existing.is_ok() { "ok" } else { "error" }, cache_started, Some(true));
-        let (key, executable, duration_ms) = existing?;
+        let hit = existing?;
         session.cache_hit = true;
-        session.candidate_sha = Some(revision.sha.clone());
-        session.candidate_ready = true;
-        session.last_duration_ms = Some(duration_ms);
+        session.last_duration_ms = Some(hit.duration_ms);
         session.actions.push("Повторный вход DEV: существующий verified Core проверен без компиляции".into());
-        session.actions.push(format!("Verified Core: {}", executable.display()));
-        restart = Some(CoreRestart { sha: revision.sha.clone(), key, native_key: target_identity.native_key.clone(), executable });
-        record(app, inner, session, generation, "cache", "Повторный вход DEV использует проверенный Core cache".into(), Some(duration_ms));
+        session.actions.push(format!("Verified Core: {}", hit.executable.display()));
+        let candidate = restart_from_hit(session, &revision, &target_identity, &hit)?;
+        restart = Some(candidate);
+        record(app, inner, session, generation, "core-reuse", "Повторный вход DEV использует проверенный running Core".into(), Some(hit.duration_ms));
+        record(app, inner, session, generation, "compilation-avoided", format!("Cargo не запущен при повторном входе DEV для {}", revision.sha), None);
     }
     session.current_sha = Some(revision.sha.clone());
-    if restart.is_none() { session.last_good_sha = Some(revision.sha.clone()); }
     session.building_sha = None;
-    session.phase = "ready".into();
+    session.phase = if restart.is_some() { "pending".into() } else { "ready".into() };
     session.operation = if restart.is_some() { "Core готов; безопасный restart" } else { "Отслеживание GitHub · интервал 8 с" }.into();
     session.last_duration_ms = Some(started.elapsed().as_millis() as u64);
     session.save()?;
@@ -2985,7 +3101,6 @@ fn activate_candidate(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, sess
         let reason = format!("Ревизия {pending} новее кандидата {}; переключение пропущено по latest-wins", candidate.sha);
         session.phase = "updating".into();
         session.operation = reason.clone();
-        session.candidate_ready = false;
         session.save()?;
         record(app, inner, session, generation, "queue", reason.clone(), None);
         return Ok(RestartOutcome::Superseded(reason));
@@ -3001,8 +3116,6 @@ fn activate_candidate(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, sess
         session.recovery = None;
         if let Err(error) = session.save() {
             previous.restore(session);
-            session.candidate_sha = Some(candidate.sha.clone());
-            session.candidate_ready = true;
             return Err(error);
         }
         record(app, inner, session, generation, "cache", "Текущий process уже использует этот verified EXE; restart не требуется".into(), None);
@@ -3012,20 +3125,21 @@ fn activate_candidate(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, sess
 }
 
 fn fail_revision(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, error: String, cancelled: bool) {
-    let operational = matches!(session.phase.as_str(), "updating" | "building" | "restarting") || session.candidate_sha.is_some();
-    let failed_sha = session.candidate_sha.clone().or_else(|| if operational { session.current_sha.clone() } else { None });
+    let operational = matches!(session.phase.as_str(), "updating" | "building" | "restarting") || session.prepared_core.is_some();
+    let failed_sha = session.prepared_core.as_ref().map(|candidate| candidate.target_sha.clone()).or_else(|| if operational { session.current_sha.clone() } else { None });
     if !cancelled {
         if let Some(sha) = failed_sha {
             session.failure.mark(&sha);
         }
     }
     session.building_sha = None;
-    session.candidate_ready = false;
+    session.prepared_core = None;
     session.restart_deferred_reason = None;
     session.phase = "failed".into();
     session.operation = error.clone();
     session.recovery = session.last_good_sha.clone().map(|sha| format!("Последняя рабочая ревизия {sha} и её verified EXE сохранены"));
     let _ = session.save();
+    if operational { record(app, inner, session, generation, "candidate-rejected", error.clone(), None); }
     record(app, inner, session, generation, "error", error, None);
 }
 
@@ -3074,14 +3188,13 @@ fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: S
         match process_once(&app, &inner, &mut session, generation, initial, &cancel) {
             Ok(candidate) => {
                 initial = false;
-                if candidate.is_none() && session.candidate_sha.is_none() {
+                if candidate.is_none() && session.prepared_core.is_none() {
                     deferred = None;
                 }
                 if let Some(candidate) = candidate {
                     if session.queue.pending_sha().is_some_and(|sha| sha != candidate.sha) {
                         deferred = None;
-                        session.candidate_ready = false;
-                        session.operation = "Подготовленный кандидат устарел; сразу принимается последняя ревизия очереди".into();
+                        session.operation = "Подготовленный Core сохранён для проверки совместимости с последней ревизией очереди".into();
                         let _ = session.save();
                         publish(&inner, &session, generation);
                     } else {
@@ -3091,7 +3204,7 @@ fn run_worker(app: tauri::AppHandle, inner: Arc<Mutex<DevInner>>, mut session: S
                 }
             }
             Err(error) => {
-                let preserve_ready = deferred.is_some() && session.candidate_sha.is_some() && !matches!(session.phase.as_str(), "updating" | "building" | "restarting");
+                let preserve_ready = deferred.is_some() && session.prepared_core.is_some() && !matches!(session.phase.as_str(), "updating" | "building" | "restarting");
                 if preserve_ready {
                     let reason = session.restart_deferred_reason.clone().unwrap_or_else(|| "Кандидат готов и сохранён".into());
                     session.operation = format!("{reason} · ошибка повторного Git poll: {error}");
@@ -3284,7 +3397,7 @@ fn frontend_revision(session: &Session, expected_sha: &str, classifications: &[&
     if sha != expected_sha { return Err("DEV-ревизия изменилась после запроса frontend bundle".into()); }
     let workspace = session.workspace(sha);
     clean_worktree(session, &workspace, sha)?;
-    let revision = Revision { sha: sha.clone(), previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![] };
+    let revision = Revision { sha: sha.clone(), previous: None, workspace, commit_date: String::new(), version: None, changed_paths: vec![], tree_sha: None };
     verify_frontend(session, &revision)?;
     Ok(revision)
 }
@@ -3339,14 +3452,14 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let relative = "portable-next/gen/schemas/windows-schema.json";
         std::fs::write(root.join(relative), "{}").unwrap();
-        assert!(generated_tauri_schema(&root, &format!("?? {relative}")));
+        assert!(generated_tauri_schema(&root, &format!("? {relative}")));
         assert!(!generated_tauri_schema(&root, &format!(" M {relative}")));
         let capabilities = "portable-next/gen/schemas/capabilities.json";
         std::fs::write(root.join(capabilities), "{}").unwrap();
-        assert!(generated_tauri_schema(&root, &format!("?? {capabilities}")));
+        assert!(generated_tauri_schema(&root, &format!("? {capabilities}")));
         assert!(!generated_tauri_schema(&root, &format!(" M {capabilities}")));
-        assert!(!generated_tauri_schema(&root, "?? portable-next/gen/schemas/unknown.json"));
-        assert!(!generated_tauri_schema(&root, "?? portable-next/gen/schemas/desktop-schema.json"));
+        assert!(!generated_tauri_schema(&root, "? portable-next/gen/schemas/unknown.json"));
+        assert!(!generated_tauri_schema(&root, "? portable-next/gen/schemas/desktop-schema.json"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3366,22 +3479,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linker_fallback_detection_does_not_retry_rust_errors() {
-        assert_eq!(target_env_key("x86_64-pc-windows-msvc", "LINKER"), "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER");
-        for line in [
-            "error: linking with `rust-lld.exe` failed: exit code: 1",
-            "lld-link: error: undefined symbol",
-            "rust-lld: error: unknown argument",
-        ] {
-            assert!(cargo_linker_failure(line), "{line}");
-        }
-        for line in [
-            "error[E0425]: cannot find value `missing` in this scope",
-            "error: could not compile `drmbuildmanager` due to previous error",
-            "warning: unused variable",
-        ] {
-            assert!(!cargo_linker_failure(line), "{line}");
-        }
+    fn tree_paths_preserve_unicode_and_reject_non_blobs() {
+        let entries = format!(
+            "100644 blob {}\tportable-next/ui/привет мир.js\0100755 blob {}\tportable-next/scripts/имя\tс tab.rs\0",
+            "a".repeat(40),
+            "b".repeat(40),
+        );
+        assert_eq!(checked_tree_paths(&entries).unwrap(), vec![
+            "portable-next/ui/привет мир.js".to_string(),
+            "portable-next/scripts/имя\tс tab.rs".to_string(),
+        ]);
+        let symlink = format!("120000 blob {}\tportable-next/ui/link.js\0", "c".repeat(40));
+        assert!(checked_tree_paths(&symlink).unwrap_err().contains("запрещены"));
+        let submodule = format!("160000 commit {}\tportable-next/dependency\0", "d".repeat(40));
+        assert!(checked_tree_paths(&submodule).unwrap_err().contains("запрещены"));
+        assert!(checked_tree_paths("100644 blob malformed\0").is_err());
     }
 
     fn strings(paths: &[&str]) -> Vec<String> { paths.iter().map(|path| path.to_string()).collect() }
@@ -3410,9 +3522,13 @@ mod tests {
         let portable = root.join("portable-next");
         std::fs::create_dir_all(portable.join("src")).unwrap();
         std::fs::create_dir_all(portable.join("icons")).unwrap();
+        std::fs::create_dir_all(portable.join("capabilities")).unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
         std::fs::create_dir_all(root.join("profiles/fixture")).unwrap();
-        std::fs::write(portable.join("Cargo.toml"), "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\n").unwrap();
-        std::fs::write(portable.join("Cargo.lock"), "").unwrap();
+        std::fs::write(portable.join("capabilities/main.json"), "{}").unwrap();
+        std::fs::write(root.join(".cargo/config.toml"), "[build]\n").unwrap();
+        std::fs::write(portable.join("Cargo.toml"), "[package]\nname=\"drmbuildmanager\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[profile.live-dev]\ninherits=\"dev\"\n").unwrap();
+        std::fs::write(portable.join("Cargo.lock"), "version = 4\n\n[[package]]\nname = \"drmbuildmanager\"\nversion = \"0.1.0\"\n").unwrap();
         std::fs::write(portable.join("build.rs"), "fn main() {}\n").unwrap();
         std::fs::write(portable.join("src/main.rs"), "mod child;\nconst PROFILE: &[u8] = include_bytes!(\"../../profiles/fixture/profile.json\");\nfn main() {}\n").unwrap();
         std::fs::write(portable.join("src/child.rs"), "pub fn child() {}\n").unwrap();
@@ -3483,8 +3599,7 @@ mod tests {
             cache_native_key: None,
             target_reused: None,
             restart_deferred_reason: None,
-            candidate_sha: None,
-            candidate_ready: false,
+            prepared_core: None,
             studio_root: None,
             studio_executable: None,
             studio_runtime_sha256: None,
@@ -3538,17 +3653,39 @@ mod tests {
     #[derive(Default)]
     struct FixtureApp {
         exits: Mutex<Vec<i32>>,
-        events: Mutex<Vec<String>>,
+        events: Mutex<Vec<DevEvent>>,
     }
 
     impl DevApp for FixtureApp {
         fn emit_dev(&self, event: DevEvent) {
-            self.events.lock().unwrap().push(event.kind);
+            self.events.lock().unwrap().push(event);
         }
 
         fn exit_app(&self, code: i32) {
             self.exits.lock().unwrap().push(code);
         }
+    }
+
+    fn running_core_fixture(base: &Path) -> (PathBuf, Session, Revision, FixtureApp, Arc<Mutex<DevInner>>) {
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_core_inputs(&remote);
+        commit_fixture(&remote, "base");
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        let cancel = AtomicBool::new(false);
+        let previous = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        let identity = verified_fixture_core(&session, &previous);
+        session.running_sha = Some(previous.sha.clone());
+        session.last_good_sha = Some(previous.sha.clone());
+        session.current_sha = Some(previous.sha.clone());
+        session.tracked_sha = Some(previous.sha.clone());
+        session.last_good_key = Some(identity.key);
+        session.last_good_native_key = Some(identity.native_key);
+        session.phase = "ready".into();
+        session.native_dev = true;
+        (remote, session, previous, FixtureApp::default(), Arc::new(Mutex::new(DevInner::default())))
     }
 
     fn restart_fixture(base: &Path) -> (Session, Revision) {
@@ -3582,14 +3719,14 @@ mod tests {
         let session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
         let mut old = serde_json::to_value(&session).unwrap();
         let object = old.as_object_mut().unwrap();
-        for key in ["queue", "failure", "buildingSha", "cacheKey", "cacheNativeKey", "targetReused", "restartDeferredReason", "candidateSha", "candidateReady", "lastGoodNativeKey"] {
+        for key in ["queue", "failure", "buildingSha", "cacheKey", "cacheNativeKey", "targetReused", "restartDeferredReason", "candidateSha", "candidateReady", "preparedCore", "lastGoodNativeKey"] {
             object.remove(key);
         }
         let restored: Session = serde_json::from_value(old).unwrap();
         assert_eq!(restored.queue.pending_sha(), None);
         assert_eq!(restored.failure.failed_sha(), None);
         assert_eq!(restored.cache_key, None);
-        assert!(!restored.candidate_ready);
+        assert!(restored.prepared_core.is_none());
 
         let snapshot = serde_json::to_value(session.snapshot()).unwrap();
         assert_eq!(snapshot.get("lastGoodSha").and_then(|value| value.as_str()), Some(""));
@@ -3631,6 +3768,22 @@ mod tests {
         assert!(!frontend_actions.contains("Core-сборка"), "{frontend_actions}");
         let runtime_actions = actions_for("frontend-core", true).join("\n");
         assert!(runtime_actions.contains("Core-сборка и restart"), "{runtime_actions}");
+    }
+
+    #[test]
+    fn toolchain_fingerprint_includes_build_overrides_only() {
+        let values = toolchain_environment([
+            (std::ffi::OsString::from("PATH"), std::ffi::OsString::from("excluded-path")),
+            (std::ffi::OsString::from("CARGO_BUILD_JOBS"), std::ffi::OsString::from("8")),
+            (std::ffi::OsString::from("CARGO_PROFILE_DEV_OPT_LEVEL"), std::ffi::OsString::from("3")),
+            (std::ffi::OsString::from("CARGO_PROFILE_LIVE_DEV_OPT_LEVEL"), std::ffi::OsString::from("1")),
+            (std::ffi::OsString::from("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"), std::ffi::OsString::from("link.exe")),
+            (std::ffi::OsString::from("RUSTC_WRAPPER"), std::ffi::OsString::from("wrapper")),
+        ]);
+        let keys: Vec<&str> = values.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["CARGO_PROFILE_LIVE_DEV_OPT_LEVEL", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "RUSTC_WRAPPER"]);
+        assert_eq!(values[0].1, "1");
+        assert!(!format!("{values:?}").contains("excluded-path"));
     }
 
     #[test]
@@ -4185,7 +4338,8 @@ mod tests {
         let previous = base.join("last-good.exe");
         std::fs::write(&candidate, b"candidate").unwrap();
         std::fs::write(&previous, b"previous-good").unwrap();
-        let candidate_restart = CoreRestart { sha: revision.sha.clone(), key: "b".repeat(64), native_key: "n".repeat(64), executable: candidate.clone() };
+        let candidate_restart = CoreRestart { sha: revision.sha.clone(), source_sha: revision.sha.clone(), key: "b".repeat(64), native_key: "n".repeat(64), cache_key: "b".repeat(64), executable: candidate.clone() };
+        session.prepared_core = Some(candidate_restart.prepared());
 
         let valid_path = session.logs().join("dev-health-restart-valid.ready");
         let spawn_path = valid_path.clone();
@@ -4220,7 +4374,7 @@ mod tests {
         assert_eq!(session.current_sha.as_deref(), Some(revision.sha.as_str()));
         assert!(session.recovery.as_deref().is_some_and(|value| value.contains("принадлежит другому")));
         assert_eq!(*app.exits.lock().unwrap(), vec![0]);
-        assert!(app.events.lock().unwrap().iter().any(|kind| kind == "recovery"));
+        assert!(app.events.lock().unwrap().iter().any(|event| event.kind == "recovery"));
         assert!(!wrong_path.exists());
         assert_eq!(std::fs::read(&candidate).unwrap(), b"candidate");
         assert_eq!(std::fs::read(&previous).unwrap(), b"previous-good");
@@ -4239,7 +4393,8 @@ mod tests {
         session.last_good_sha = Some(previous_sha.clone());
         let candidate = base.join("candidate.exe");
         std::fs::write(&candidate, b"candidate").unwrap();
-        let candidate_restart = CoreRestart { sha: revision.sha.clone(), key: "b".repeat(64), native_key: "n".repeat(64), executable: candidate };
+        let candidate_restart = CoreRestart { sha: revision.sha.clone(), source_sha: revision.sha.clone(), key: "b".repeat(64), native_key: "n".repeat(64), cache_key: "b".repeat(64), executable: candidate };
+        session.prepared_core = Some(candidate_restart.prepared());
         let app = FixtureApp::default();
         let inner = Arc::new(Mutex::new(DevInner::default()));
         let cancel = AtomicBool::new(false);
@@ -4250,7 +4405,7 @@ mod tests {
         assert_eq!(session.running_sha.as_deref(), Some(previous_sha.as_str()));
         assert_eq!(session.last_good_sha.as_deref(), Some(previous_sha.as_str()));
         assert_eq!(session.last_good_key.as_deref(), Some("a".repeat(64).as_str()));
-        assert!(session.candidate_ready);
+        assert!(session.prepared_core.is_some());
         assert_eq!(session.restart_deferred_reason.as_deref(), Some("user build active"));
         assert!(app.exits.lock().unwrap().is_empty());
         std::fs::remove_dir_all(base).unwrap();
@@ -4267,7 +4422,8 @@ mod tests {
         session.last_good_sha = Some(previous_sha.clone());
         let candidate = base.join("candidate.exe");
         std::fs::write(&candidate, b"candidate").unwrap();
-        let candidate_restart = CoreRestart { sha: revision.sha.clone(), key: "b".repeat(64), native_key: "n".repeat(64), executable: candidate };
+        let candidate_restart = CoreRestart { sha: revision.sha.clone(), source_sha: revision.sha.clone(), key: "b".repeat(64), native_key: "n".repeat(64), cache_key: "b".repeat(64), executable: candidate };
+        session.prepared_core = Some(candidate_restart.prepared());
         let app = FixtureApp::default();
         let inner = Arc::new(Mutex::new(DevInner::default()));
         let cancel = AtomicBool::new(false);
@@ -4286,7 +4442,7 @@ mod tests {
         assert_eq!(outcome, RestartOutcome::Deferred("user build started during health wait".into()));
         assert_eq!(session.running_sha.as_deref(), Some(previous_sha.as_str()));
         assert_eq!(session.last_good_sha.as_deref(), Some(previous_sha.as_str()));
-        assert!(session.candidate_ready);
+        assert!(session.prepared_core.is_some());
         assert!(!health.exists());
         assert!(app.exits.lock().unwrap().is_empty());
         std::fs::remove_dir_all(base).unwrap();
@@ -4343,6 +4499,40 @@ mod tests {
     }
 
     #[test]
+    fn no_op_poll_and_clean_check_use_bounded_git_calls() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-git-calls-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("remote");
+        init_repository(&remote);
+        write_frontend(&remote, "fixture");
+        commit_fixture(&remote, "base");
+        let stable = base.join("stable");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("stable.exe"), b"stable").unwrap();
+        let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
+        let cancel = AtomicBool::new(false);
+        reset_git_call_count();
+        let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        assert_eq!(git_call_count(), 7, "initial fetch must combine metadata, tree paths and clean checks");
+
+        reset_git_call_count();
+        clean_worktree(&session, &first.workspace, &first.sha).unwrap();
+        assert_eq!(git_call_count(), 1);
+
+        reset_git_call_count();
+        assert!(fetch_revision(&mut session, false, &cancel).unwrap().is_none());
+        assert_eq!(git_call_count(), 3, "no-op poll must be fetch + metadata + one status");
+
+        let wrong_sha = "0".repeat(40);
+        assert!(clean_worktree(&session, &first.workspace, &wrong_sha).unwrap_err().contains("SHA"));
+        git(&first.workspace, &["checkout", "-b", "attached"]).unwrap();
+        assert!(clean_worktree(&session, &first.workspace, &first.sha).unwrap_err().contains("не отсоединён"));
+        git(&first.workspace, &["checkout", "--detach", &first.sha]).unwrap();
+        clean_worktree(&session, &first.workspace, &first.sha).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn git_queue_coalesces_to_latest_without_duplicate_work() {
         let base = std::env::temp_dir().join(format!("dbm-dev-git-queue-{}-{}", std::process::id(), nonce()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4362,15 +4552,15 @@ mod tests {
 
         std::fs::write(remote.join("tracked.txt"), "second").unwrap();
         let second = commit_fixture(&remote, "second");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel, std::time::Instant::now()).unwrap());
         assert_eq!(session.queue.pending_sha(), Some(second.as_str()));
 
         std::fs::write(remote.join("tracked.txt"), "third").unwrap();
         let third = commit_fixture(&remote, "third");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel, std::time::Instant::now()).unwrap());
         assert_eq!(session.queue.pending_sha(), Some(third.as_str()));
         assert_eq!(session.queue.coalesced_count(), 1);
-        assert!(!queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel).unwrap());
+        assert!(!queue_remote_revision(&app, &inner, &mut session, 0, &first.sha, &cancel, std::time::Instant::now()).unwrap());
         assert_eq!(session.queue.coalesced_count(), 1);
 
         let latest = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
@@ -4394,7 +4584,9 @@ mod tests {
         let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
         let cancel = AtomicBool::new(false);
         let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        reset_git_call_count();
         let (first_build, first_reused) = prepare_build_workspace(&session, &first).unwrap();
+        assert_eq!(git_call_count(), 2, "new build worktree must be add + one status");
         assert!(!first_reused);
         assert_eq!(first_build, session.build_workspace());
 
@@ -4402,7 +4594,9 @@ mod tests {
         std::fs::write(remote.join("docs/DEV_LIVE.md"), "metadata").unwrap();
         commit_fixture(&remote, "docs");
         let second = fetch_revision(&mut session, false, &cancel).unwrap().unwrap();
+        reset_git_call_count();
         let (second_build, second_reused) = prepare_build_workspace(&session, &second).unwrap();
+        assert_eq!(git_call_count(), 4, "ff build worktree must be status + ancestry + checkout + status");
         assert!(second_reused);
         assert_eq!(second_build, first_build);
         assert_eq!(git(&second_build, &["rev-parse", "HEAD"]).unwrap(), second.sha);
@@ -4527,6 +4721,239 @@ mod tests {
     }
 
     #[test]
+    fn prepared_core_reuses_native_inputs_across_frontend_revisions() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-prepared-reuse-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (remote, mut session, previous, app, inner) = running_core_fixture(&base);
+        let cancel = AtomicBool::new(false);
+
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
+        let rust = commit_fixture(&remote, "rust-a");
+        let rust_candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().expect("rust revision requires a candidate");
+        assert_eq!(rust_candidate.sha, rust);
+        assert_eq!(session.compile_count, 1);
+        assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
+
+        std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
+        let css = commit_fixture(&remote, "css-b");
+        let css_candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().expect("compatible prepared Core must be reused");
+        assert_eq!(css_candidate.sha, css);
+        assert_eq!(session.compile_count, 1, "CSS revision recompiled a compatible prepared Core");
+        assert_eq!(css_candidate.key, rust_candidate.key);
+        assert_eq!(css_candidate.source_sha, rust);
+        assert_eq!(css_candidate.cache_key, css_candidate.native_key);
+        assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
+        assert_eq!(session.phase, "pending");
+
+        std::fs::write(remote.join("portable-next/ui/app.js"), "console.log('js-c');").unwrap();
+        let javascript = commit_fixture(&remote, "js-c");
+        let js_candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().expect("latest frontend must reuse the same Core");
+        assert_eq!(js_candidate.sha, javascript);
+        assert_eq!(js_candidate.key, rust_candidate.key);
+        assert_eq!(js_candidate.source_sha, rust);
+        assert_eq!(session.compile_count, 1, "JS revision recompiled a compatible prepared Core");
+        assert_eq!(session.current_sha.as_deref(), Some(javascript.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(previous.sha.as_str()));
+        assert_eq!(session.prepared_core.as_ref().map(|candidate| candidate.target_sha.as_str()), Some(javascript.as_str()));
+        assert_eq!(session.classification, "frontend-js");
+        assert_eq!(session.phase, "pending");
+        let events = app.events.lock().unwrap();
+        assert!(events.iter().any(|event| event.kind == "candidate-reuse" && event.message.contains("Core reuse")));
+        assert!(events.iter().any(|event| event.kind == "compilation-avoided"));
+        drop(events);
+
+        verify_core_candidate(&session, &js_candidate).unwrap();
+        activate_core(&mut session, &js_candidate);
+        session.phase = "ready".into();
+        assert_eq!(session.running_sha.as_deref(), Some(javascript.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(javascript.as_str()));
+        assert!(session.prepared_core.is_none());
+        let bundle = frontend_bundle(&session, &javascript).unwrap();
+        assert!(bundle.javascript.contains("js-c"));
+
+        for (name, content, classification) in [("style.css", "css-d", "frontend-css"), ("app.js", "console.log('js-e');", "frontend-js"), ("style.css", "css-f", "frontend-css")] {
+            std::fs::write(remote.join("portable-next/ui").join(name), content).unwrap();
+            let sha = commit_fixture(&remote, classification);
+            assert!(process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().is_none());
+            assert_eq!(session.current_sha.as_deref(), Some(sha.as_str()));
+            assert_eq!(session.classification, classification);
+            assert_eq!(session.compile_count, 1);
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn new_rust_revision_rejects_prepared_core_and_preserves_running() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-native-incompatible-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (remote, mut session, previous, app, inner) = running_core_fixture(&base);
+        let previous_identity = core_key(&session, &previous).unwrap();
+        let (_, previous_executable) = verified_paths(&session, &previous_identity.key).unwrap();
+        let previous_hash = file_sha256(&previous_executable).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
+        commit_fixture(&remote, "rust-a");
+        let first = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        assert_eq!(session.compile_count, 1);
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-b\"); }\n").unwrap();
+        let rust_b = commit_fixture(&remote, "rust-b");
+        let second = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        assert_eq!(session.compile_count, 2);
+        assert_eq!(second.sha, rust_b);
+        assert_eq!(second.source_sha, rust_b);
+        assert_ne!(second.native_key, first.native_key);
+        assert_ne!(second.executable, first.executable);
+        assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(previous.sha.as_str()));
+        assert_eq!(file_sha256(&previous_executable).unwrap(), previous_hash);
+        assert!(app.events.lock().unwrap().iter().any(|event| event.kind == "candidate-rejected" && event.message.contains("native_key")));
+        let mut stale = first.clone();
+        stale.sha = rust_b;
+        assert!(verify_core_candidate(&session, &stale).is_err());
+        verify_core_candidate(&session, &second).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn damaged_prepared_exe_is_rejected_without_cargo() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-damaged-prepared-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (remote, mut session, previous, app, inner) = running_core_fixture(&base);
+        let previous_identity = core_key(&session, &previous).unwrap();
+        let (_, previous_executable) = verified_paths(&session, &previous_identity.key).unwrap();
+        let previous_hash = file_sha256(&previous_executable).unwrap();
+        let cancel = AtomicBool::new(false);
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
+        commit_fixture(&remote, "rust-a");
+        let candidate = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        assert_eq!(session.compile_count, 1);
+        std::fs::write(&candidate.executable, b"tampered").unwrap();
+        std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
+        commit_fixture(&remote, "css-b");
+        let error = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap_err();
+        assert!(error.contains("SHA-256"), "{error}");
+        assert_eq!(session.compile_count, 1);
+        assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(previous.sha.as_str()));
+        assert_eq!(file_sha256(&previous_executable).unwrap(), previous_hash);
+        assert!(app.events.lock().unwrap().iter().any(|event| event.kind == "candidate-rejected" && event.message.contains("SHA-256")));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn queued_frontend_revisions_coalesce_without_recompilation() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-frontend-queue-reuse-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (remote, mut session, previous, app, inner) = running_core_fixture(&base);
+        let cancel = AtomicBool::new(false);
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
+        let rust_a = commit_fixture(&remote, "rust-a");
+        let first = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        assert_eq!(session.compile_count, 1);
+        session.phase = "building".into();
+
+        std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
+        let css_b = commit_fixture(&remote, "css-b");
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel).unwrap());
+        std::fs::write(remote.join("portable-next/ui/app.js"), "console.log('js-c');").unwrap();
+        let js_c = commit_fixture(&remote, "js-c");
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel).unwrap());
+        assert_eq!(session.queue.pending_sha(), Some(js_c.as_str()));
+        assert_eq!(session.queue.coalesced_count(), 1);
+
+        let latest = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        assert_eq!(latest.sha, js_c);
+        assert_eq!(latest.source_sha, first.source_sha);
+        assert_eq!(latest.key, first.key);
+        assert_eq!(session.compile_count, 1);
+        assert_eq!(session.queue.pending_sha(), None);
+        assert_eq!(session.queue.coalesced_count(), 1);
+        assert!(!session.workspace(&css_b).exists());
+        assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn native_cache_reuses_verified_exe_after_candidate_state_loss() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-native-cache-recovery-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (remote, mut session, previous, app, inner) = running_core_fixture(&base);
+        let cancel = AtomicBool::new(false);
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
+        let rust_a = commit_fixture(&remote, "rust-a");
+        let first = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        assert_eq!(session.compile_count, 1);
+        session.prepared_core = None;
+        session.phase = "ready".into();
+        session.save().unwrap();
+        let mut restored: Session = serde_json::from_slice(&std::fs::read(session.marker()).unwrap()).unwrap();
+        restored.native_dev = true;
+        std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
+        let css_b = commit_fixture(&remote, "css-b");
+        let candidate = process_once(&app, &inner, &mut restored, 0, true, &cancel).unwrap().unwrap();
+        assert_eq!(candidate.sha, css_b);
+        assert_eq!(candidate.source_sha, rust_a);
+        assert_eq!(candidate.key, first.key);
+        assert_eq!(restored.compile_count, 1);
+        assert_eq!(restored.running_sha.as_deref(), Some(previous.sha.as_str()));
+        assert!(app.events.lock().unwrap().iter().any(|event| event.kind == "core-reuse" && event.message.contains("Core reuse")));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn prepared_core_survives_session_recovery() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-prepared-recovery-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (remote, mut session, previous, app, inner) = running_core_fixture(&base);
+        let cancel = AtomicBool::new(false);
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"rust-a\"); }\n").unwrap();
+        let rust_a = commit_fixture(&remote, "rust-a");
+        let first = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
+        let css_b = commit_fixture(&remote, "css-b");
+        let prepared = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap().unwrap();
+        assert_eq!(prepared.source_sha, rust_a);
+        assert_eq!(session.compile_count, 1);
+        session.phase = "restarting".into();
+        session.save().unwrap();
+
+        let mut restored: Session = serde_json::from_slice(&std::fs::read(session.marker()).unwrap()).unwrap();
+        restored.native_dev = true;
+        restored.recover().unwrap();
+        assert_eq!(restored.prepared_core.as_ref().map(|candidate| candidate.target_sha.as_str()), Some(css_b.as_str()));
+        assert_eq!(restored.running_sha.as_deref(), Some(previous.sha.as_str()));
+        let candidate = process_once(&app, &inner, &mut restored, 0, true, &cancel).unwrap().unwrap();
+        assert_eq!(candidate.sha, css_b);
+        assert_eq!(candidate.source_sha, first.source_sha);
+        assert_eq!(candidate.key, first.key);
+        assert_eq!(restored.compile_count, 1);
+        verify_core_candidate(&restored, &candidate).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn compile_error_preserves_previous_verified_exe() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-compile-error-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (remote, mut session, previous, app, inner) = running_core_fixture(&base);
+        let previous_identity = core_key(&session, &previous).unwrap();
+        let (_, previous_executable) = verified_paths(&session, &previous_identity.key).unwrap();
+        let previous_hash = file_sha256(&previous_executable).unwrap();
+        let cancel = AtomicBool::new(false);
+        std::fs::write(remote.join("portable-next/src/main.rs"), "fn main( { not valid rust\n").unwrap();
+        commit_fixture(&remote, "broken-rust");
+        let error = process_once(&app, &inner, &mut session, 0, false, &cancel).unwrap_err();
+        assert!(error.contains("Core build"), "{error}");
+        assert_eq!(session.compile_count, 1);
+        assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
+        assert_eq!(session.last_good_sha.as_deref(), Some(previous.sha.as_str()));
+        assert_eq!(file_sha256(&previous_executable).unwrap(), previous_hash);
+        assert!(session.prepared_core.is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn core_cache_uses_inputs_not_revision_and_rejects_changed_inputs() {
         let base = std::env::temp_dir().join(format!("dbm-dev-inputs-{}-{}", std::process::id(), nonce()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4540,9 +4967,11 @@ mod tests {
         let mut session = fixture_session(&base.join("dev/session"), &remote, &stable.join("stable.exe"), &stable);
         let cancel = AtomicBool::new(false);
         let first = fetch_revision(&mut session, true, &cancel).unwrap().unwrap();
+        reset_git_call_count();
         let first_identity = core_key(&session, &first).unwrap();
+        assert_eq!(git_call_count(), 0, "fetched tree SHA must be reused by core identity");
         let inputs = core_inputs(&first).unwrap();
-        for path in ["portable-next/src/main.rs", "portable-next/src/child.rs", "portable-next/ui/dev-runtime.js", "portable-next/icons/icon.ico", "profiles/fixture/profile.json", "portable-next/Cargo.lock"] {
+        for path in ["portable-next/src/main.rs", "portable-next/src/child.rs", "portable-next/ui/index.html", "portable-next/ui/app.js", "portable-next/ui/style.css", "portable-next/ui/dev-runtime.js", "portable-next/icons/icon.ico", "portable-next/capabilities/main.json", ".cargo/config.toml", "profiles/fixture/profile.json", "portable-next/Cargo.toml", "portable-next/Cargo.lock", "portable-next/build.rs", "portable-next/tauri.conf.json"] {
             assert!(inputs.contains_key(path), "missing input {path}");
         }
         assert!(!inputs.contains_key("docs/DEV_LIVE.md"));
@@ -4562,7 +4991,7 @@ mod tests {
         assert_eq!(docs_identity.key, first_identity.key);
         assert_eq!(docs_identity.native_key, first_identity.native_key);
         let cached = cached_core(&session, &docs, &docs_identity).unwrap().unwrap();
-        assert_eq!(cached.0, first_identity.key);
+        assert_eq!(cached.key, first_identity.key);
         let stored: CoreReceipt = serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
         assert_eq!(stored.source_sha, first.sha);
 
@@ -4592,7 +5021,7 @@ mod tests {
     fn core_cache_rejects_tampering() {
         let root = std::env::temp_dir().join(format!("dbm-dev-cache-{}-{}", std::process::id(), nonce()));
         let session = Session {
-            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, last_good_native_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, queue: RevisionQueue::default(), failure: FailureGuard::default(), building_sha: None, cache_key: None, cache_native_key: None, target_reused: None, restart_deferred_reason: None, candidate_sha: None, candidate_ready: false, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, studio_contract_v2: false, studio_status: None, events: vec![],
+            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, last_good_native_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, queue: RevisionQueue::default(), failure: FailureGuard::default(), building_sha: None, cache_key: None, cache_native_key: None, target_reused: None, restart_deferred_reason: None, prepared_core: None, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, studio_contract_v2: false, studio_status: None, events: vec![],
         };
         let key = "a".repeat(64);
         let (receipt_path, executable) = verified_paths(&session, &key).unwrap();
@@ -4612,7 +5041,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("dbm-dev-lock-{}-{}", std::process::id(), nonce()));
         std::fs::create_dir_all(root.join("logs")).unwrap();
         let session = Session {
-            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, last_good_native_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "none".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, queue: RevisionQueue::default(), failure: FailureGuard::default(), building_sha: None, cache_key: None, cache_native_key: None, target_reused: None, restart_deferred_reason: None, candidate_sha: None, candidate_ready: false, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, studio_contract_v2: false, studio_status: None, events: vec![],
+            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: None, current_sha: None, last_good_sha: None, running_sha: None, last_good_key: None, last_good_native_key: None, phase: "ready".into(), commit_date: String::new(), version: None, classification: "none".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, queue: RevisionQueue::default(), failure: FailureGuard::default(), building_sha: None, cache_key: None, cache_native_key: None, target_reused: None, restart_deferred_reason: None, prepared_core: None, native_dev: false, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, studio_contract_v2: false, studio_status: None, events: vec![],
         };
         let first = UpdateLock::acquire(&session).unwrap();
         assert!(UpdateLock::acquire(&session).is_err());
@@ -4635,7 +5064,7 @@ mod tests {
         let old = "a".repeat(40);
         let pending = "b".repeat(40);
         let mut session = Session {
-            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: Some(pending.clone()), current_sha: Some(pending.clone()), last_good_sha: Some(old.clone()), running_sha: Some(old.clone()), last_good_key: Some("c".repeat(64)), last_good_native_key: None, phase: "building".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, queue: RevisionQueue::default(), failure: FailureGuard::default(), building_sha: None, cache_key: None, cache_native_key: None, target_reused: None, restart_deferred_reason: None, candidate_sha: None, candidate_ready: false, native_dev: true, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, studio_contract_v2: false, studio_status: None, events: vec![],
+            schema_version: 1, id: "0123456789abcdef".into(), project: "drmBuildManager".into(), origin: "https://github.com/dreamkinRU/drmBuildManager.git".into(), branch: "develop".into(), root: root.clone(), stable_exe: root.join("stable.exe"), stable_config: root.clone(), tracked_sha: Some(pending.clone()), current_sha: Some(pending.clone()), last_good_sha: Some(old.clone()), running_sha: Some(old.clone()), last_good_key: Some("c".repeat(64)), last_good_native_key: None, phase: "building".into(), commit_date: String::new(), version: None, classification: "core".into(), actions: vec![], changed_paths: vec![], cache_hit: false, last_duration_ms: None, operation: String::new(), recovery: None, queue: RevisionQueue::default(), failure: FailureGuard::default(), building_sha: None, cache_key: None, cache_native_key: None, target_reused: None, restart_deferred_reason: None, prepared_core: None, native_dev: true, studio_root: None, studio_executable: None, studio_runtime_sha256: None, studio_executable_sha256: None, published_sha: None, compile_count: 0, publication_count: 0, studio_contract_v2: false, studio_status: None, events: vec![],
         };
         session.save().unwrap();
         std::fs::create_dir_all(session.workspace(&pending)).unwrap();

@@ -98,6 +98,10 @@ pub(crate) struct StageMetric {
     pub(crate) duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cache_hit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) network_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -114,12 +118,35 @@ impl StageRecorder {
         started: Instant,
         cache_hit: Option<bool>,
     ) {
+        self.record_breakdown(
+            stage,
+            sha,
+            status,
+            started.elapsed().as_millis() as u64,
+            cache_hit,
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn record_breakdown(
+        &mut self,
+        stage: &str,
+        sha: &str,
+        status: &str,
+        duration_ms: u64,
+        cache_hit: Option<bool>,
+        network_ms: Option<u64>,
+        local_ms: Option<u64>,
+    ) {
         self.metrics.push(StageMetric {
             stage: stage.to_string(),
             sha: sha.to_string(),
             status: status.to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms,
             cache_hit,
+            network_ms,
+            local_ms,
         });
         if self.metrics.len() > 80 {
             self.metrics.drain(..self.metrics.len() - 80);
@@ -243,5 +270,27 @@ mod tests {
         let metrics = recorder.metrics();
         assert_eq!(metrics.len(), 80);
         assert!(metrics.iter().all(|metric| metric.stage == "fixture"));
+    }
+
+    #[test]
+    fn git_breakdown_is_additive_and_old_metrics_still_load() {
+        let mut recorder = StageRecorder::default();
+        recorder.record_breakdown("git.revision", A, "ok", 20, None, Some(12), Some(8));
+        let metric = recorder.metrics().remove(0);
+        assert_eq!(metric.network_ms, Some(12));
+        assert_eq!(metric.local_ms, Some(8));
+        let value = serde_json::to_value(&metric).unwrap();
+        assert_eq!(value["networkMs"], 12);
+        assert_eq!(value["localMs"], 8);
+
+        let old = serde_json::json!({
+            "stage": "git.revision",
+            "sha": A,
+            "status": "ok",
+            "durationMs": 20
+        });
+        let decoded: StageMetric = serde_json::from_value(old).unwrap();
+        assert_eq!(decoded.network_ms, None);
+        assert_eq!(decoded.local_ms, None);
     }
 }

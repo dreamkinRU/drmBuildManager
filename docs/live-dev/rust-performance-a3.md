@@ -1,3 +1,5 @@
+> Integration override: default and auto both retain the existing Cargo linker until Windows measurements. Explicit rust-lld is opt-in; automatic runtime fallback is not integrated. A1/A2 identity and receipt logic take precedence. Historical A3 proposal and test evidence below describe the original agent branch, not the merged candidate.
+
 # Live DEV Rust performance A3
 
 База: `bbbfc1ef7ef27a1d436820fe985b52201a17e952` (`origin/develop`). Область: только Builder Live DEV, выбор compiler/linker configuration и benchmark. Статус кода: **READY FOR REVIEW**. Физическая Windows 10/WebView2 приёмка: **NOT_RUN**. Целевые 3–5 с: **NOT_MEASURED**, не подтверждены.
