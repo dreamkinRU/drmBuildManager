@@ -4923,6 +4923,22 @@ mod tests {
     }
 
     #[test]
+    fn saved_dev_reentry_without_compatible_core_does_not_compile() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-reentry-no-build-{}-{}", std::process::id(), nonce()));
+        let (remote, mut session, previous, app, inner) = running_core_fixture(&base);
+        session.native_dev = false;
+        let before = session.compile_count;
+        std::fs::write(remote.join("portable-next/src/child.rs"), "pub fn child() { println!(\"new-native-input\"); }\n").unwrap();
+        commit_fixture(&remote, "new-native-input");
+        let result = process_once(&app, &inner, &mut session, 0, true, &AtomicBool::new(false));
+        assert!(matches!(result, Err(ref error) if error.contains("автоматическая компиляция запрещена")));
+        assert_eq!(session.compile_count, before);
+        assert_eq!(session.running_sha.as_deref(), Some(previous.sha.as_str()));
+        assert!(session.building_sha.is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn native_cache_reuses_verified_exe_after_candidate_state_loss() {
         let base = std::env::temp_dir().join(format!("dbm-dev-native-cache-recovery-{}-{}", std::process::id(), nonce()));
         let _ = std::fs::remove_dir_all(&base);
