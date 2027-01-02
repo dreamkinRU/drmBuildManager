@@ -362,6 +362,7 @@ async function updateApp(){
    }
    check={...check.stableRepair,preview:false};channel='Stable';switching=false;
   }
+  if(devActive()||devBusy){$('appUpdateStatus').textContent='Отменено: активирован DEV';return;}
   if(switching){
    // Persist only after the user explicitly accepts the channel switch.
    settings=await invoke('save_settings',{settings:{...settings,previewUpdates:true}});
@@ -615,6 +616,7 @@ function renderDev(){
  $('devEvents').textContent=(snap?.events||[]).slice(-20).map(event=>'['+new Date(event.timestamp*1000).toLocaleTimeString('ru-RU')+'] '+event.kind+' · '+event.message+(event.durationMs!=null?' · '+event.durationMs+' мс':'')).join('\n')||'События DEV появятся после запуска.';
  if($('devPerformance'))$('devPerformance').hidden=!enabled||snap.project!=='drmBuildManager';
  renderDevCompact(snap,enabled);
+ renderAppUpdate();
 }
 const devCssRequests=new Set();
 async function applyDevCss(snap){

@@ -107,3 +107,18 @@ test('DEV blocks public updater before any IPC',async()=>{
  assert.equal(h.nodes.get('appUpdate').disabled,true);
  assert.match(h.nodes.get('appUpdate').textContent,/DEV/);
 });
+
+test('DEV activation during consent prevents channel write and install',async()=>{
+ const h=harness();const d=h.nodes.get('appUpdateConfirm'),show=d.showModal;
+ d.showModal=()=>{h.context.devActive=()=>true;show();};
+ await h.run();
+ assert.equal(h.calls.length,1);
+ assert.equal(h.context.settings.previewUpdates,false);
+ assert.match(h.nodes.get('appUpdateStatus').textContent,/DEV/);
+});
+test('DEV rendering refreshes public updater state',()=>{
+ const start=source.indexOf('function renderDev(){');
+ const end=source.indexOf('const devCssRequests',start);
+ assert.ok(start>=0&&end>start);
+ assert.match(source.slice(start,end),/renderAppUpdate\(\);/);
+});
