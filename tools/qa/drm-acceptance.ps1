@@ -1528,6 +1528,16 @@ function Invoke-PhysicalPreflight {
     $report['hardware'] = $hardware
     $report['repositories'] = $repositories
     $report['artifacts'] = $artifacts
+    $builderVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($builderArtifact['path'])
+    $report['builderDiagnostics'] = [ordered]@{
+        executable = $builderArtifact
+        fileVersion = $builderVersion.FileVersion
+        productVersion = $builderVersion.ProductVersion
+        channel = 'UNKNOWN'
+        channelEvidence = 'EXE hash requires comparison with a trusted release manifest or DEV cache receipt'
+        sessionRoot = (Resolve-Path -LiteralPath $SessionRoot).Path
+        physicalAcceptance = 'NOT_RUN'
+    }
     $report['protectedPaths'] = $protected
     $report['dataIsolation'] = [ordered]@{
         status = 'PASS'
