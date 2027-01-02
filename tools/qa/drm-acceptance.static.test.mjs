@@ -328,7 +328,8 @@ test("TEAM_PROTOCOL связывает six PR, Live DEV v2, frozen aggregate и 
   assert.match(protocol, /baseline_manifest_sha256/);
   assert.match(protocol, /unreviewed earlier parent/);
   assert.match(protocol, /protected repository `vars`/);
-  assert.match(protocol, /Author handoff[\s\S]+не\*\* independent approval/);
+  assert.match(protocol, /DEV handoff[^\n]+Это не independent approval/);
+  assert.match(protocol, /Merge в develop требует независимого review/);
   assert.match(protocol, /R1 остаётся \*\*BLOCKED\*\*/);
   assert.match(agents, /\[TEAM_PROTOCOL\]\(TEAM_PROTOCOL\.md\)/);
 });
