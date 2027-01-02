@@ -84,6 +84,16 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(mixed["route"], "mixed")
         self.assertTrue(mixed["heavy_required"])
 
+    def test_dev_rust_verification_scope_is_reported(self):
+        # The cheap DEV checker must explicitly distinguish Rust product
+        # changes from files it actually executes as regression tests.
+        import inspect
+        source = inspect.getsource(rc.dev_check)
+        self.assertIn('report["rust_changed_files"]', source)
+        self.assertIn('report["rust_verification"]', source)
+        self.assertIn('"REQUIRED" if rust_paths else "NOT_REQUIRED"', source)
+        self.assertIn('p.startswith("portable-next/src/") and p.endswith(".rs")', source)
+
     def test_owner_command_and_stage_are_exact(self):
         rc.authorize(OWNER, OWNER, "refs/heads/develop", rc.RELEASE_COMMAND, "rc")
         rc.authorize(OWNER, OWNER, "refs/heads/develop", rc.RELEASE_COMMAND, "stable")
