@@ -340,3 +340,9 @@ test("В исходниках и отчётах нет sandbox-путей или
   assert.doesNotMatch(combined, /GITHUB_TOKEN/);
   assert.doesNotMatch(combined, /API_KEY/);
 });
+
+
+test("SelfDiagnostics не записывает отчёт даже при ошибке", () => {
+  assert.match(source, /SelfDiagnostics emits JSON to stdout only[\s\S]+\$artifact = Get-ArtifactIdentity \$BuilderExe/);
+  assert.match(source, /\$reportPath = if \(-not \$SelfDiagnostics\) \{ Write-Report \$report \$mode \}/);
+});

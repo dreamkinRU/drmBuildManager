@@ -1576,6 +1576,9 @@ try {
     } elseif ($SelfDiagnostics) {
         $mode = 'SELF_DIAGNOSTICS'
         if ([string]::IsNullOrWhiteSpace($BuilderExe)) { throw 'SelfDiagnostics requires BuilderExe' }
+        if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
+            throw 'SelfDiagnostics emits JSON to stdout only; omit OutputDirectory'
+        }
         $artifact = Get-ArtifactIdentity $BuilderExe
         $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($artifact['path'])
         $report = New-BaseReport $mode 'NOT_RUN' $false
@@ -1588,9 +1591,6 @@ try {
             physicalAcceptance = 'NOT_RUN'
         }
         $report['diagnosticsStatus'] = 'PASS'
-        if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
-            throw 'SelfDiagnostics emits JSON to stdout only; omit OutputDirectory'
-        }
         Write-Output ($report | ConvertTo-Json -Depth 12)
         exit 0
     } elseif ($PhysicalPreflight) {
@@ -1616,7 +1616,7 @@ try {
     $report = New-BaseReport $mode 'FAIL' $false
     $report['error'] = $_.Exception.Message
     try {
-        $reportPath = Write-Report $report $mode
+        $reportPath = if (-not $SelfDiagnostics) { Write-Report $report $mode }
         if ($null -ne $reportPath) {
             $report['reportPath'] = $reportPath
         }
