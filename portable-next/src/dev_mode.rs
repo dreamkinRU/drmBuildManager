@@ -694,6 +694,43 @@ fn dev_root() -> Result<PathBuf, String> {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedDevSession {
+    id: String,
+    project: String,
+    branch: String,
+    running_sha: Option<String>,
+    last_good_sha: Option<String>,
+    phase: String,
+}
+
+#[tauri::command]
+pub(crate) fn dev_saved_sessions() -> Result<Vec<SavedDevSession>, String> {
+    let root = dev_root()?;
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Чтение каталога DEV: {e}")),
+    };
+    let (stable_exe, stable_config) = stable_identity()?;
+    let mut result = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let Ok(session) = Session::load_read_only(&entry.path()) else { continue; };
+        if session.stable_exe != stable_exe || session.stable_config != stable_config
+            || entry.file_name().to_str() != Some(session.id.as_str()) { continue; }
+        result.push(SavedDevSession {
+            id: session.id, project: session.project, branch: session.branch,
+            running_sha: session.running_sha, last_good_sha: session.last_good_sha,
+            phase: session.phase,
+        });
+    }
+    result.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(result)
+}
+
 fn stable_identity() -> Result<(PathBuf, PathBuf), String> {
     match (std::env::var_os("DBM_DEV_STABLE_EXE"), std::env::var_os("DBM_DEV_STABLE_CONFIG")) {
         (Some(exe), Some(config)) => {
