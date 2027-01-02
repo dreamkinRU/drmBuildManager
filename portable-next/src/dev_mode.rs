@@ -3031,6 +3031,15 @@ struct StudioRuntime {
     child: Option<StudioChild>,
     restart_at: Option<std::time::Instant>,
     attempts: u32,
+    fatal_guard_failure: bool,
+}
+
+fn fatal_studio_guard_line(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("Error: DEV path verification failed")
+        || line.starts_with("Error: DEV path contains a reparse point")
+        || line.starts_with("Error: DEV path contains a symlink or junction")
+        || line.starts_with("Error: DEV session must be absolute")
 }
 
 fn studio_endpoint(line: &str) -> Option<String> {
@@ -3140,6 +3149,7 @@ fn service_studio<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
     if runtime.child.as_ref().is_some_and(|child| child.started.elapsed() >= Duration::from_secs(30)) { runtime.attempts = 0; }
     let lines = runtime.child.as_ref().map(|child| child.output.try_iter().collect::<Vec<_>>()).unwrap_or_default();
     for line in lines {
+        if fatal_studio_guard_line(&line) { runtime.fatal_guard_failure = true; }
         if let Some(endpoint) = studio_endpoint(&line) {
             {
                 let mut state = inner.lock().map_err(|e| e.to_string())?;
@@ -3162,9 +3172,13 @@ fn service_studio<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
         runtime.child = None;
         if cancel.load(Ordering::Relaxed) { return Ok(()); }
         runtime.attempts = runtime.attempts.saturating_add(1);
-        let message = format!("Studio A1 supervisor завершился: {status}; last-good generation сохранена");
+        let message = if runtime.fatal_guard_failure {
+            format!("Studio A1 supervisor завершился: {status}; ошибка защиты DEV пути, автоматический повтор остановлен; last-good generation сохранена")
+        } else {
+            format!("Studio A1 supervisor завершился: {status}; last-good generation сохранена")
+        };
         session.recovery = Some(message.clone());
-        if runtime.attempts <= 3 && session.published_sha.is_some() {
+        if !runtime.fatal_guard_failure && runtime.attempts <= 3 && session.published_sha.is_some() {
             if !matches!(session.phase.as_str(), "pending") { session.phase = "ready".into(); }
             runtime.restart_at = Some(std::time::Instant::now() + Duration::from_secs(2));
         } else {
@@ -3181,6 +3195,7 @@ fn service_studio<A: DevApp + ?Sized>(app: &A, inner: &Arc<Mutex<DevInner>>, ses
             Ok(child) => {
                 runtime.child = Some(child);
                 runtime.restart_at = None;
+                runtime.fatal_guard_failure = false;
                 session.recovery = None;
                 session.operation = "Studio A1 supervisor запущен; frontend HMR и loopback recovery принадлежат A1".into();
                 session.save()?;
@@ -4260,7 +4275,7 @@ mod tests {
         process_studio_revision(&app, &inner, &mut session, 0, &first, true, std::time::Instant::now()).unwrap();
         let child = spawn_studio(&session).unwrap();
         let pid = child.child.id();
-        let mut runtime = StudioRuntime { child: Some(child), restart_at: None, attempts: 0 };
+        let mut runtime = StudioRuntime { child: Some(child), restart_at: None, attempts: 0, fatal_guard_failure: false };
         inner.lock().unwrap().generation = 0; // Keep fixture state aligned with the supplied generation.
         for _ in 0..50 {
             service_studio(&app, &inner, &mut session, 0, &cancel, &mut runtime).unwrap();
@@ -5277,4 +5292,25 @@ mod tests {
         assert!(session.workspace(&pending).exists());
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn studio_path_guard_failures_are_fatal_not_transient() {
+        for line in [
+            "Error: DEV path verification failed (exit=3): Access denied",
+            "Error: DEV path contains a reparse point",
+            "Error: DEV path contains a symlink or junction",
+            "Error: DEV session must be absolute",
+        ] {
+            assert!(super::fatal_studio_guard_line(line), "{line}");
+        }
+        for line in [
+            "Error: connection reset",
+            "Studio path available",
+            "DEV path verification failed (exit=3)",
+            "normal runtime output",
+        ] {
+            assert!(!super::fatal_studio_guard_line(line), "{line}");
+        }
+    }
+
 }
