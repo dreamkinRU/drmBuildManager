@@ -519,7 +519,7 @@ async function refreshEnvironmentDoctor(){
      copyReport.textContent='JSON скопирован';
     }catch(error){copyReport.textContent='Ошибка копирования: '+String(error);}
    };
-   identityDetail.textContent=[info.version,info.path,'SHA-256: '+info.sha256,info.devSession?'DEV-сессия':'Нет DEV-сессии','Канал: не подтверждён'].join(' · ');
+   identityDetail.textContent=[info.version,info.path,'SHA-256: '+info.sha256,info.devSession?'Нативный DEV':info.devActive?'DEV активен в хосте':'Нет DEV-сессии','Канал: не подтверждён'].join(' · ');
   }).catch(error=>{identityDetail.textContent='Диагностика EXE недоступна: '+String(error);});
   for(const check of checks){
    const item=document.createElement('div'),heading=document.createElement('strong'),description=document.createElement('small');

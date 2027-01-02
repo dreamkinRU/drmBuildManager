@@ -973,12 +973,13 @@ fn runtime_info()->String { format!("{} / {}",std::env::consts::OS,std::env::con
 fn app_version(app:tauri::AppHandle)->String{app.package_info().version.to_string()}
 
 #[tauri::command]
-async fn builder_self_diagnostics(app:tauri::AppHandle)->Result<serde_json::Value,String>{
+async fn builder_self_diagnostics(app:tauri::AppHandle,dev:tauri::State<'_,dev_mode::DevState>)->Result<serde_json::Value,String>{
     let version=app.package_info().version.to_string();
+    let dev_active=dev.active();
     tauri::async_runtime::spawn_blocking(move || {
         let path=std::env::current_exe().map_err(|e|e.to_string())?;
         let sha256=file_sha256(&path)?;
-        Ok(serde_json::json!({"path":path.to_string_lossy(),"version":version,"sha256":sha256,"devSession":std::env::var_os("DBM_DEV_SESSION").is_some(),"channel":"UNKNOWN","physicalAcceptance":"NOT_RUN"}))
+        Ok(serde_json::json!({"path":path.to_string_lossy(),"version":version,"sha256":sha256,"devSession":std::env::var_os("DBM_DEV_SESSION").is_some(),"devActive":dev_active,"channel":"UNKNOWN","physicalAcceptance":"NOT_RUN"}))
     }).await.map_err(|e|e.to_string())?
 }
 
