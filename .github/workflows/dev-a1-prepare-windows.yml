@@ -1,0 +1,29 @@
+name: Builder DEV A1 prepare idempotency Windows
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - 'tools/dev/Prepare-Studio-A1.ps1'
+      - 'tests/dev/test-prepare-studio-a1.ps1'
+      - '.github/workflows/dev-a1-prepare-windows.yml'
+permissions:
+  contents: read
+concurrency:
+  group: builder-a1-prepare-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  prepare:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.5'
+      - name: Parse script and prove idempotency without network or Rust
+        shell: pwsh
+        run: ./tests/dev/test-prepare-studio-a1.ps1
