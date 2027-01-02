@@ -39,6 +39,8 @@ function devStats(values){
 const devStages={'git.revision':'Git','git.poll':'Git poll без изменений','git.queue':'Проверка очереди','inputs.identity':'Входные данные','frontend.verify':'Проверка интерфейса',
  'cache.lookup':'Поиск в кэше','cache.existing':'Готовый EXE','cargo.build':'Подготовка и сборка','cargo.warm':'Cargo с существующим target',
  'cargo.cold':'Cargo с пустым target','candidate.publish':'Подготовка EXE','revision.total':'Обработка ревизии','restart.gate':'Перезапуск',
+ 'restart.verify.initial':'Начальная проверка кандидата','restart.checkpoint':'Сохранение состояния перед перезапуском',
+ 'restart.verify.final':'Финальная проверка кандидата','restart.health':'Запуск EXE и подтверждение готовности',
  'ui.restore':'Восстановление','ui.backup':'Резервная копия','ui.invalid':'Снимок повреждён','ui.empty':'Первый запуск','ui.css':'Стили','ui.bundle':'Загрузка интерфейса'};
 function renderDevHistory(rows){
  const warm=rows.filter(row=>row.cargo?.compiled!==0).flatMap(row=>row.stages.filter(s=>s.stage==='cargo.warm'&&s.status==='ok').map(s=>s.durationMs));
@@ -64,8 +66,8 @@ function renderDevHistory(rows){
   const total=row.stages.find(s=>s.stage==='revision.total');
   const hit=row.stages.some(s=>s.stage.startsWith('cache.')&&s.cacheHit&&s.status==='ok');
   const slowest=row.stages.filter(s=>!['revision.total','cargo.build','git.queue'].includes(s.stage)).sort((a,b)=>b.durationMs-a.durationMs)[0];
-  const kind=error?'Ошибка · '+devStages[error.stage]:cargo?devStages[cargo.stage]+' '+devTime(cargo.durationMs):hit?'Готовый EXE':'Без замера Cargo';
-  label.textContent=[new Date(row.timestamp*1000).toLocaleString('ru-RU'),row.sha.slice(0,12),kind,total?'Обработка '+devTime(total.durationMs):'',slowest?'Дольше всего · '+devStages[slowest.stage]:''].filter(Boolean).join(' · ');
+  const kind=error?'Ошибка · '+(devStages[error.stage]||error.stage):cargo?(devStages[cargo.stage]||cargo.stage)+' '+devTime(cargo.durationMs):hit?'Готовый EXE':'Без замера Cargo';
+  label.textContent=[new Date(row.timestamp*1000).toLocaleString('ru-RU'),row.sha.slice(0,12),kind,total?'Обработка '+devTime(total.durationMs):'',slowest?'Дольше всего · '+(devStages[slowest.stage]||slowest.stage):''].filter(Boolean).join(' · ');
   details.append(label);
   if(row.cargo){
    const el=document.createElement('div');
@@ -81,7 +83,7 @@ function renderDevHistory(rows){
   for(const s of row.stages){
    const el=document.createElement('div');
    const breakdown=Number.isFinite(s.networkMs)&&Number.isFinite(s.localMs)?' · сеть '+devTime(s.networkMs)+' · локально '+devTime(s.localMs):'';
-   el.textContent=devStages[s.stage]+' · '+devTime(s.durationMs)+breakdown+' · '+({ok:'готово',error:'ошибка',deferred:'отложено',superseded:'заменено'}[s.status]||s.status);
+   el.textContent=(devStages[s.stage]||s.stage)+' · '+devTime(s.durationMs)+breakdown+' · '+({ok:'готово',error:'ошибка',deferred:'отложено',superseded:'заменено'}[s.status]||s.status);
    details.append(el);
   }
   host.append(details);
