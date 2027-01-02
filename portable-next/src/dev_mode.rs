@@ -3083,10 +3083,12 @@ fn spawn_studio(session: &Session) -> Result<StudioChild, String> {
     if launch.root.starts_with(&session.root) || session.root.starts_with(&launch.root) { return Err("Studio supervisor пути пересекаются".into()); }
     let appdata = ensure_studio_appdata(session)?;
     let script = launch.root.join("apps/desktop/dev/live.mjs").canonicalize().map_err(|e| e.to_string())?;
+    // Node.js on Windows does not accept Win32 verbatim (\\?\\) paths as its entrypoint.
+    // Keep canonical paths for trusted-root containment checks; normalize only process arguments.
     let mut command = hidden_command("node");
-    command.arg(script).arg("--session").arg(&session.root);
-    if let Some(executable) = &launch.executable { command.arg("--native").arg(executable); }
-    command.current_dir(&launch.root).env("APPDATA", &appdata).env("DBM_CONFIG_DIR", session.data()).env("DBM_DEV_SESSION", &session.root)
+    command.arg(git_path_argument(&script)?).arg("--session").arg(git_path_argument(&session.root)?);
+    if let Some(executable) = &launch.executable { command.arg("--native").arg(git_path_argument(executable)?); }
+    command.current_dir(git_path_argument(&launch.root)?).env("APPDATA", git_path_argument(&appdata)?).env("DBM_CONFIG_DIR", git_path_argument(&session.data())?).env("DBM_DEV_SESSION", git_path_argument(&session.root)?)
         .env_remove("DBM_UPDATE_HEALTH_FILE").env_remove("DBM_UPDATE_MODE").env_remove("DBM_DEV_HEALTH_FILE")
         .env_remove("DBM_DEV_STABLE_EXE").env_remove("DBM_DEV_STABLE_CONFIG")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
