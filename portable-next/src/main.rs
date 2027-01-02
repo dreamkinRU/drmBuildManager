@@ -971,6 +971,17 @@ fn write_json<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
 fn runtime_info()->String { format!("{} / {}",std::env::consts::OS,std::env::consts::ARCH) }
 #[tauri::command]
 fn app_version(app:tauri::AppHandle)->String{app.package_info().version.to_string()}
+
+#[tauri::command]
+async fn builder_self_diagnostics(app:tauri::AppHandle)->Result<serde_json::Value,String>{
+    let version=app.package_info().version.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path=std::env::current_exe().map_err(|e|e.to_string())?;
+        let sha256=file_sha256(&path)?;
+        Ok(serde_json::json!({"path":path.to_string_lossy(),"version":version,"sha256":sha256,"devSession":std::env::var_os("DBM_DEV_SESSION").is_some(),"channel":"UNKNOWN","physicalAcceptance":"NOT_RUN"}))
+    }).await.map_err(|e|e.to_string())?
+}
+
 #[tauri::command]
 fn app_build_timestamp()->u64{option_env!("DBM_BUILD_TIMESTAMP").and_then(|v|v.parse().ok()).unwrap_or(0)}
 // Identity is the full, canonical checkout path. Origin is not a unique project ID.
@@ -4056,7 +4067,7 @@ fn main(){
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,check_staged_update,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,cleanup_service_projects,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready,dev_mode::dev_start,dev_mode::dev_restore,dev_mode::dev_checkpoint,dev_mode::dev_history,dev_mode::dev_ui_metric,dev_mode::dev_export,dev_mode::dev_status,dev_mode::dev_saved_sessions,dev_mode::dev_stop,dev_mode::dev_frontend_asset,dev_mode::dev_frontend_bundle,dev_mode::dev_frontend_javascript])
+        .invoke_handler(tauri::generate_handler![sync_release_profile,resolve_project_revision,git_revisions,revision_details,latest_remote_revision,check_staged_update,update_project,launched_app_running,window_probe::launched_window_visible,stop_launched_app,app_build_timestamp,runtime_info,inspect_project,list_projects,save_project,remove_project,cleanup_service_projects,load_settings,save_settings,choose_workspace,choose_output,start_build,stop_build,build_state,output_location,open_output,window_action,folder_exists,output_info,launch_existing,list_build_profiles,ci_gui_evidence,doctor,recent_builds,app_version,builder_self_diagnostics,app_update::check_app_update,app_update::install_app_update,app_update::update_boot_ready,dev_mode::dev_start,dev_mode::dev_restore,dev_mode::dev_checkpoint,dev_mode::dev_history,dev_mode::dev_ui_metric,dev_mode::dev_export,dev_mode::dev_status,dev_mode::dev_saved_sessions,dev_mode::dev_stop,dev_mode::dev_frontend_asset,dev_mode::dev_frontend_bundle,dev_mode::dev_frontend_javascript])
         .run(tauri::generate_context!()).expect("desktop runtime failed");
 }
 #[cfg(all(test,windows))]
