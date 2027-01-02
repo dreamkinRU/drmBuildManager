@@ -1,0 +1,31 @@
+name: DEV restart stage UI regression
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - 'portable-next/ui/app.js'
+      - 'tests/packaging/test_dev_mode_ui.cjs'
+      - '.github/workflows/dev-restart-stage-ui.yml'
+permissions:
+  contents: read
+concurrency:
+  group: dev-restart-stage-ui-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  ui:
+    name: DEV / restart stage labels and UI regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Parse UI and test native DEV performance rendering
+        run: |
+          node --check portable-next/ui/app.js
+          node --test tests/packaging/test_dev_mode_ui.cjs
