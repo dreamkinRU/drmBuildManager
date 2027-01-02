@@ -748,7 +748,7 @@ async function showSavedDevSessions(){
    list.append(item);
    if(project==='drmBuildManager'){
     const restore=document.createElement('button');restore.type='button';restore.className='secondary';restore.textContent='Восстановить из кэша · '+row.branch;
-    restore.onclick=()=>{if(active?.workspace!==workspace||active?.origin!==origin||devActive()||devBusy)return; $('devBranch').value=row.branch;void beginDev(row.branch,true);};
+    restore.onclick=()=>{if(active?.workspace!==workspace||active?.origin!==origin||devActive()||devBusy)return; $('devBranch').value=row.branch;return beginDev(row.branch,true);};
     list.append(restore);
    }
   }

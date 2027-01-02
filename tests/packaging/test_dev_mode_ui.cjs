@@ -53,6 +53,7 @@ test('DEV starts once with the selected feature branch and measures command acce
   assert.equal(h.calls[0].name,'dev_start');
   assert.equal(h.calls[0].args.workspace,project.workspace);
   assert.equal(h.calls[0].args.branch,'feature/agent-2');
+  assert.equal(h.calls[0].args.cacheOnly,false);
   assert.equal(h.run('devSnapshot.branch'),'feature/agent-2');
   assert.ok(h.run('devOperationMs')<=1000);
   assert.equal(h.calls.some(call=>call.name==='start_build'),false);
@@ -244,7 +245,8 @@ test('Saved DEV discovery selects a branch without starting a build or session',
  });
  await h.run('showSavedDevSessions()');
  const list=h.get('devSavedList');
- assert.equal(list.children.length,1);
+ assert.equal(list.children.length,2);
+ assert.match(list.children[1].textContent,/Восстановить из кэша/);
  assert.match(list.children[0].textContent,/feature\/recovery/);
  list.children[0].onclick();
  assert.equal(h.get('devBranch').value,'feature/recovery');
@@ -260,4 +262,17 @@ test('Saved DEV selection is rejected after the project changes',async()=>{
  h.get('devSavedList').children[0].onclick();
  assert.equal(h.get('devBranch').value,'develop');
  assert.deepEqual(h.calls.map(x=>x.name),['dev_saved_sessions']);
+});
+
+test('Explicit saved DEV recovery requests cache-only mode',async()=>{
+ const h=harness(async(name,args)=>{
+  if(name==='dev_saved_sessions')return [{id:'builder',project:'drmBuildManager',branch:'feature/recovery',runningSha:sha,phase:'ready'}];
+  if(name==='dev_start')return snapshot({branch:args.branch,phase:'starting'});
+  throw Error(name);
+ });
+ await h.run('showSavedDevSessions()');
+ await h.get('devSavedList').children[1].onclick();
+ assert.deepEqual(h.calls.map(x=>x.name),['dev_saved_sessions','dev_start']);
+ assert.equal(h.calls[1].args.cacheOnly,true);
+ assert.equal(h.calls[1].args.branch,'feature/recovery');
 });

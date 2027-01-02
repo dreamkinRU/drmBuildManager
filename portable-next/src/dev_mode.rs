@@ -4905,10 +4905,10 @@ mod tests {
 
         std::fs::write(remote.join("portable-next/ui/style.css"), "css-b").unwrap();
         let css_b = commit_fixture(&remote, "css-b");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel, std::time::Instant::now()).unwrap());
         std::fs::write(remote.join("portable-next/ui/app.js"), "console.log('js-c');").unwrap();
         let js_c = commit_fixture(&remote, "js-c");
-        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel).unwrap());
+        assert!(queue_remote_revision(&app, &inner, &mut session, 0, &rust_a, &cancel, std::time::Instant::now()).unwrap());
         assert_eq!(session.queue.pending_sha(), Some(js_c.as_str()));
         assert_eq!(session.queue.coalesced_count(), 1);
 
