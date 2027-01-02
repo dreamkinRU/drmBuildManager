@@ -4216,7 +4216,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let endpoint = inner.lock().unwrap().snapshot.endpoint_url.clone().unwrap_or_else(|| {
-            let recent = app.events.lock().unwrap().iter().rev().take(12).map(|event| format!("{event:?}")).collect::<Vec<_>>().join("\n");
+            let recent = app.events.lock().unwrap().iter().rev().take(12).map(|event| format!("{}: {}", event.kind, event.message)).collect::<Vec<_>>().join("\n");
             panic!("Studio fixture endpoint missing; recent events:\n{recent}");
         });
         assert!(endpoint.starts_with("http://127.0.0.1:"));
