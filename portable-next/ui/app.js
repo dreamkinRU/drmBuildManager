@@ -508,7 +508,17 @@ async function refreshEnvironmentDoctor(){
   identityTitle.textContent='Запущенный EXE';
   identityDetail.textContent='Вычисление SHA-256…';
   identity.append(identityTitle,identityDetail);root.append(identity);
+  const copyReport=document.createElement('button');
+  copyReport.type='button';copyReport.className='secondary';copyReport.textContent='Копировать диагностический JSON';copyReport.disabled=true;
+  identity.append(copyReport);
   void invoke('builder_self_diagnostics').then(info=>{
+   copyReport.disabled=false;
+   copyReport.onclick=async()=>{
+    try{
+     await navigator.clipboard.writeText(JSON.stringify({schemaVersion:1,builderDiagnostics:info,tools:checks,smartFast:'NOT_RUN',physicalAcceptance:'NOT_RUN'},null,2));
+     copyReport.textContent='JSON скопирован';
+    }catch(error){copyReport.textContent='Ошибка копирования: '+String(error);}
+   };
    identityDetail.textContent=[info.version,info.path,'SHA-256: '+info.sha256,info.devSession?'DEV-сессия':'Нет DEV-сессии','Канал: не подтверждён'].join(' · ');
   }).catch(error=>{identityDetail.textContent='Диагностика EXE недоступна: '+String(error);});
   for(const check of checks){
