@@ -811,9 +811,10 @@ impl Session {
         Ok(session)
     }
 
-    fn load(root: &Path) -> Result<Self, String> {
+    // Проверка сохранённой сессии без восстановления транзакций.
+    fn load_read_only(root: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(root.join("session.json")).map_err(|e| format!("Чтение сессии DEV: {e}"))?;
-        let mut session: Self = serde_json::from_slice(&bytes).map_err(|e| format!("Разбор сессии DEV: {e}"))?;
+        let session: Self = serde_json::from_slice(&bytes).map_err(|e| format!("Разбор сессии DEV: {e}"))?;
         if session.schema_version != 1 || session.id.len() != 16 || !valid_branch(&session.branch) || project_origin(&session.origin).as_ref().map(|(name, canonical)| (*name, canonical.as_str())) != Some((session.project.as_str(), session.origin.as_str())) {
             return Err("Некорректный контракт сессии DEV".into());
         }
@@ -837,6 +838,12 @@ impl Session {
         } else if session.studio_root.is_some() || session.studio_executable.is_some() {
             return Err("Builder DEV session содержит Studio launch identity".into());
         }
+        Ok(session)
+    }
+
+    fn load(root: &Path) -> Result<Self, String> {
+        let mut session = Self::load_read_only(root)?;
+        let expected = root.canonicalize().map_err(|e| e.to_string())?;
         if session.project == "drmLLMstudio" {
             let recovery = recover_studio_transaction(&mut session)?;
             if recovery.is_some() { session.recovery = recovery; }
