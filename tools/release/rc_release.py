@@ -1234,6 +1234,12 @@ def publish_release(args: argparse.Namespace, transport: GhReleaseTransport, git
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
+    smart = sub.add_parser("smart-fast")
+    smart.add_argument("--base", required=True)
+    smart.add_argument("--head", required=True)
+    smart.add_argument("--root", type=Path, default=Path.cwd())
+    smart.add_argument("--execute", action="store_true")
+    smart.add_argument("--output", type=Path)
     dev = sub.add_parser("dev-check")
     dev.add_argument("--base", required=True)
     dev.add_argument("--head", required=True)
@@ -1347,6 +1353,41 @@ def main(argv: list[str] | None = None) -> int:
             if args.output:
                 write_json(args.output, report)
             print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+        elif args.command == "smart-fast":
+            root = args.root.resolve()
+            report = dev_check(args.base, args.head, root)
+            paths = report["rust_changed_files"]
+            filters = []
+            if paths:
+                mapping = {"portable-next/src/app_update.rs": "app_update::tests",
+                           "portable-next/src/dev_mode.rs": "dev_mode::tests"}
+                filters = sorted({mapping[p] for p in paths if p in mapping})
+                if any(p not in mapping for p in paths):
+                    filters = [""]
+            commands = [["cargo", "test", "--locked", "--profile", "live-dev",
+                         "--manifest-path", "portable-next/Cargo.toml"] + ([f] if f else [])
+                        for f in filters]
+            report["native_commands"] = commands
+            report["native_status"] = "NOT_RUN" if commands else "NOT_REQUIRED"
+            if args.execute and commands:
+                require(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() ==
+                        subprocess.check_output(["git", "rev-parse", args.head], cwd=root, text=True).strip(),
+                        "Smart Fast requires checked-out HEAD")
+                require(not subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True).strip(),
+                        "Smart Fast requires clean working tree")
+                for command in commands:
+                    result = subprocess.run(command, cwd=root)
+                    if result.returncode:
+                        report["native_status"] = "FAIL"
+                        report["status"] = "FAIL"
+                        break
+                else:
+                    report["native_status"] = "PASS"
+            if args.output:
+                write_json(args.output, report)
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+            if report["native_status"] == "FAIL":
+                return 1
         elif args.command == "authorize":
             authorize(args.actor, args.owner, args.ref, args.release_command, args.stage)
             print("AUTHORIZATION_PASS")
