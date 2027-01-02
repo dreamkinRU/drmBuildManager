@@ -4275,7 +4275,7 @@ mod tests {
         process_studio_revision(&app, &inner, &mut session, 0, &first, true, std::time::Instant::now()).unwrap();
         let child = spawn_studio(&session).unwrap();
         let pid = child.child.id();
-        let mut runtime = StudioRuntime { child: Some(child), restart_at: None, attempts: 0 };
+        let mut runtime = StudioRuntime { child: Some(child), restart_at: None, attempts: 0, fatal_guard_failure: false };
         inner.lock().unwrap().generation = 0; // Keep fixture state aligned with the supplied generation.
         for _ in 0..50 {
             service_studio(&app, &inner, &mut session, 0, &cancel, &mut runtime).unwrap();
