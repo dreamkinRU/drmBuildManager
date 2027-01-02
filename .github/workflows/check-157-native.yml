@@ -1,4 +1,4 @@
-name: P0 #157 targeted native verification
+name: 'P0 #157 targeted native verification'
 on:
   pull_request:
     branches: ['feature/studio-a1-trusted-root-compact-dev']
@@ -24,7 +24,6 @@ jobs:
     timeout-minutes: 18
     env:
       DBM_RUST: 1.100.1-x86_64-pc-windows-msvc
-      CARGO_TARGET_DIR: ${{ runner.temp }}/dbm-check-157-target
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v5
@@ -45,6 +44,7 @@ jobs:
           rustup default $env:DBM_RUST
           if ($LASTEXITCODE) { throw 'Rust selection failed' }
           rustc -Vv
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP/dbm-check-157-target" >> $env:GITHUB_ENV
       - name: Compile test-only Builder and exercise exact trusted-root regression
         shell: pwsh
         run: |
