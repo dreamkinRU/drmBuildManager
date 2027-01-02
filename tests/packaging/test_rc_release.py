@@ -84,6 +84,18 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(mixed["route"], "mixed")
         self.assertTrue(mixed["heavy_required"])
 
+    def test_dev_rust_verification_scope_is_reported(self):
+        # The cheap DEV checker must explicitly distinguish Rust product
+        # changes from files it actually executes as regression tests.
+        import inspect
+        source = inspect.getsource(rc.dev_check)
+        self.assertIn('report["rust_changed_files"]', source)
+        self.assertIn('report["rust_verification"]', source)
+        self.assertIn('"REQUIRED" if rust_paths or ".github/workflows/dev-candidate.yml" in paths else "NOT_REQUIRED"', source)
+        self.assertIn('p.startswith("portable-next/")', source)
+        self.assertIn('p.endswith(".rs")', source)
+        self.assertIn('{"Cargo.toml", "Cargo.lock"}', source)
+
     def test_owner_command_and_stage_are_exact(self):
         rc.authorize(OWNER, OWNER, "refs/heads/develop", rc.RELEASE_COMMAND, "rc")
         rc.authorize(OWNER, OWNER, "refs/heads/develop", rc.RELEASE_COMMAND, "stable")
@@ -328,8 +340,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("- 'feature/**'", text)
         self.assertIn("cancel-in-progress: true", text)
         self.assertIn("dev-check", text)
-        for forbidden in ("cargo build", "cargo test", "cargo nextest", "npm ci", "gh release create"):
+        for forbidden in ("cargo build", "cargo test", "cargo nextest", "npm ci", "gh release create", "contents: write", "windows-latest"):
             self.assertNotIn(forbidden, text)
+        self.assertIn("Rust native verification: REQUIRED / NOT_RUN", text)
+        self.assertNotIn("  native:", text)
+
 
     def test_rc_reuses_one_production_artifact_and_dry_run_is_read_only(self):
         candidate = (ROOT / ".github" / "workflows" / "rc-candidate.yml").read_text(encoding="utf-8")
