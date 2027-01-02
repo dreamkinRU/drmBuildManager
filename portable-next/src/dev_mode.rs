@@ -2004,10 +2004,24 @@ pub(crate) async fn dev_export(state:tauri::State<'_,DevState>)->Result<String,S
 }
 
 fn restart_dev(app: &tauri::AppHandle, inner: &Arc<Mutex<DevInner>>, session: &mut Session, generation: u64, candidate: &CoreRestart, cancel: &AtomicBool, jobs: &Arc<Mutex<JobState>>) -> Result<RestartOutcome, String> {
-    verify_core_candidate(session, candidate)?;
-    let result = restart_dev_gated_with_spawn(app, inner, session, generation, candidate, cancel, |session| { flush_before_spawn(app,session)?; spawn_with_health(session, &candidate.executable, true) }, |session, candidate| {
+    let verify_started = std::time::Instant::now();
+    let verified = verify_core_candidate(session, candidate);
+    record_stage(inner, generation, "restart.verify.initial", &candidate.sha, if verified.is_ok() { "ok" } else { "error" }, verify_started, None);
+    verified?;
+    let result = restart_dev_gated_with_spawn(app, inner, session, generation, candidate, cancel, |session| {
+        let started = std::time::Instant::now();
+        let flushed = flush_before_spawn(app, session);
+        record_stage(inner, generation, "restart.checkpoint", &candidate.sha, if flushed.is_ok() { "ok" } else { "error" }, started, None);
+        flushed?;
+        spawn_with_health(session, &candidate.executable, true)
+    }, |session, candidate| {
         let final_gate = session.phase == "restarting";
-        if final_gate { verify_core_candidate(session, candidate)?; }
+        if final_gate {
+            let started = std::time::Instant::now();
+            let verified = verify_core_candidate(session, candidate);
+            record_stage(inner, generation, "restart.verify.final", &candidate.sha, if verified.is_ok() { "ok" } else { "error" }, started, None);
+            verified?;
+        }
         if !final_gate && dev_activation_pending() {
             return Ok(RestartGate::Deferred("Другое переключение DEV уже выполняется".into()));
         }
@@ -2076,7 +2090,10 @@ fn restart_dev_gated_with_spawn<A: DevApp + ?Sized>(
         session.save()?;
         publish(inner, session, generation);
         let (mut child, health) = spawn(session)?;
-        match wait_for_health(&mut child, &health, cancel) {
+        let health_started = std::time::Instant::now();
+        let health_result = wait_for_health(&mut child, &health, cancel);
+        record_stage(inner, generation, "restart.health", &candidate.sha, if health_result.is_ok() { "ok" } else { "error" }, health_started, None);
+        match health_result {
             Ok(()) => match gate(session, candidate) {
                 Ok(RestartGate::Ready) => {
                     activate_core(session, candidate);
