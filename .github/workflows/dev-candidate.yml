@@ -1,5 +1,8 @@
 name: DEV minimal checks
 on:
+  push:
+    branches:
+      - develop
   pull_request:
     branches:
       - develop
@@ -9,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dev-builder-${{ github.event.pull_request.number }}
+  group: dev-builder-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -22,12 +25,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha }}
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       - id: check
         env:
-          DRM_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          DRM_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DRM_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DRM_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           python tools/release/rc_release.py dev-check --base "$DRM_BASE_SHA" --head "$DRM_HEAD_SHA" --output dev-report.json | tee dev-report.stdout.json
