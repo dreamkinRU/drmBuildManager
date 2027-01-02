@@ -329,7 +329,7 @@ function status(value,kind='idle'){$('status').textContent=value;$('status').dat
 function navigate(page){if(page==='journal')setFullLog(true);}
 function setFullLog(on){$('buildLiveLog').scrollIntoView({block:'nearest'});}
 
-function renderAppUpdate(){$('appUpdate').disabled=appUpdating||building||busy||updating;$('appUpdate').textContent=appUpdating?'Обновление…':'Обновить приложение';}
+function renderAppUpdate(){const dev=devActive()||devBusy;$('appUpdate').disabled=dev||appUpdating||building||busy||updating;$('appUpdate').textContent=dev?'DEV · публичное обновление отключено':appUpdating?'Обновление…':'Обновить приложение';}
 function confirmAppUpdate(message,acceptLabel){
  const dialog=$('appUpdateConfirm');
  $('appUpdateConfirmText').textContent=message;
@@ -343,7 +343,7 @@ function confirmAppUpdate(message,acceptLabel){
  });
 }
 async function updateApp(){
- if(appUpdating||building||busy||updating)return;
+ if(devActive()||devBusy||appUpdating||building||busy||updating)return;
  appUpdating=true;$('appUpdateStatus').textContent='Проверка…';renderAppUpdate();
  try{
   let check=await invoke('check_app_update',{preview:!!settings.previewUpdates});
