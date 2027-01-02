@@ -725,6 +725,32 @@ async function stopDev(){
 }
 $('devToggle').onclick=()=>devActive()?stopDev():beginDev($('devBranch').value);
 $('devSwitch').onclick=()=>beginDev($('devBranch').value);
+async function showSavedDevSessions(){
+ const button=$('devSavedRefresh'),list=$('devSavedList');
+ if(devActive()||devBusy||!active)return;
+ const workspace=active.workspace,origin=active.origin;
+ button.disabled=true;list.textContent='Проверка сохранённых сессий…';
+ try{
+  const rows=await invoke('dev_saved_sessions');
+  if(active?.workspace!==workspace||active?.origin!==origin||devActive()){list.textContent='Проект или режим изменился. Повторите проверку.';return;}
+  const project=isBuilderOrigin(origin)?'drmBuildManager':isStudioOrigin(origin)?'drmLLMstudio':'';
+  const matches=rows.filter(row=>row.project===project);
+  list.replaceChildren();
+  if(!matches.length){list.textContent='Нет подходящих сохранённых сессий.';return;}
+  for(const row of matches){
+   const item=document.createElement('button');item.type='button';item.className='secondary';
+   item.textContent=row.branch+' · '+(row.runningSha||row.lastGoodSha||'—').slice(0,12)+' · '+row.phase;
+   item.onclick=()=>{
+    if(active?.workspace!==workspace||active?.origin!==origin||devActive()||devBusy)return;
+    $('devBranch').value=row.branch;
+    log('Выбрана сохранённая ветка DEV: '+row.branch+'. Для входа нажмите DEV.');
+   };
+   list.append(item);
+  }
+ }catch(error){list.textContent='Список DEV недоступен: '+String(error);}
+ finally{button.disabled=false;}
+}
+if($('devSavedRefresh'))$('devSavedRefresh').onclick=showSavedDevSessions;
 setInterval(()=>{if(devBooted)void pollDev();},1000);
 // Сохранённые результаты служат только для чтения. Они не задают remoteTarget.
 const revisionCache=new Map();
