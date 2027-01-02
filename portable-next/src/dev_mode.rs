@@ -4347,6 +4347,58 @@ mod tests {
     }
 
     #[test]
+    fn restart_health_timing_records_success_and_spawn_failure() {
+        let base = std::env::temp_dir().join(format!("dbm-dev-health-metrics-{}-{}", std::process::id(), nonce()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (mut session, revision) = restart_fixture(&base);
+        let app = FixtureApp::default();
+        let inner = Arc::new(Mutex::new(DevInner::default()));
+        let cancel = AtomicBool::new(false);
+        let candidate_path = base.join("candidate.exe");
+        std::fs::write(&candidate_path, b"candidate").unwrap();
+        let candidate = CoreRestart {
+            sha: revision.sha.clone(),
+            source_sha: revision.sha.clone(),
+            key: "b".repeat(64),
+            native_key: "n".repeat(64),
+            cache_key: "b".repeat(64),
+            executable: candidate_path,
+        };
+        session.prepared_core = Some(candidate.prepared());
+        let ready_path = session.logs().join("health-metrics-valid.ready");
+        let spawned_path = ready_path.clone();
+        let outcome = restart_dev_with_spawn(&app, &inner, &mut session, 0, &candidate, &cancel, move |_| {
+            Ok((health_child("valid", &spawned_path), spawned_path.clone()))
+        });
+        assert!(outcome.is_ok(), "{outcome:?}");
+        {
+            let state = inner.lock().unwrap();
+            let health: Vec<_> = state.snapshot.stage_metrics.iter()
+                .filter(|metric| metric.stage == "restart.health").collect();
+            assert_eq!(health.len(), 1);
+            assert_eq!(health[0].status, "ok");
+            assert_eq!(health[0].sha, revision.sha);
+        }
+
+        let error = restart_dev_with_spawn(&app, &inner, &mut session, 0, &candidate, &cancel, |_| {
+            Err("fixture spawn refused".into())
+        }).unwrap_err();
+        assert!(error.contains("fixture spawn refused"), "{error}");
+        {
+            let state = inner.lock().unwrap();
+            let health: Vec<_> = state.snapshot.stage_metrics.iter()
+                .filter(|metric| metric.stage == "restart.health").collect();
+            assert_eq!(health.len(), 2);
+            assert_eq!(health[1].status, "error");
+            assert_eq!(health[1].sha, revision.sha);
+            assert!(state.snapshot.stage_metrics.iter().any(|metric| metric.stage == "restart.gate" && metric.status == "error"));
+        }
+        assert_eq!(session.last_good_sha.as_deref(), Some(revision.sha.as_str()));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn restart_health_ack_and_rollback_preserve_last_good() {
         let base = std::env::temp_dir().join(format!("dbm-dev-restart-{}-{}", std::process::id(), nonce()));
         let _ = std::fs::remove_dir_all(&base);
